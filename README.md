@@ -22,7 +22,7 @@ GatePine 是面向自托管网站、API 和内网端口的 Rust 网关。一个�
 - 用预览检查配置依赖和端口，通过草案发布、历史回滚、角色、访问密钥与审计控制变更。
 - 在“用户与权限”绑定 OIDC 身份，在“访问密钥”按用途给 MCP、Skill 和自动化客户端授予管理 API 权限。当前提供 HTTP 管理接口，MCP 服务端及 Skill 连接器留待后续接入。
 
-当前版本处于首版验证阶段。实测记录及已知边界见[工程进度](./PROGRESS.md)。采用 [MIT 许可](./LICENSE)。
+当前版本处于首版验证阶段，采用 [MIT 许可](./LICENSE)。可查阅[工程进度与实测数据](./PROGRESS.md)、[下一阶段任务](./docs/09-archive/plans/2026-12-31-next-stage.md)和[持续集成记录](https://github.com/xjfyt/GatePine/actions/workflows/ci.yml)。
 
 ## 二、在本机运行
 
