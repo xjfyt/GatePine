@@ -23,7 +23,7 @@
 > - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
 >
 > **维护提示** — 调整路径、权限、字段、默认值或错误处理时，连同同目录的 OpenAPI 定义和控制台调用方一起核对
-> **最后验证** — 2027-01-01，macOS arm64 通过既有 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误、四层会话、WebSocket、gRPC 及 Prometheus 文本与 JSON 指标。新增 `affinity`、`hostHeader`、按 ID 查询插件状态与只读 JSON 聚合按代码和契约静态核对。临时站点查看已在 macOS ARM64 和 Linux x86_64 回环核对角色、换版、撤销及只读字段。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
+> **最后验证** — 2027-01-01，macOS arm64 通过既有 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误、四层会话、WebSocket、gRPC 及 Prometheus 文本与 JSON 指标。回源 Host 的 5 种选择已在回环网关校验。新增 `affinity`、按 ID 查询插件状态与只读 JSON 聚合按代码和契约静态核对。临时站点查看已在 macOS ARM64 和 Linux x86_64 回环核对角色、换版、撤销及只读字段。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
 
 ## 一、确认管理入口
 
@@ -246,9 +246,11 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 | `services[].attemptTimeoutMs` | 0 或省略时每次尝试只受剩余总时限约束。非零时最多等到单次与剩余总时限中更早的一项。不可大于 `timeoutMs` 的有效值，后者缺省或 0 为 30000 毫秒 |
 | `services[].endpoints[].drain` | 默认 `false`。设为 `true` 并发布后，新请求和重试跳过该节点，已开始的传输与主动探测保留。所有节点都不可选时 HTTP 代理返回 `503` |
 
-修改[回源 Host](../03-config/01-configuration.md)沿用整份快照的权限。访问密钥读取和预览须有 `config:read`，发布须有 `config:write`。控制台的「客户端主机名」写作 `"hostHeader":{"mode":"requestName"}`，「指定 Host」写作 `"hostHeader":{"mode":"fixed","value":"catalog.example.org:443"}`。预览、发布及读取返回相同的模式和固定值。恢复目标节点模式时移除 `hostHeader` 并将 `preserveHost` 设为 `false`。
+修改[回源 Host](../03-config/01-configuration.md)沿用整份快照的权限。访问密钥读取和预览须有 `config:read`，发布须有 `config:write`。控制台的「客户端 Host」默认沿用 `preserveHost=true`，勾选「保留显式默认端口」后写作 `"hostHeader":{"mode":"requestAuthority"}` 且关闭 `preserveHost`。新模式保留大小写、末尾点和显式端口原写法，不补写省略的端口。「客户端主机名」写作 `"hostHeader":{"mode":"requestName"}`，「指定 Host」写作 `"hostHeader":{"mode":"fixed","value":"catalog.example.org:443"}`。预览、发布及读取返回相同的模式和固定值。恢复目标节点模式时移除 `hostHeader` 并将 `preserveHost` 设为 `false`。
 
-预览或发布时，`hostHeader` 为 `null`、含多余字段、`fixed` 缺少有效主机、`requestName` 带有 `value` 或与 `preserveHost=true` 并用均返回 422。模型部署所引用的服务和聚合路径许可非空的服务均须使用目标节点模式。跨资源引用由服务端核对。管理接口不向后端发起业务请求来测试选站结果。
+预览或发布时，`hostHeader` 为 `null`、含多余字段、`fixed` 缺少有效主机、`requestName` 或 `requestAuthority` 带有 `value` 或与 `preserveHost=true` 并用均返回 422。模型部署所引用的服务和聚合路径许可非空的服务均须使用目标节点模式。跨资源引用由服务端核对。管理接口不向后端发起业务请求来测试选站结果。
+
+业务请求选中 `requestAuthority` 服务后，入站 Host 或 `:authority` 最多 260 个 ASCII 字节。主机为有效主机名、IPv4 或带方括号的 IPv6，显式端口须为 1 至 65535 的十进制数。请求不符合要求时在策略执行和回源前返回 400。需要降级时请先发布旧版支持的模式。
 
 例如，`timeoutMs=5000`、`attemptTimeoutMs=2000`、`retries=1` 让首个节点等候最多两秒，留出时间给符合重试条件的请求。已开始传输的正文不受该时限约束。单次时限不扩大可重试范围。维护期间按服务和节点检查 `health[].inFlight`，先排空再删除。细则见[节点维护](../04-modules/05-maintenance.md)与[探活和地址切换](../04-modules/03-dns.md)。
 

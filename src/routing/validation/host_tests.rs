@@ -12,6 +12,7 @@ fn optional_host_header_preserves_existing_service_serialization() {
     }
     for header in [
         json!({"mode":"requestName"}),
+        json!({"mode":"requestAuthority"}),
         json!({"mode":"fixed","value":"Origin.test:8443"}),
     ] {
         let service: Service = from_value(json!({"hostHeader":header})).unwrap();
@@ -35,6 +36,10 @@ fn host_header_requires_one_named_mode_and_only_its_fields() {
         json!({"mode":"requestName","value":null}),
         json!({"mode":"requestName","value":"origin.test"}),
         json!({"mode":"requestName","extra":true}),
+        json!({"mode":"requestauthority"}),
+        json!({"mode":"requestAuthority","value":null}),
+        json!({"mode":"requestAuthority","value":"origin.test"}),
+        json!({"mode":"requestAuthority","extra":true}),
         json!({"mode":"fixed"}),
         json!({"mode":"fixed","value":null}),
         json!({"mode":"fixed","value":123}),
@@ -62,6 +67,7 @@ fn business_host_is_independent_of_probe_and_tls_names() {
     .unwrap();
     for header in [
         HostHeader::RequestName {},
+        HostHeader::RequestAuthority {},
         HostHeader::Fixed {
             value: "origin.test:9443".into(),
         },
@@ -83,6 +89,55 @@ fn business_host_is_independent_of_probe_and_tls_names() {
         probed.health_host = "status.test".into();
         check_service(&probed).unwrap();
     }
+}
+
+#[test]
+fn request_authority_accepts_one_root_dot_and_an_explicit_decimal_port() {
+    let valid = |s: &str| {
+        s.parse::<http::uri::Authority>()
+            .is_ok_and(|a| valid_request_authority(&a))
+    };
+    for input in [
+        "Shop.Example.",
+        "Shop.Example.:00080",
+        "service_a:1",
+        "127.0.0.1:65535",
+        "[2001:DB8::1]",
+        "[2001:DB8::1]:00443",
+    ] {
+        assert!(valid(input), "{input}");
+    }
+    let label = "a".repeat(63);
+    let maximum = format!("{label}.{label}.{label}.{}.", "a".repeat(61));
+    assert_eq!(maximum.len(), 254);
+    assert!(valid(&format!("{maximum}:65535")));
+    assert!(!valid(&format!("{maximum}:065535")));
+    assert!(!valid_fixed_host("Shop.Example.:80"));
+    assert!(parse_health_host("Shop.Example.:80").is_none());
+    for input in [
+        "",
+        ".",
+        "a..",
+        ".example",
+        "-a.test",
+        "a-.test",
+        "aa..test",
+        "user@shop.test",
+        "a.test,b.test",
+        "a.test:",
+        "a.test:+80",
+        "a.test:0",
+        "a.test:65536",
+        "a.test:08x",
+        "a.test/path",
+        "[not-an-ip]",
+        "[::1]tail:80",
+        "[::1]:",
+        "[::1]:65536",
+    ] {
+        assert!(!valid(input), "{input}");
+    }
+    assert!(!valid(&format!("{label}b.example")));
 }
 
 #[test]

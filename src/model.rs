@@ -83,11 +83,16 @@ pub struct Service {
     pub host_header: Option<Box<HostHeader>>,
 }
 
+/// Bound literal request authorities and both caches to 253 hostname bytes,
+/// a root dot, a colon and five decimal port digits.
+pub(crate) const MAX_REQUEST_AUTHORITY_BYTES: usize = 260;
+
 /// Business traffic only. Probe authority and TLS server name are independent.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "camelCase", deny_unknown_fields)]
 pub enum HostHeader {
     RequestName {},
+    RequestAuthority {},
     Fixed { value: String },
 }
 

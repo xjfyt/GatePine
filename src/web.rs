@@ -5,7 +5,7 @@ use crate::{
     files,
     index::Index,
     metrics::{Active, GrpcStatus, Metrics, Trace, Upload, WsContext},
-    model::{AffinitySource, Config, Listener, Route},
+    model::{AffinitySource, Config, HostHeader, Listener, MAX_REQUEST_AUTHORITY_BYTES, Route},
     policy, proxy, routing,
     runtime::Runtime,
 };
@@ -389,7 +389,7 @@ fn authority(req: &Request, cache: &OnceLock<Authority>) -> Option<Authority> {
     }
     // A connection may carry many origins, including concurrent H2 requests.
     // Cache one small validated authority. Every hit still checks both sources.
-    if cache.get().is_none() && a.as_str().len() <= 260 {
+    if cache.get().is_none() && a.as_str().len() <= MAX_REQUEST_AUTHORITY_BYTES {
         let _ = cache.set(a.clone());
     }
     Some(a)
@@ -494,7 +494,18 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
             log.trace.canary = Some(log.service == route.canary_service_id);
         }
         match selected {
-            Ok((service, key)) => (Some(service), key),
+            Ok((backend, key)) => {
+                // Use the selected service's rule before policy side effects,
+                // admission or health accounting. Other modes keep their limits.
+                if matches!(
+                    backend.service.host_header.as_deref(),
+                    Some(HostHeader::RequestAuthority {})
+                ) && !routing::valid_request_authority(&authority)
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                (Some(backend), key)
+            }
             Err(status) => {
                 log.trace.reason = if status == StatusCode::FORBIDDEN {
                     "forbidden"
@@ -944,6 +955,17 @@ mod tests {
 
     #[test]
     fn host_and_authority_agree() {
+        let absent = Request::builder().uri("/").body(Body::empty()).unwrap();
+        assert!(authority(&absent, &OnceLock::new()).is_none());
+        let same = Request::builder()
+            .uri("http://demo.example.:00080/x")
+            .header(HOST, "Demo.Example.:00080")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            authority(&same, &OnceLock::new()).unwrap().as_str(),
+            "Demo.Example.:00080"
+        );
         let req = Request::builder()
             .uri("https://demo.example/x")
             .header(HOST, "another.example")

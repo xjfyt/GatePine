@@ -2,7 +2,7 @@
 //! The pool's key must include all three, even when many routes share an address.
 use super::http1;
 use crate::{
-    model::{Endpoint, HostHeader, Service},
+    model::{Endpoint, HostHeader, MAX_REQUEST_AUTHORITY_BYTES, Service},
     pool::{AddressLease, Resolver},
 };
 use anyhow::{Context, Result, ensure};
@@ -84,7 +84,7 @@ struct Key {
     port: u16,
     server_name: Option<String>,
     authority: Option<HeaderValue>,
-    // A fixed literal retains even an explicit default port. A legacy
+    // A literal host retains even an explicit default port. A legacy
     // preserveHost request with the same bytes can use a different Host.
     literal: bool,
     secure: bool,
@@ -353,6 +353,11 @@ impl Client {
                 false,
             ),
             Some(HostHeader::Fixed { value }) => (Some(value.as_bytes()), true),
+            // Dispatch has already validated this request's authority, including
+            // an explicit decimal port. Keep its exact spelling across retries.
+            Some(HostHeader::RequestAuthority {}) => {
+                (Some(original.context("缺少客户端主机")?.as_bytes()), true)
+            }
             Some(HostHeader::RequestName {}) => {
                 normalized = request_name(original)?;
                 (Some(normalized.as_bytes()), false)
@@ -478,7 +483,11 @@ impl Client {
         upstream: &Arc<Upstream>,
         now: Instant,
     ) {
-        if key.authority.as_ref().is_some_and(|h| h.len() > 260) {
+        if key
+            .authority
+            .as_ref()
+            .is_some_and(|h| h.len() > MAX_REQUEST_AUTHORITY_BYTES)
+        {
             return;
         }
         RECENT.with_borrow_mut(|recent| {
@@ -543,7 +552,7 @@ impl Client {
             ))));
         }
         // Hyper generates HTTP/1 Host without default ports and normalizes
-        // leading zeros. Supply the configured literal for these transports.
+        // leading zeros. Supply the literal for these transports.
         // For TLS + ALPN the same bytes also populate HTTP/2 :authority.
         let explicit_host = if key.literal && !key.h2c && host.port().is_some() {
             key.authority.clone()
@@ -606,6 +615,57 @@ mod tests {
         for invalid in [".", "user@shop.example", "shop.example/path"] {
             assert!(request_name(Some(&HeaderValue::from_static(invalid))).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn literal_request_hosts_share_only_identical_connection_keys() {
+        let mut client = Client::new().unwrap();
+        client.key_limit = 16;
+        let service = Service {
+            protocol: "http".into(),
+            host_header: Some(Box::new(HostHeader::RequestAuthority {})),
+            ..Default::default()
+        };
+        let ep = Endpoint {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            ..Default::default()
+        };
+        assert!(client.upstream(&service, &ep, None, false).await.is_err());
+        assert_eq!(client.pool_stats()["created"], 0);
+        let resolve = async |spec: &Service, text: &'static str| {
+            let host = HeaderValue::from_static(text);
+            client
+                .upstream(spec, &ep, Some(&host), false)
+                .await
+                .unwrap()
+        };
+        let literal = "Shop.Test:80";
+        let a = resolve(&service, literal).await;
+        let fixed = Service {
+            host_header: Some(Box::new(HostHeader::Fixed {
+                value: literal.into(),
+            })),
+            ..service.clone()
+        };
+        let legacy = Service {
+            preserve_host: true,
+            host_header: None,
+            ..service.clone()
+        };
+        assert!(Arc::ptr_eq(&a, &resolve(&fixed, "other.test").await));
+        assert!(!Arc::ptr_eq(&a, &resolve(&legacy, literal).await));
+        // Move the first entry out of the weak hints and check the registry too.
+        for input in [
+            "Shop.Test",
+            "Shop.Test:00080",
+            "shop.test:80",
+            "Shop.Test.:80",
+        ] {
+            assert!(!Arc::ptr_eq(&a, &resolve(&service, input).await));
+        }
+        assert!(Arc::ptr_eq(&a, &resolve(&service, literal).await));
+        assert_eq!(client.pool_stats()["registered"], 6);
     }
 
     #[tokio::test]

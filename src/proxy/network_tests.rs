@@ -355,6 +355,11 @@ async fn health_host_selects_the_http_site_without_changing_business_traffic() {
             (false, None, default_host.as_str()),
             (true, None, "Shop.Example."),
             (false, Some(fixed), "Shop.Example.:80"),
+            (
+                false,
+                Some(HostHeader::RequestAuthority {}),
+                "Shop.Example.:80",
+            ),
             (false, Some(HostHeader::RequestName {}), "shop.example"),
             (true, None, "Shop.Example."),
         ] {

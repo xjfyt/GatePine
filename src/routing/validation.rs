@@ -1,6 +1,8 @@
 //! Validate a whole candidate together, including cross-resource conflicts.
 use super::{bare, normalize_path, specificity};
-use crate::model::{AffinitySource, Config, HostHeader, Route, Service};
+use crate::model::{
+    AffinitySource, Config, HostHeader, MAX_REQUEST_AUTHORITY_BYTES, Route, Service,
+};
 use anyhow::{Context, Result, bail, ensure};
 use axum::http::{HeaderName, HeaderValue, Method, uri::PathAndQuery};
 use std::{
@@ -60,34 +62,51 @@ fn valid_note(note: &str) -> bool {
         && !note.contains(['\u{2028}', '\u{2029}'])
 }
 
-fn parse_health_host(value: &str) -> Option<http::uri::Authority> {
-    // Authority also accepts userinfo and empty ports. For probes we accept
-    // only a host, optionally followed by an explicit non-zero TCP port.
-    if value.len() > 259 || value.contains('@') {
-        return None;
+fn valid_host_port(authority: &http::uri::Authority, allow_root_dot: bool) -> bool {
+    let value = authority.as_str();
+    if value.contains('@') {
+        return false;
     }
-    let authority = value.parse::<http::uri::Authority>().ok()?;
     let host = authority.host();
     let valid = if host.starts_with('[') {
         host.ends_with(']') && bare(host).parse::<std::net::Ipv6Addr>().is_ok()
     } else {
-        hostname(host, true)
+        let name = if allow_root_dot {
+            host.strip_suffix('.').unwrap_or(host)
+        } else {
+            host
+        };
+        hostname(name, true)
     };
-    (valid && (host.len() == value.len() || authority.port_u16().is_some_and(|port| port > 0)))
-        .then_some(authority)
+    valid && (host.len() == value.len() || authority.port_u16().is_some_and(|port| port > 0))
 }
 
-fn valid_fixed_host(value: &str) -> bool {
-    let Some(authority) = parse_health_host(value) else {
-        return false;
-    };
-    // The new field requires a complete decimal port suffix. Keep existing
-    // healthHost parsing compatible with stored snapshots.
-    let suffix = &value[authority.host().len()..];
+fn parse_health_host(value: &str) -> Option<http::uri::Authority> {
+    if value.len() > 259 {
+        return None;
+    }
+    let authority = value.parse::<http::uri::Authority>().ok()?;
+    valid_host_port(&authority, false).then_some(authority)
+}
+
+// Literal hosts need a complete decimal port suffix. Keep the legacy
+// healthHost port parsing compatible with stored snapshots.
+fn decimal_suffix(authority: &http::uri::Authority) -> bool {
+    let suffix = &authority.as_str()[authority.host().len()..];
     suffix.is_empty()
         || suffix
             .strip_prefix(':')
-            .is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()))
+            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn valid_fixed_host(value: &str) -> bool {
+    parse_health_host(value).is_some_and(|authority| decimal_suffix(&authority))
+}
+
+pub(crate) fn valid_request_authority(authority: &http::uri::Authority) -> bool {
+    authority.as_str().len() <= MAX_REQUEST_AUTHORITY_BYTES
+        && valid_host_port(authority, true)
+        && decimal_suffix(authority)
 }
 
 fn check_service(service: &Service) -> Result<()> {

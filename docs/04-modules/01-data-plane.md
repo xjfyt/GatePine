@@ -10,6 +10,7 @@
 > - `src/policy.rs` — IP、速率、请求体、跨域、凭据与头处理
 > - `src/tls.rs` — 证书索引与 HTTPS 终止
 > - `src/proxy.rs`、`src/proxy/client.rs`、`src/proxy/headers.rs` — 上游协议、主机选择、转发与重试
+> - `src/routing/validation.rs`、`tests/test_upstream_host.py` — 业务主机格式、探活独立性、连接池隔离及协议回归
 > - `src/proxy/http1.rs`、`src/proxy/http1/chunk_tests.rs`、`tests/test_http1_chunks.py` — 明文 HTTP/1 连接回收和分块传输回归
 > - `src/pool.rs` — 节点选择、解析与健康状态
 > - `src/files.rs` — 站点文件、导航回退与条件请求
@@ -18,7 +19,7 @@
 > - `src/metrics.rs`、`src/metrics/targets.rs`、`src/web/grpc.rs`、`src/llm.rs` — 分钟、会话、RPC、接口与可选推理统计
 >
 > **维护提示** — 修改选路顺序、协议适配、策略、回源、缓冲或超时后复核
-> **最后验证** — 2027-01-01（macOS ARM64、Linux x86_64 和 Linux ARM64 本地回环核对分块响应、取消和尾部计量。回源 Host 另在 Linux x86_64 与 macOS ARM64 上验证。此前已核对来源热更新、调用方授权、并发隔离、上游空闲超时、四层与 WebSocket 计量和原生 gRPC 终态）
+> **最后验证** — 2027-01-01（macOS ARM64、Linux x86_64 和 Linux ARM64 本地回环核对分块响应、取消和尾部计量。5 种回源 Host 选项另在 Linux x86_64 与 macOS ARM64 上验证，包括 `requestAuthority`、重试和 TLS。此前已核对来源热更新、调用方授权、并发隔离、上游空闲超时、四层与 WebSocket 计量和原生 gRPC 终态）
 
 ## 一、先确定协议边界
 
@@ -121,7 +122,11 @@ curl --noproxy '*' --resolve demo.example.com:8080:127.0.0.1 -i -X OPTIONS \
 
 ### 1、网络目标与请求头
 
-普通代理在入站主机检查、选路及服务选择之后，按该服务的[回源 Host 模式](../03-config/01-configuration.md)构造 HTTP/1.1 的 `Host` 或 HTTP/2 的 `:authority`。默认使用 HTTPS 的 `serverName` 或节点主机，配合节点端口。`preserveHost` 沿用客户端主机，`hostHeader` 可改用去端口的客户端主机名或指定字面量。重试换节点时仍遵循同一服务的规则。
+普通代理在入站主机检查、选路及服务选择之后，按该服务的[回源 Host 模式](../03-config/01-configuration.md)构造 HTTP/1.1 的 `Host` 或 HTTP/2 的 `:authority`。默认使用 HTTPS 的 `serverName` 或节点主机，配合节点端口。`preserveHost` 延续旧版的默认端口处理。`hostHeader` 支持保留请求主机与显式端口、只取去端口的小写主机名或使用指定字面量。重试换节点时仍遵循同一服务的规则。
+
+`requestAuthority` 使用唯一的 `Host` 字段值，缺少该字段时用请求 URI 的 authority。HTTP/2 只发 `:authority` 也能使用。两者冲突、均缺失或出现重复 `Host` 时沿用入口的 400。实际选中的主服务或灰度服务启用该模式时，在服务来源检查通过后，复用本次请求解析出的 authority 检查主机和十进制端口，限制总长 260 字节。校验失败返回 400，理由为 `invalid_request`，不会执行路由策略或插件，不占回源名额，不重试，不累计节点失败。入口处理前就被协议栈拒绝的报文可能没有访问日志。
+
+该模式保留客户端主机的大小写、末尾点号、IPv6 方括号及显式端口的原始拼写，包含与回源协议相同的默认端口。路径改写不改变该值，WebSocket 用于升级握手，后续帧不再处理。即使收到相同的请求主机，兼容模式和逐字保留模式也使用不同的连接池键。指定字面量与逐字保留模式可在最终主机字节和其他连接维度完全相同时复用。频繁变化的请求主机可能增加池淘汰，仍受下述全局上限约束。
 
 连接目标只来自选中的服务节点。自定义业务主机不会触发对该名称的额外解析，也不改变[探活主机](./03-dns.md)。HTTPS 校验名由 `serverName` 或节点主机名决定。回源信任根可以通过进程启动时读取的 `GATEPINE_UPSTREAM_CA` 附加 PEM CA 文件。入站站点证书和回源信任根独立管理。
 

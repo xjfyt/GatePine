@@ -1614,8 +1614,8 @@ components:
       properties:
         mode:
           type: string
-          enum: [requestName, fixed]
-          description: requestName 使用入站主机名，去端口及末尾点号，ASCII 转小写，保留 IPv6 方括号。fixed 使用指定值并保留显式端口
+          enum: [requestName, requestAuthority, fixed]
+          description: requestName 使用入站主机名，去端口及末尾点号，ASCII 转小写，保留 IPv6 方括号。requestAuthority 保留入站主机大小写、末尾点和显式端口原写法，不补写端口，最多 260 个 ASCII 字节，显式端口范围 1 至 65535，不符合要求的业务请求返回 400。fixed 使用指定值并保留显式端口
         value:
           type: string
           minLength: 1
@@ -1628,6 +1628,7 @@ components:
       else: {not: {required: [value]}}
       examples:
         - {mode: requestName}
+        - {mode: requestAuthority}
         - {mode: fixed, value: 'catalog.example.org:443'}
     Service:
       type: object

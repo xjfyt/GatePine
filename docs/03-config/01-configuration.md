@@ -10,7 +10,7 @@
 > - `examples/mixed-site.json` — 本机 HTTP、TCP、UDP 组合示例
 >
 > **维护提示** — 修改配置字段、匹配优先级、默认值、资源校验或示例端口时同步核对
-> **最后验证** — 2027-01-01（macOS ARM64 独立实例实测混合站点、四层回包和配置恢复。另用回环请求核对可信代理、服务限额、业务密钥与调用方额度。稳定灰度、节点保持和回源 Host 按配置模型静态核对）
+> **最后验证** — 2027-01-01（macOS ARM64 独立实例实测混合站点、四层回包和配置恢复。另用回环请求核对可信代理、服务限额、业务密钥与调用方额度。稳定灰度与节点保持按配置模型核对。回源 Host 在 macOS ARM64 和 Linux x86_64 真实回环核对 5 种选择）
 
 ## 一、配置的提交单位
 
@@ -118,9 +118,17 @@ SSH、数据库和缓存使用 `tcp` 服务。为每个独立入口建立监听�
 | 模式 | 在服务对象中填写 | 该请求的回源主机 |
 |---|---|---|
 | 目标节点 | 省略两个字段，或仅填 `"preserveHost": false` | `origin.example.org:9443`。没有 `serverName` 时使用节点主机与端口 |
-| 客户端原始 Host | 只填 `"preserveHost": true` | `Shop.Example.org.:8080`。沿用旧行为，HTTP/1.1 可能省略回源协议的默认端口 |
+| 保留客户端 Host（兼容模式） | 只填 `"preserveHost": true` | `Shop.Example.org.:8080`。沿用旧行为，HTTP/1.1 可能省略回源协议的默认端口 |
+| 保留请求主机与显式端口 | `"hostHeader": {"mode":"requestAuthority"}` | `Shop.Example.org.:8080`。逐字保留大小写、末尾点号和端口写法，包括显式 `:80`、`:443` 或 `:00443` |
 | 客户端主机名 | `"hostHeader": {"mode":"requestName"}` | `shop.example.org`。去端口和末尾点号，ASCII 字母转小写，IPv6 保留方括号 |
 | 指定 Host | `"hostHeader": {"mode":"fixed","value":"catalog.example.org:443"}` | `catalog.example.org:443`。保留字母大小写和显式端口，省略端口时不会附加节点端口 |
+
+迁移 [Nginx 的显式 `proxy_set_header Host $http_host`](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header) 时，如果源站区分 `Shop.Example.org.:80` 与 `Shop.Example.org.`，选择 `requestAuthority`。两种写法将分别传给源站，未填写端口时不会补入监听器或节点端口。已有 `preserveHost` 配置保持旧行为。若业务只需去端口的小写名称，可选 `requestName`。
+
+这里保留的是 GatePine 接收到并通过校验的[请求主机](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.2)。前置代理若已改写主机，网关无法还原原始值。与 Nginx 变量的取值范围有以下差异。
+
+- 先用唯一的 `Host` 字段。没有该字段时，可用请求 URI 的主机部分或 HTTP/2 的 `:authority`。两个来源均缺失、`Host` 重复或与 URI 主机冲突时，网关返回 400，不会按空值省略回源主机。
+- `requestAuthority` 接受 ASCII 主机名、IPv4 或带方括号的 IPv6。主机名每段 1 至 63 字节，允许字母、数字、下划线和非首尾短横线，主体最多 253 字节，可额外带一个末尾点号。可选端口必须为值在 1 至 65535 之间的十进制数字串。整个值最多 260 字节。含用户信息、空端口、越界端口或其他不合要求的值会在回源前收到 400。
 
 例如，下面这项 `services[]` 配置用固定主机访问商品站点，另向状态站点探活。两类请求都连接 `192.0.2.40:9443`，握手时使用 `origin.example.org` 校验证书。请将示例地址和名称替换为实际值。
 
@@ -138,8 +146,9 @@ SSH、数据库和缓存使用 `tcp` 服务。为每个独立入口建立监听�
 
 - 设置 `hostHeader` 时将 `preserveHost` 置为 `false` 或省略。恢复默认时移除 `hostHeader`，不要写 `null`。只有 `fixed` 需要且允许 `value`。
 - 固定值只填 ASCII 主机名、IPv4 或带方括号的 IPv6，可附加 1 至 65535 的十进制端口，整个值最长 259 字节。主机名总长最多 253 字节，每段 1 至 63 字节，可用字母、数字、下划线和非首尾短横线。省略末尾点号、协议、用户信息和路径。禁止通配符和变量。
-- 普通代理开启 `llm` 用量观察后仍可选择四种模式。[模型部署](./03-ai-gateway.md)引用的服务及 [`aggregatePaths` 非空的服务](./07-aggregate.md)只允许目标节点模式。若同一后端需要不同主机规则，分别建服务。
+- 普通代理开启 `llm` 用量观察后仍可选择五种模式。[模型部署](./03-ai-gateway.md)引用的服务及 [`aggregatePaths` 非空的服务](./07-aggregate.md)只允许目标节点模式。若同一后端需要不同主机规则，分别建服务。
 - 变更前检查引用该服务的所有路由和灰度分组。通过[控制台](../11-hosts/05-service.md)预览并发布后，从上游分别核对业务请求与探活，确认实际选中的站点。选站异常时恢复原配置并重新发布。
+- 旧版本无法读取未知模式。降级前先发布不含 `requestAuthority` 的兼容配置，保留可由旧版本恢复的备份。
 
 ## 三、路由与策略
 

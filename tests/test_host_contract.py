@@ -20,6 +20,7 @@ except ModuleNotFoundError as error:
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 SERVICE = {"id": "catalog", "protocol": "http", "endpoints": [{"host": "192.0.2.40", "port": 9443}]}
 NAME = {"mode": "requestName"}
+AUTHORITY = {"mode": "requestAuthority"}
 LONGEST = "a." * 126 + "b:65535"
 
 
@@ -39,6 +40,7 @@ class HostContract(unittest.TestCase):
         self.service.validate(example)
         self.assertIn(example["hostHeader"], self.examples)
         self.assertIn(NAME, self.examples)
+        self.assertIn(AUTHORITY, self.examples)
         for host in self.examples:
             self.service.validate(dict(SERVICE, hostHeader=host))
 
@@ -52,6 +54,18 @@ class HostContract(unittest.TestCase):
                        {"aggregatePaths": ["/items"]}):
             with self.subTest(update=update):
                 self.assertFalse(self.service.is_valid(dict(SERVICE, hostHeader=NAME, **update)))
+
+    def test_literal_authority_keeps_the_legacy_contract_separate(self):
+        for protocol in ("http", "https", "h2c"):
+            self.service.validate(dict(SERVICE, protocol=protocol, hostHeader=AUTHORITY))
+        for update in ({"preserveHost": True}, {"protocol": "tcp"}, {"protocol": "udp"},
+                       {"aggregatePaths": ["/items"]}):
+            with self.subTest(update=update):
+                self.assertFalse(self.service.is_valid(dict(SERVICE, hostHeader=AUTHORITY, **update)))
+        for host in (dict(AUTHORITY, value="site:80"), dict(AUTHORITY, value=None),
+                     dict(AUTHORITY, keepDefaultPort=True), {"mode": "requestauthority"}):
+            with self.subTest(host=host):
+                self.assertFalse(self.service.is_valid(dict(SERVICE, hostHeader=host)))
 
     def test_rejects_non_objects_and_unknown_fields(self):
         for host in (None, {}, "requestName", ["requestName"], {"mode": "requestname"},

@@ -43,6 +43,7 @@ fn validates_only_explicit_authenticated_collections() {
         |c| c.ai_targets[0].max_concurrency = 1025,
         |c| c.services[0].preserve_host = true,
         |c| c.services[0].host_header = Some(Box::new(HostHeader::RequestName {})),
+        |c| c.services[0].host_header = Some(Box::new(HostHeader::RequestAuthority {})),
         |c| {
             c.services[0].host_header = Some(Box::new(HostHeader::Fixed {
                 value: "origin.test".into(),
