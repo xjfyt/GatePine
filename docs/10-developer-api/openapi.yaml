@@ -7,6 +7,7 @@ info:
     登录会话按角色授权。访问密钥还须具备操作中 x-access-key-scope 指定的权限。账号与密钥管理仅接受管理员登录会话。
     本地身份、账号及密钥管理请求体上限为 8 KiB，配置、模拟和证书导入请求体上限为 8 MiB。
     配置按完整快照提交，资源引用、监听冲突与本机文件可用性由服务端预览和发布时检查。
+    AI 部署配置随快照提交。业务路由的模型调用使用单独的 ai-openapi.yaml 契约和业务凭据。
 servers:
   - url: http://127.0.0.1:9080
     description: 默认管理地址，可用 GATEPINE_ADMIN 调整
@@ -735,8 +736,8 @@ components:
       required: [routeId, action, target, path, reasons]
       properties:
         routeId: {type: string, description: 未命中时为空字符串}
-        action: {type: string, enum: [proxy, static, redirect, noMatch]}
-        target: {type: string, description: 服务 ID、挂载目录或去掉查询与片段的重定向地址}
+        action: {type: string, enum: [proxy, static, redirect, ai, noMatch]}
+        target: {type: string, description: 服务 ID、挂载目录或去掉查询与片段的重定向地址。AI 动作返回路由 ID，试算不选择模型部署}
         path: {type: string, description: 改写后的路径，四层路由或未命中时为空}
         reasons: {$ref: '#/components/schemas/Strings'}
         redirectCode: {type: integer, enum: [301, 302, 303, 307, 308], description: 仅命中重定向时返回实际生效的状态码}
@@ -753,6 +754,62 @@ components:
         routes: {type: array, maxItems: 32768, items: {$ref: '#/components/schemas/Route'}}
         certificates: {type: array, maxItems: 4096, items: {$ref: '#/components/schemas/Certificate'}}
         policies: {type: array, maxItems: 4096, items: {$ref: '#/components/schemas/Policy'}}
+        aiTargets:
+          type: array
+          default: []
+          maxItems: 512
+          items: {$ref: '#/components/schemas/AiTarget'}
+          description: AI 部署，空集合在响应中省略。每个部署须绑定一条 AI 路由，每条 AI 路由至少有一个部署
+      if:
+        required: [routes]
+        properties:
+          routes:
+            contains: {required: [action], properties: {action: {const: ai}}}
+      then:
+        required: [services, policies, aiTargets]
+        properties:
+          services: {minItems: 1}
+          policies:
+            contains: {required: [apiKeyEnv], properties: {apiKeyEnv: {minLength: 1}}}
+          aiTargets: {minItems: 1}
+      else: {properties: {aiTargets: {maxItems: 0}}}
+    AiModelName:
+      type: string
+      pattern: '^[A-Za-z0-9._:-]+(?:/[A-Za-z0-9._:-]+)*$'
+      maxLength: 128
+      not: {pattern: '\.\.|(?:^|/)\.(?:/|$)'}
+    AiTarget:
+      type: object
+      additionalProperties: false
+      required: [id, routeId, alias, provider, serviceId, model]
+      description: 同一路由内的多个部署可共用一个别名。全局部署 ID 必须唯一
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        routeId: {$ref: '#/components/schemas/Id', description: action 为 ai 的路由 ID}
+        alias: {$ref: '#/components/schemas/AiModelName', description: 调用方使用的模型别名}
+        provider: {type: string, enum: [openai, anthropic, gemini], description: 上游协议。openai 也用于兼容该协议的服务}
+        serviceId:
+          $ref: '#/components/schemas/Id'
+          description: 绑定 HTTP(S) 服务。禁止 preserveHost 和自定义 serverName，非回环上游要求使用 HTTPS 并绑定密钥
+        model: {$ref: '#/components/schemas/AiModelName', description: 上游真实模型名。Gemini 模型名不能包含斜杠或冒号}
+        basePath:
+          type: string
+          default: ''
+          maxLength: 1024
+          pattern: '^(?:|/|/[^/?#\\\s]+(?:/[^/?#\\\s]+)*)$'
+          description: 规范上游路径前缀。空值按协议使用 /v1 或 Gemini 的 /v1beta。根路径 / 表示不加前缀
+        keyEnv:
+          type: string
+          default: ''
+          maxLength: 128
+          pattern: '^(?:GATEPINE_AI_[A-Z0-9_]+)?$'
+          description: 供应商密钥环境变量名，仅全部节点均为回环 IP 时可留空。非空时服务须为单节点，另设同名加 _ORIGIN 的环境变量，精确匹配含端口的协议及地址
+        priority: {type: integer, minimum: 0, maximum: 1000, default: 0, description: 数值越小越优先}
+        weight: {type: integer, minimum: 0, maximum: 1000, default: 0, description: 同优先级部署的选择权重，0 按 1 处理}
+        maxConcurrency: {type: integer, minimum: 0, maximum: 1024, default: 0, description: 部署并发上限，0 按 32 处理}
+        rpm: {type: integer, minimum: 0, maximum: 1000000, default: 0, description: 每分钟请求上限，0 关闭这项限制}
+      if: {properties: {provider: {const: gemini}}}
+      then: {properties: {model: {not: {pattern: '[/:]'}}}}
     Listener:
       type: object
       additionalProperties: false
@@ -822,7 +879,7 @@ components:
         headers: {$ref: '#/components/schemas/Fields', maxProperties: 32}
         query: {$ref: '#/components/schemas/Fields', maxProperties: 32}
         priority: {type: integer, format: int32, default: 0}
-        action: {type: string, enum: [proxy, static, redirect]}
+        action: {type: string, enum: [proxy, static, redirect, ai]}
         serviceId: {type: string}
         stripPrefix: {type: boolean, default: false}
         rewritePrefix:
@@ -846,6 +903,25 @@ components:
           properties: {action: {const: static}, redirectCode: {const: 0}, mount: {minLength: 1}, serviceId: {const: ''}, redirect: {const: ''}}
         - required: [redirect]
           properties: {action: {const: redirect}, redirect: {minLength: 1}, serviceId: {const: ''}, mount: {const: ''}, spa: {const: false}, stripPrefix: {const: false}}
+        - required: [host, pathPrefix, policyIds]
+          description: AI 路由要求 HTTP(S) 监听和至少一个含 apiKeyEnv 的策略。入口前缀后接 /v1，部署通过 aiTargets 绑定
+          properties:
+            action: {const: ai}
+            host: {minLength: 1}
+            pathPrefix: {minLength: 1}
+            methods:
+              anyOf:
+                - {maxItems: 0}
+                - {contains: {enum: [GET, POST]}}
+            policyIds: {minItems: 1}
+            query: {maxProperties: 0}
+            serviceId: {const: ''}
+            mount: {const: ''}
+            redirect: {const: ''}
+            redirectCode: {const: 0}
+            rewritePrefix: {const: ''}
+            stripPrefix: {const: false}
+            spa: {const: false}
     Policy:
       type: object
       additionalProperties: false
@@ -930,6 +1006,19 @@ components:
             usageSamples: {$ref: '#/components/schemas/UInt', description: 获得真实用量的样本数，0 表示没有用量样本}
             streams: {$ref: '#/components/schemas/UInt'}
             firstByteMs: {type: [number, 'null'], minimum: 0, description: 平均首个非空响应数据帧耗时，单位毫秒，无样本时为 null}
+    AiTargetStats:
+      type: object
+      required: [id, requests, errors, active, limited, cooldownSeconds, inputTokens, outputTokens, usageSamples]
+      properties:
+        id: {$ref: '#/components/schemas/Id', description: 与 aiTargets 中的部署 ID 关联}
+        requests: {$ref: '#/components/schemas/UInt'}
+        errors: {$ref: '#/components/schemas/UInt'}
+        active: {$ref: '#/components/schemas/UInt', description: 占用部署并发名额的请求数}
+        limited: {$ref: '#/components/schemas/UInt', description: 本地部署限制触发次数}
+        cooldownSeconds: {$ref: '#/components/schemas/UInt', description: 部署剩余冷却秒数}
+        inputTokens: {$ref: '#/components/schemas/UInt'}
+        outputTokens: {$ref: '#/components/schemas/UInt'}
+        usageSamples: {$ref: '#/components/schemas/UInt', description: 读到输入和输出用量的成功样本数}
     Metrics:
       allOf:
         - {$ref: '#/components/schemas/Traffic'}
@@ -1014,8 +1103,17 @@ components:
                 allOf:
                   - {$ref: '#/components/schemas/TimedTraffic'}
                   - {type: object, required: [route, method], properties: {route: {type: string}, method: {type: string}}}
+            ai:
+              type: object
+              description: 当前 AI 部署的尝试与限额统计。未配置部署时省略
+              required: [targets]
+              properties:
+                targets:
+                  type: array
+                  maxItems: 512
+                  items: {$ref: '#/components/schemas/AiTargetStats'}
             llm:
-              description: 仅统计显式标记为 llm 的服务，首条记录前省略该字段
+              description: AI 路由的推理流量及普通代理中显式启用 llm 的服务。首条记录前省略
               allOf:
                 - {$ref: '#/components/schemas/InferenceTraffic'}
                 - type: object

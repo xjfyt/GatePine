@@ -1,0 +1,301 @@
+openapi: 3.1.0
+info:
+  title: GatePine AI 业务 API
+  version: 0.1.0
+  description: |
+    仅适用于 action=ai 的业务路由。替换 servers 中的源地址和路由前缀，根路由省略前缀。
+    使用路由策略指定的业务密钥，两个认证头只能选择一种。请求不能携带查询参数。
+    POST 使用未压缩的 JSON，正文上限 2 MiB，上传时限 15 秒。访问策略或 JSON 复杂度校验可能提前拒绝请求。
+    这里描述兼容调用的公共字段，额外模型参数受部署协议限制。管理操作请另用 openapi.yaml。
+servers:
+  - url: http://127.0.0.1:18081/ai
+    description: 回环示例，需事先发布监听及 /ai 路由。跨主机时使用受信任的 HTTPS 业务地址
+security:
+  - consumerBearer: []
+  - consumerKey: []
+paths:
+  /v1/models:
+    get:
+      operationId: listModels
+      summary: 列出当前路由上来源地址可访问的模型别名
+      description: 由本地配置及来源规则生成，不探测上游可用性或剩余额度
+      responses:
+        '200':
+          description: 去重后的模型别名列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [object, data]
+                properties:
+                  object: {type: string, const: list}
+                  data:
+                    type: array
+                    maxItems: 512
+                    items:
+                      type: object
+                      required: [id, object, created, owned_by]
+                      properties:
+                        id: {$ref: '#/components/schemas/Alias'}
+                        object: {type: string, const: model}
+                        created: {type: integer, const: 0}
+                        owned_by: {type: string, const: gatepine}
+        default: {$ref: '#/components/responses/Failure'}
+  /v1/chat/completions:
+    post:
+      operationId: createChatCompletion
+      summary: 根据模型别名请求对话，支持 JSON 和 SSE
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ChatRequest'}
+            example:
+              model: chat
+              messages: [{role: user, content: 请用一句话介绍反向代理}]
+              stream: false
+      responses:
+        '200':
+          description: 默认返回 JSON，stream 为 true 时返回逐事件发送的 SSE 流
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ChatResponse'}
+            text/event-stream:
+              schema:
+                type: string
+                description: data 行包含 JSON 分块，正常结束标记为 [DONE]。流中断时调用方应保留未完成状态
+              x-event-data:
+                oneOf:
+                  - {$ref: '#/components/schemas/ChatChunk'}
+                  - {const: '[DONE]'}
+        default: {$ref: '#/components/responses/Failure'}
+  /v1/embeddings:
+    post:
+      operationId: createEmbeddings
+      summary: 使用 openai 兼容部署生成向量
+      description: 只选择使用 openai 协议的部署。按可用模型要求传入文本或文本列表
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, input]
+              properties:
+                model: {$ref: '#/components/schemas/Alias'}
+                stream: {type: boolean, const: false}
+                input:
+                  oneOf:
+                    - {type: string}
+                    - {type: array, minItems: 1, items: {type: string}}
+                    - {type: array, minItems: 1, items: {type: integer}}
+                    - type: array
+                      minItems: 1
+                      items: {type: array, items: {type: integer}}
+                encoding_format: {type: string, enum: [float, base64]}
+                dimensions: {type: integer, minimum: 1}
+            example: {model: embedding, input: 反向代理}
+      responses:
+        '200':
+          description: 向量及上游可提供的用量
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [model, object, data]
+                properties:
+                  model: {$ref: '#/components/schemas/Alias'}
+                  object: {type: string, const: list}
+                  data:
+                    type: array
+                    minItems: 1
+                    items:
+                      type: object
+                      required: [index, object, embedding]
+                      properties:
+                        index: {type: integer, minimum: 0}
+                        object: {type: string, const: embedding}
+                        embedding:
+                          oneOf:
+                            - {type: array, minItems: 1, items: {type: number}}
+                            - {type: string}
+                  usage: {$ref: '#/components/schemas/Usage'}
+        default: {$ref: '#/components/responses/Failure'}
+components:
+  securitySchemes:
+    consumerBearer:
+      type: http
+      scheme: bearer
+      description: 单个 Authorization 头，使用 AI 路由策略的业务密钥
+    consumerKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: AI 路由策略的业务密钥，使用本字段时省略 Authorization
+  responses:
+    Failure:
+      description: |
+        400 请求无效或协议不支持，401 业务密钥无效，403 来源受限，404 路径或模型不存在，
+        405 方法不匹配，408 读取超时，413 请求超限，415 媒体类型不受支持，429 额度或并发受限。
+        5xx 表示配置或服务暂不可用。路由和策略拒绝时响应体可能为空。上游错误请查看 error.code 是否为 provider_error。
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: object
+                required: [message, type, code]
+                properties:
+                  message: {type: string}
+                  type: {type: string, enum: [invalid_request_error, rate_limit_error, api_error]}
+                  code: {type: string, description: 网关错误标识，用于区分策略、部署和上游错误}
+          example: {error: {type: invalid_request_error, code: model_unavailable, message: Not Found}}
+  schemas:
+    Alias:
+      type: string
+      pattern: '^[A-Za-z0-9._:-]+(?:/[A-Za-z0-9._:-]+)*$'
+      maxLength: 128
+      not: {pattern: '\.\.|(?:^|/)\.(?:/|$)'}
+      description: 当前 AI 路由公开的模型别名
+    Usage:
+      type: [object, 'null']
+      properties:
+        prompt_tokens: {type: [integer, 'null'], minimum: 0}
+        completion_tokens: {type: [integer, 'null'], minimum: 0}
+        total_tokens: {type: [integer, 'null'], minimum: 0}
+    ToolCall:
+      type: object
+      description: 完整消息中的函数调用。流式增量中字段可能分批出现
+      properties:
+        id: {type: string}
+        index: {type: integer, minimum: 0}
+        type: {type: string, const: function}
+        function:
+          type: object
+          properties:
+            name: {type: string}
+            arguments: {type: string, description: JSON 编码的参数。流式响应中按同一调用索引拼接后再解析}
+    Tool:
+      type: object
+      required: [type, function]
+      properties:
+        type: {type: string, const: function}
+        function:
+          type: object
+          required: [name]
+          properties:
+            name: {type: string}
+            description: {type: string}
+            parameters: {type: object, description: 工具参数的 JSON Schema}
+            strict: {type: boolean, description: 取值必须符合目标协议限制}
+    ChatRequest:
+      type: object
+      required: [model, messages]
+      properties:
+        model: {$ref: '#/components/schemas/Alias'}
+        messages:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [role]
+            properties:
+              role: {type: string, description: 使用文本对话时选用 system、user、assistant}
+              content:
+                description: 跨协议调用建议使用纯文本，其他类型须由目标适配器支持
+                type: [string, array, 'null']
+              tool_calls: {type: array, items: {$ref: '#/components/schemas/ToolCall'}}
+              tool_call_id: {type: string, description: 工具结果消息关联的调用 ID}
+        stream: {type: boolean, default: false}
+        stream_options:
+          type: object
+          properties:
+            include_usage: {type: boolean, description: 仅供流式调用使用，实际用量取决于上游报告}
+        n: {type: integer, minimum: 1, description: 使用 Anthropic 和 Gemini 协议时仅支持 1}
+        max_tokens: {type: integer, minimum: 1}
+        max_completion_tokens: {type: integer, minimum: 1, description: 跨协议调用时与 max_tokens 二选一}
+        temperature: {type: number}
+        top_p: {type: number}
+        stop:
+          oneOf:
+            - {type: string}
+            - {type: array, items: {type: string}}
+        tools: {type: array, items: {$ref: '#/components/schemas/Tool'}}
+        tool_choice:
+          oneOf:
+            - {type: string, enum: [none, auto, required]}
+            - type: object
+              required: [type, function]
+              properties:
+                type: {type: string, const: function}
+                function:
+                  type: object
+                  required: [name]
+                  properties: {name: {type: string}}
+        response_format:
+          type: object
+          required: [type]
+          description: 使用结构化输出前请核对协议适配器及实际模型是否支持该格式
+          properties:
+            type: {type: string, enum: [text, json_object, json_schema]}
+            json_schema:
+              type: object
+              required: [name, schema]
+              properties:
+                name: {type: string}
+                description: {type: string}
+                strict: {type: boolean}
+                schema: {type: object}
+          if: {properties: {type: {const: json_schema}}}
+          then: {required: [json_schema]}
+    ChatResponse:
+      type: object
+      required: [id, object, created, model, choices]
+      properties:
+        id: {type: string}
+        object: {type: string, const: chat.completion}
+        created: {type: integer}
+        model: {$ref: '#/components/schemas/Alias'}
+        choices:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [index, message]
+            properties:
+              index: {type: integer, minimum: 0}
+              message:
+                type: object
+                required: [role]
+                properties:
+                  role: {type: string}
+                  content: {type: [string, array, 'null']}
+                  tool_calls: {type: array, items: {$ref: '#/components/schemas/ToolCall'}}
+              finish_reason: {type: [string, 'null']}
+        usage: {$ref: '#/components/schemas/Usage'}
+    ChatChunk:
+      type: object
+      required: [id, object, created, model, choices]
+      properties:
+        id: {type: string}
+        object: {type: string, const: chat.completion.chunk}
+        created: {type: integer}
+        model: {$ref: '#/components/schemas/Alias'}
+        choices:
+          type: array
+          description: 仅含用量的事件中允许为空
+          items:
+            type: object
+            required: [index, delta]
+            properties:
+              index: {type: integer, minimum: 0}
+              delta:
+                type: object
+                properties:
+                  role: {type: string}
+                  content: {type: [string, array, 'null']}
+                  tool_calls: {type: array, items: {$ref: '#/components/schemas/ToolCall'}}
+              finish_reason: {type: [string, 'null']}
+        usage: {$ref: '#/components/schemas/Usage'}

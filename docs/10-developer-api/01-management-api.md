@@ -10,16 +10,19 @@
 > - `src/runtime.rs`、`src/history.rs` — 预览、发布、版本与审计
 > - `src/tls.rs`、`src/metrics.rs`、`src/metrics/dashboard.rs`、`src/metrics/targets.rs` — 证书和统计
 > - `src/llm.rs`、`src/llm/usage.rs` — 推理服务的响应与用量统计
+> - `src/ai.rs`、`src/ai/validation.rs`、`src/ai/stats.rs` — AI 部署校验、选择与计数
 > - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
 >
 > **维护提示** — 调整路径、权限、字段、默认值或错误处理时，连同同目录的 OpenAPI 定义和控制台调用方一起核对
-> **最后验证** — 2026-12-31（macOS 下核对源码、OpenAPI 结构和请求示例，原有管理流程另经真实网关冒烟和浏览器测试，新增单点登录未接入生产身份提供方）
+> **最后验证** — 2026-12-31（macOS 下核对两份 OpenAPI 及示例，使用隔离网关验证含 AI 部署的配置、试算和指标响应。未接入生产身份提供方或商业模型供应商）
 
 ## 一、确认管理入口
 
 按任务配置可参考[访问密钥](./02-access-keys.md)与[单点登录](../03-config/02-single-sign-on.md)。指标响应的 `startedAt` 表示本次网关进程统计开始时间，分钟图表据此排除启动之前的空白窗口。
 
 管理端默认使用 `http://127.0.0.1:9080`。可用 `--admin` 或 `GATEPINE_ADMIN` 改变监听地址。该端口直接提供 HTTP，跨主机访问时应在受控管理网络中使用加密通道。下文除 `/healthz` 外，路径都以 `/admin/v1` 为前缀。[OpenAPI 3.1 接口定义](./openapi.yaml)列出了完整路径、请求体和返回类型。
+
+管理接口用于发布 AI 配置、读取部署统计。应用调用模型时应按 [AI 业务 API](./03-ai-api.md) 选择业务监听地址和业务凭据，单独生成客户端。
 
 在默认地址执行以下只读检查。第一个请求返回 `initialized`、`requiresBootstrapToken` 和 `version`。第二个请求只返回状态码，`200` 表示运行快照就绪，`503` 表示尚未就绪。空配置也可以就绪，因此还需单独验证业务入口和上游。
 
@@ -121,6 +124,14 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 
 仅 `action=redirect` 可指定非零 `redirectCode`。支持 `301`、`302`、`303`、`307`、`308`，省略或设置 `0` 时实际返回 `307`。`POST /simulate` 命中重定向时，管理接口仍返回 `200`，响应体额外包含实际生效的 `redirectCode`。其余动作和未命中时省略该字段。试算的 `target` 隐去重定向地址中的查询串与片段。将接口定义中的试算请求路径改为 `/old`，可验证 `legacy` 路由返回 `redirectCode=308`、`target=/api/items`。
 
+### 3、随完整配置发布 AI 部署
+
+`config.aiTargets` 是可选部署列表，最多 512 项。没有部署时响应省略此字段，读取方可按空数组处理。更新已有网关时应原样保留未知资源，避免旧版客户端回写配置时移除部署。字段、来源约束和凭据绑定见[接入 AI 网关](../03-config/03-ai-gateway.md)。
+
+1. 在同一份候选快照中加入 HTTP(S) 服务、含 `apiKeyEnv` 的策略、绑定该策略的 `action=ai` 路由和至少一个通过 `routeId` 引用它的部署。部署的 `serviceId` 负责选择服务，路由上的 `serviceId` 留空。预览、试算和读取配置使用 `config:read`，发布与回滚使用 `config:write`。
+2. 以[回环示例](../../examples/ai-loopback.json)为 `config`，试算时传入 `listenerId=demo-web`、`host=127.0.0.1`、`method=POST`、`path=/ai/v1/chat/completions`。命中后 `action` 为 `ai`，`routeId` 和 `target` 均为 `demo-ai`，`path` 为 `/v1/chat/completions`。试算不接收推理请求体，也不决定具体部署。
+3. 发布后用业务密钥调用模型列表，再发起实际推理。预览会核对引用和配置约束，运行时才检查环境变量中的凭据和供应商地址。管理快照只应包含环境变量名。
+
 ## 四、查询历史和恢复配置
 
 `GET /revisions` 按版本降序返回最近 100 个发布记录。`GET /revisions/{revision}` 只返回版本号和配置。版本 0 始终表示初始空配置，历史列表中没有该项。请求已超出保留范围的版本返回 `422`。
@@ -170,7 +181,7 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 
 ### 2、读取推理服务统计
 
-仅 `http`、`https`、`h2c` 上游可设置 `services[].llm=true`。默认关闭。显式标记的服务经代理处理后才会产生推理统计，首条记录前 `GET /metrics` 省略 `llm`。有记录时 `llm` 返回进程累计值，`llm.services` 按服务 `id` 拆分，最多保留 256 个服务 ID，其余汇入 `<other>`。
+普通代理仅在上游服务设置 `llm=true` 时采集推理统计，支持 `http`、`https`、`h2c`，默认关闭。AI 路由自动观察实际选中服务返回的推理响应。模型列表由网关本地生成，不计入推理统计。首条记录前 `GET /metrics` 省略 `llm`。有记录时 `llm` 返回进程累计值，`llm.services` 按服务 `id` 拆分，最多保留 256 个服务 ID，其余汇入 `<other>`。
 
 除请求数、错误数和进出字节数外，整体与服务项共用以下字段。
 
@@ -180,7 +191,23 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 | `streams` | 响应类型为 `text/event-stream` 的次数 |
 | `firstByteMs` | 有数据帧的请求从开始到首个非空响应数据帧的平均毫秒数，无样本时为 `null`。数据帧可能只含元数据，因此此值不能用作首个模型令牌耗时 |
 
-用量解析仅观察未压缩的 `application/json`、`application/*+json` 和 SSE 响应。单个 JSON 或 SSE 事件上限 64 KiB，整个 SSE 流的观察上限 8 MiB，最多同时观察 128 个响应。压缩、超限或没有空余观察名额时，仍可累计请求数、字节数等基础统计。只有状态为 2xx 且具备完整用量时才纳入样本，同一响应采用最后一次有效累计值。
+被动观察仅解析未压缩的 `application/json`、`application/*+json` 和 SSE 响应。单个 JSON 或 SSE 事件的观察上限为 64 KiB，整个 SSE 流的观察上限为 8 MiB，最多同时观察 128 个响应。压缩、超限或没有空余观察名额时，仍可累计请求数、字节数等基础统计。只有状态为 2xx 且具备完整用量时才纳入样本，同一响应采用最后一次有效累计值。
+
+AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出用量，大向量响应也能纳入样本。观察上限与业务接口实际允许的响应大小不同。
+
+### 3、核对 AI 部署统计
+
+已配置部署时，具备 `metrics:read` 的访问密钥或登录会话可从 `GET /metrics` 读取 `ai.targets`。按 `id` 与当前快照中的 `aiTargets` 关联，查询别名、路由和服务。未配置部署时省略 `ai`。读取部署配置另需 `config:read`。
+
+| 字段 | 含义 |
+|---|---|
+| `requests`、`errors` | 获准使用部署时计一次尝试，含后续参数转换失败。以非 2xx 结束的尝试计入错误。一次业务请求可能从主部署切换到备用部署，跨部署求和会重复计入同一业务请求 |
+| `active` | 当前占用的部署并发名额，含流式传输 |
+| `limited` | 当前部署因并发上限、每分钟额度或冷却拒绝尝试的次数。触发全局 AI 限制时尚未选部署，不计入此项 |
+| `cooldownSeconds` | 剩余冷却秒数，向上取整。部署尝试以 `429` 或 `503` 结束后冷却 10 秒 |
+| `inputTokens`、`outputTokens`、`usageSamples` | 按部署累计的输入、输出用量及有效样本数，与 `llm.services` 是同一批响应的不同汇总维度，不能累加作为账单 |
+
+相同部署 ID 下，调整权重、优先级、别名或限额时保留当前计数和冷却状态。变更 `provider`、`serviceId`、`model`、`basePath` 或 `keyEnv` 时重新累计。移除部署后当前统计中不再返回该行。
 
 ## 七、处理错误与验证契约
 
@@ -196,9 +223,9 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 | `429` | 降低登录或密码操作频率，再退避重试 |
 | `500`、`503` | 检查身份服务、数据库与后台任务。`/healthz` 的 `503` 使用空响应体，恢复失败时仍可通过管理端修正配置 |
 
-在已安装 `openapi-spec-validator` 的开发环境，从仓库根目录执行以下检查。第一条检查接口定义，第二条检查文档结构与相对链接。跨资源约束、文件可用性和监听冲突仍需在目标实例预览时验证。
+在已安装 `openapi-spec-validator` 的开发环境，从仓库根目录执行以下检查。第一条检查两份接口定义，第二条检查文档结构与相对链接。跨资源约束、文件可用性和监听冲突仍需在目标实例预览时验证。
 
 ```bash
-python3 -m openapi_spec_validator docs/10-developer-api/openapi.yaml
+python3 -m openapi_spec_validator docs/10-developer-api/openapi.yaml docs/10-developer-api/ai-openapi.yaml
 npm run docs:check:strict
 ```

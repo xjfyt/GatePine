@@ -1,0 +1,91 @@
+# AI 业务 API
+
+> **对应代码**
+> - `src/web.rs`、`src/policy.rs` — 业务路由和客户端鉴权
+> - `src/ai.rs`、`src/ai/request.rs` — 模型列表、部署选择、输入校验与错误码
+> - `src/ai/adapters.rs`、`src/ai/adapters/openai.rs` — 协议转换、响应格式和用量
+> - `src/ai/adapters/sse.rs` — 事件边界、结束标记和中断
+> - `src/ai/stats.rs` — 并发、请求额度与冷却
+> - `tests/test_ai_gateway.py` — 回环供应商和隔离网关验证
+>
+> **维护提示** — 修改客户端凭据、端点、流式协议、参数支持和错误码时同步更新业务 OpenAPI
+> **最后验证** — 2026-12-31（macOS 下用调试构建和回环上游核对三种协议的 JSON、SSE 分块、模型列表、向量及错误响应。未接入商业模型供应商）
+
+## 一、确定业务地址与凭据
+
+从已发布的 HTTP(S) 监听、域名和 AI 路由前缀拼出业务地址。使用[业务 OpenAPI 3.1](./ai-openapi.yaml) 生成客户端时，把示例 `servers` 换成自己的业务地址。模型调用与[管理 API](./01-management-api.md) 分开配置，业务客户端只持有访问策略指定的调用密钥。
+
+| 客户端设置 | [回环示例](../../examples/ai-loopback.json)中的值 |
+|---|---|
+| 业务地址 | `http://127.0.0.1:18081/ai` |
+| 自动追加 `/chat/completions` 的 SDK 基础地址 | `http://127.0.0.1:18081/ai/v1` |
+| 模型名 | `chat`。填部署公开的 `alias`，上游真实模型名由网关替换 |
+| 鉴权 | `Authorization: Bearer <业务密钥>` 或 `X-API-Key: <业务密钥>`。只能发送一个凭据头，禁止重复 |
+
+路由前缀为 `/` 时直接从 `/v1` 开始拼接。跨主机时使用受信任的 HTTPS 地址。全部接口均拒绝查询参数。业务请求头中不要携带管理凭据或供应商凭据。部署方式及环境变量见[接入 AI 网关](../03-config/03-ai-gateway.md)。
+
+## 二、选择请求与响应格式
+
+以下路径均相对于业务地址。POST 请求发送未压缩的 `application/json` 正文，最多 2 MiB，读取时限 15 秒。策略可施加更低的正文上限。对包含大量小元素的 JSON 另有结构复杂度限制。
+
+进程内 AI POST 默认最多同时处理 32 个，启动时可用 `GATEPINE_AI_MAX_INFLIGHT` 设为 1 至 1024。单部署 `maxConcurrency` 另行生效。名额从读取请求体前一直保留到响应完成或取消，长时间未读完的流也会占用名额。
+
+### 1、查询可见模型
+
+`GET /v1/models` 按路由和服务来源规则过滤、去重并排序。返回的 `data[].id` 可直接用作推理请求的 `model`。此调用不连接供应商，也不检查模型是否支持向量化、是否在冷却或是否仍有剩余额度。
+
+```json
+{"object":"list","data":[{"id":"chat","object":"model","created":0,"owned_by":"gatepine"}]}
+```
+
+### 2、提交对话
+
+`POST /v1/chat/completions` 要求非空 `model` 和非空 `messages` 数组。跨协议路由宜先用文本消息验证，同一别名下的部署应支持调用方所需的参数。不要在 JSON 中加入上游地址、密钥或传输头。附加参数是否支持取决于上游协议和具体模型。
+
+```json
+{"model":"chat","messages":[{"role":"user","content":"请用一句话介绍反向代理"}],"stream":false}
+```
+
+省略 `stream` 或设为 `false` 时，成功响应是 JSON，常规文本位于 `choices[].message.content`。返回的 `model` 仍为请求别名。上游有报告时可读取 `usage.prompt_tokens` 和 `usage.completion_tokens`。缺少用量时应记录为未知。
+
+非流式上游 JSON 正文最大 8 MiB，收到响应头后最多读取 120 秒。结构过于复杂的 JSON 也可能被拒绝。
+
+使用函数工具时，`tools[].function.parameters` 传 JSON Schema。模型生成的函数调用可从 `message.tool_calls` 读取，`function.arguments` 是 JSON 字符串。由应用校验并执行工具，随后用 `role=tool` 和匹配的 `tool_call_id` 回传结果。使用结构化输出时，`response_format` 的取值须与协议和实际模型匹配。将 Anthropic 与 Gemini 部署放在同一别名下时，建议使用单个候选结果，并省略两者语义不同的 `json_schema.strict`。
+
+### 3、读取流式响应
+
+将 `stream` 设为布尔值 `true`，使用支持 SSE 的 HTTP 客户端逐事件读取 `text/event-stream`。必须先检查响应状态，传输过程中一次读取可能包含多个事件，也可能只有半个 UTF-8 字符。
+
+1. 按 SSE 事件边界组装 `data`，不要逐网络分片调用 JSON 解析器。遇到 `[DONE]` 后正常结束。
+2. 其余 `data` 按 JSON 解析。遍历 `choices`，按 `index` 拼接各自的 `delta.content`。工具参数再按 `delta.tool_calls[].index` 分组拼接，收齐后解析。只有角色或结束原因的块可能没有文本。用量块的 `choices` 可以为空。
+3. 看到 `finish_reason` 后仍应读到结束标记，以接收末尾用量。连接提前断开时将会话标为未完成。网关不会在已发送的响应后切换到另一部署重放。
+
+上游单个 SSE 事件上限 256 KiB，读取下一个有效分块的时限为 120 秒。已开始传输时若遇到解码错误、超限或上游中断，客户端可能已收到 `200`，但收不到 `[DONE]`。
+
+### 4、生成向量
+
+`POST /v1/embeddings` 只选择 `openai` 协议的部署，输入包含 `model` 和 `input`，不支持流式传输。以下请求需要另行配置名为 `embedding` 的向量模型。按 `data[].index` 对应原始输入，从 `data[].embedding` 读取结果。上游仅报告输入用量时，网关统计将输出用量记为 0，响应中的 `usage` 仍可省略 `completion_tokens`。
+
+```json
+{"model":"embedding","input":["反向代理","静态网站"]}
+```
+
+## 三、区分错误与重试边界
+
+客户端先检查 HTTP 状态和响应类型。AI 模块生成的错误使用下列 JSON 结构，入口路由或策略拒绝时可能没有正文。上游错误以 `provider_error` 返回，不回传上游原始错误内容。
+
+```json
+{"error":{"type":"invalid_request_error","code":"model_unavailable","message":"Not Found"}}
+```
+
+| HTTP 状态或错误码 | 如何处理 |
+|---|---|
+| `400` | 去除查询参数，核对 JSON、消息数组、模型能力和所选协议。`unsupported_request` 表示参数无法转换 |
+| `401`、`403` | 检查业务密钥头是否唯一、来源是否被策略或目标服务拒绝。若错误码为 `provider_error`，由运维人员核查供应商侧返回的状态 |
+| `404`、`405` | 检查监听、域名、前缀、方法和路径。`404 model_unavailable` 表示别名不在该路由内 |
+| `408`、`413`、`415` | 检查正文上传时间、体积、结构复杂度、媒体类型和压缩设置 |
+| `429` | `gateway_busy` 表示全局 AI 并发已满，`target_unavailable` 表示部署当前无法接收请求。策略和上游也可能限流。降低并发并退避 |
+| `502`、`504` | 核对连接、超时、响应媒体类型和返回格式。`invalid_provider_response` 表示网关无法接受或转换上游响应 |
+| `503` | 检查客户端密钥环境是否就绪、服务是否可用。`provider_unavailable` 时优先核对供应商密钥及其绑定的源地址 |
+
+一次请求最多向三个部署发起尝试。只有上游明确返回 `429` 或 `503`、还有候选且尚未开始向客户端输出时，网关才会切换部署。连接失败、超时和响应解析失败不自动重放。调用方在连接中断后也不能假设上游尚未执行，应先核对请求结果和[部署统计](./01-management-api.md)。
