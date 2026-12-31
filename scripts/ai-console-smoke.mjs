@@ -129,7 +129,18 @@ try {
     assert.ok(!overflow, name + ' horizontal overflow')
     if (!screenshots) return
     await mkdir(screenshots, { recursive: true })
-    await page.screenshot({ path: join(screenshots, name + '.png'), animations: 'disabled', fullPage: !await dialog.count() })
+    const fullPage = !await dialog.count()
+    if (fullPage) await page.locator('.gp-toast.success').waitFor({ state: 'hidden' })
+    const offset = fullPage && await page.evaluate(() => {
+      const top = window.scrollY
+      window.scrollTo({ top: 0, behavior: 'instant' })
+      return top
+    })
+    try {
+      await page.screenshot({ path: join(screenshots, name + '.png'), animations: 'disabled', fullPage })
+    } finally {
+      if (offset) await page.evaluate(top => window.scrollTo({ top, behavior: 'instant' }), offset)
+    }
   }
   await page.goto(url)
   await page.locator('input[name=username]').fill(user.username)
