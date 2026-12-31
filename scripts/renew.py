@@ -208,12 +208,83 @@ class Management:
             raise Problem(f"管理 API {path} 响应不确定，请核对发布历史") from None
 
 
+CERTBOT_CONFIG = "/etc/letsencrypt"
+
+
+def acme_directory(value):
+    # Validate the original spelling: URL parsers can silently drop whitespace,
+    # empty fragments and path components, or normalize an ambiguous address.
+    if len(value) > 1024:
+        return False
+    match = re.fullmatch(
+        r"https://(?:\[([0-9A-Fa-f:.]+)\]|([A-Za-z0-9.-]+))"
+        r"(?::([0-9]{1,5}))?(/[A-Za-z0-9._~/-]+)", value)
+    if not match:
+        return False
+    ipv6, host, port, path = match.groups()
+    if (port and not 1 <= int(port) <= 65535) or "//" in path or any(
+            part in (".", "..") for part in path.split("/")):
+        return False
+    try:
+        if ipv6:
+            ipaddress.IPv6Address(ipv6)
+            return True
+        if re.fullmatch(r"[0-9.]+", host):
+            return str(ipaddress.IPv4Address(host)) == host
+    except ValueError:
+        return False
+    return len(host) <= 253 and all(
+        re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", part)
+        for part in host.split("."))
+
+
+def acme_path(value):
+    return (len(value) <= 512 and not value.endswith(" ")
+            and re.fullmatch(r"/[A-Za-z0-9_./ -]+", value) is not None
+            and all(part.strip() and part not in (".", "..") for part in value[1:].split("/")))
+
+
+def acme_server(args):
+    if args.acme_directory is None:
+        if args.acme_ca_file is not None:
+            raise Problem("--acme-ca-file 需要同时指定 --acme-directory")
+        return []
+    if args.source not in ("webroot", "dns"):
+        raise Problem("自定义 ACME 目录仅适用于 webroot 或 dns 签发")
+    if not acme_directory(args.acme_directory):
+        raise Problem("--acme-directory 须为带目录路径的 HTTPS 地址，不能带凭据、查询或片段")
+    if not acme_path(args.config_dir) or args.config_dir == CERTBOT_CONFIG:
+        raise Problem("自定义 ACME 目录需要单独指定 --config-dir 绝对路径，不能使用默认目录")
+    if args.acme_ca_file is not None and not acme_path(args.acme_ca_file):
+        raise Problem("--acme-ca-file 须为受信 PEM 文件的绝对路径")
+    return ["--server", args.acme_directory]
+
+
+def check_acme_files(args):
+    # Only reached for an explicit --apply. Recheck both paths on every tick.
+    try:
+        config = Path(args.config_dir).resolve()
+        if config == Path(CERTBOT_CONFIG).resolve() or (config.exists() and not config.is_dir()):
+            raise Problem("自定义 ACME 签发需独立的非默认 Certbot 配置目录")
+    except (OSError, RuntimeError, ValueError):
+        raise Problem("无法核对自定义 ACME 签发配置目录") from None
+    if args.acme_ca_file is not None:
+        try:
+            if not Path(args.acme_ca_file).is_file():
+                raise OSError
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations(cafile=args.acme_ca_file)
+        except (OSError, ValueError):
+            raise Problem("ACME CA 文件不可读或缺少可解析的 PEM 证书，已停止本轮") from None
+
+
 def certbot_command(args):
+    server = acme_server(args)
     if not (args.domain and args.email and args.agree_tos):
         raise Problem("Certbot 模式需明确提供域名、邮箱及 --agree-tos")
     argv = ["certbot", "certonly", "--non-interactive", "--keep-until-expiring",
-            "--cert-name", args.id, "--config-dir", str(args.config_dir),
-            "--agree-tos", "--email", args.email]
+            "--cert-name", args.id, "--config-dir", str(Path(args.config_dir)),
+            "--agree-tos", "--email", args.email, *server]
     for flag, path in [("--work-dir", args.work_dir), ("--logs-dir", args.logs_dir)]:
         if path:
             argv.extend([flag, str(path)])
@@ -258,6 +329,8 @@ def issue(args):
     if args.dns_credentials:
         private_file(args.dns_credentials)
     env = {k: v for k, v in os.environ.items() if not k.startswith("GATEPINE_")}
+    if args.acme_ca_file is not None:
+        env["REQUESTS_CA_BUNDLE"] = args.acme_ca_file
     try:
         subprocess.run(certbot_command(args), check=True, timeout=600, env=env,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -423,7 +496,10 @@ def parser():
     p.add_argument("--create-port", type=int, help="新监听器在进程内使用的端口")
     p.add_argument("--source", choices=("pem", "webroot", "dns"), default="pem")
     p.add_argument("--pem-dir", type=Path)
-    p.add_argument("--config-dir", type=Path, default=Path("/etc/letsencrypt"))
+    # Check paths before pathlib coalesces repeated slashes and dot segments.
+    p.add_argument("--config-dir", default=CERTBOT_CONFIG, help="Certbot 配置目录，自定义 ACME 时指定独立绝对路径")
+    p.add_argument("--acme-directory", help="受信 ACME 服务的完整 HTTPS 目录地址，仅适用于 webroot 或 dns")
+    p.add_argument("--acme-ca-file", help="仅传给 Certbot 的 ACME 服务 CA 文件，需同时指定 --acme-directory")
     p.add_argument("--work-dir", type=Path, help="Certbot 工作目录")
     p.add_argument("--logs-dir", type=Path, help="Certbot 日志目录")
     p.add_argument("--domain", action="append", help="所有签发域名，重复传入")
@@ -471,6 +547,7 @@ def settings(args):
             or (args.listener and not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", args.listener))):
         raise Problem("请检查证书 ID、端口、预警天数和 SNI")
     if args.source == "pem":
+        acme_server(args)
         if not args.pem_dir:
             raise Problem("PEM 模式需提供 --pem-dir")
         directory = args.pem_dir
@@ -478,7 +555,7 @@ def settings(args):
         if args.pem_dir:
             raise Problem("Certbot 模式从配置目录读取证书，请勿传入 --pem-dir")
         certbot_command(args)
-        directory = args.config_dir / "live" / args.id
+        directory = Path(args.config_dir) / "live" / args.id
     return directory
 
 
@@ -518,6 +595,13 @@ def run(args):
 
 
 def check(args, directory, attempt):
+    if args.acme_directory is not None:
+        if not args.apply:
+            print("自定义 ACME 参数检查完成，未读取文件、联网或发布")
+            return 0
+        attempt.stage = "issue"
+        check_acme_files(args)
+        attempt.stage = "access"
     if not args.apply and args.source != "pem" and not directory.exists():
         print("离线检查完成，尚无本地证书。未调用 Certbot 或管理 API")
         return 0

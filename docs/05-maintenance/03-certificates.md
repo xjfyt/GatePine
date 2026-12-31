@@ -6,21 +6,22 @@
 > - `src/tls/renewal.rs` — 按证书 ID 读取和校验任务报告
 > - `tests/test_renew.py` — 定时检查、模拟管理接口与本地 TLS 回归
 > - `deploy/systemd/gatepine-renew@.service` — Linux 单域名 HTTP-01 进程模板
+> - `tests/test_renew_acme.py` — 内网签发选项和信任边界
 >
 > **维护提示** — 证书目录、管理权限、版本或 Certbot 参数变化时核对
-> **最后验证** — 2027-01-01（本次静态核对续期报告契约。此前已在本机网关验证挑战路径、TLS 绑定、跨周期轮换与回滚。未向公网申请证书或注册系统服务）
+> **最后验证** — 2027-01-01（本次静态核对续期报告和自定义 ACME 参数。此前已在本机网关验证挑战路径、TLS 绑定、跨周期轮换与回滚。未向公网申请证书或注册系统服务）
 
 ## 一、确定使用方式
 
-使用 Python 3.9 及以上版本在运维机运行脚本。默认只检查本地文件，既不联网，也不调用 Certbot。仅明确添加 `--apply` 才允许联网及发布。缺省运行一次。可用 `--watch` 在同一进程内定时检查，或通过宿主机的调度程序执行单次任务。
+使用 Python 3.9 及以上版本在运维机运行脚本。默认离线检查参数和适用的本地证书文件，不调用 Certbot。指定自定义 ACME 目录时，离线模式只检查参数。仅明确添加 `--apply` 才允许联网及发布。缺省运行一次。可用 `--watch` 在同一进程内定时检查，或通过宿主机的调度程序执行单次任务。
 
 | 来源 | 适用场景 | 运行前准备 |
 |---|---|---|
-| `pem` | 私有 CA、已有签发程序、外部 Certbot | 同一目录的 `fullchain.pem` 和未加密的 `privkey.pem`，限制读取权限 |
-| `webroot` | 公网 HTTP 入口可用 | 安装 Certbot，配置只读挑战目录和 HTTP 80 路由 |
-| `dns` | 通配符或仅内网提供业务服务的公开域名 | 安装 Certbot 与对应 DNS 插件，准备仅有必要权限的凭据文件 |
+| `pem` | 已有签发程序、外部 Certbot 或只提供 PEM 的私有 CA | 同一目录的 `fullchain.pem` 和未加密的 `privkey.pem`，限制读取权限 |
+| `webroot` | 签发机构可访问 HTTP 挑战入口 | 安装 Certbot，配置只读挑战目录和 HTTP 80 路由 |
+| `dns` | 通配符或无法开放 HTTP 挑战入口的域名 | 安装 Certbot 与对应 DNS 插件，准备仅有必要权限的凭据文件 |
 
-[Certbot 稳定版使用说明](https://eff-certbot.readthedocs.io/en/stable/using.html)给出了证书命名、路径和续签选项。[Let's Encrypt 验证方式](https://letsencrypt.org/docs/challenge-types/)说明了 HTTP-01 和 DNS-01 对域名、网络的要求。这里使用外部 Certbot 的 `certonly --keep-until-expiring` 模式，由 Certbot 决定是否需要重新签发。GatePine 镜像无需安装 Certbot。
+[Certbot 稳定版使用说明](https://eff-certbot.readthedocs.io/en/stable/using.html)给出了证书命名、路径和续签选项。[Let's Encrypt 验证方式](https://letsencrypt.org/docs/challenge-types/)说明了 HTTP-01 和 DNS-01 对域名、网络的要求。这里使用外部 Certbot 的 `certonly --keep-until-expiring` 模式，由 Certbot 决定是否需要重新签发。GatePine 镜像无需安装 Certbot。内网 CA 提供 ACME 目录时，按第九节指定服务和信任根。
 
 ## 二、检查和替换同一 ID
 
@@ -55,7 +56,7 @@ volumes:
   - /srv/acme/.well-known/acme-challenge:/data/sites/acme:ro
 ```
 
-3. 创建 HTTP 监听器 `web`，地址 `0.0.0.0:8080`。在每个待签域名的路由下添加下列规则并发布。不要为该规则配置鉴权、SPA 回退或重定向。外部 TCP 80 必须能到此入口，检查域名的 A 和 AAAA 记录。
+3. 创建 HTTP 监听器 `web`，地址 `0.0.0.0:8080`。在每个待签域名的路由下添加下列规则并发布。不要为该规则配置鉴权、SPA 回退或重定向。从签发机构的验证网络确认 TCP 80 可以到达此入口，检查域名的 A 和 AAAA 记录。
 
 ```json
 {
@@ -104,7 +105,7 @@ python3 -u scripts/renew.py --watch --apply --id portal \
 - 自动模式不创建或重新绑定监听器，也不能绕过预览警告。指定 `--listener` 可约束到某一个已绑定入口。证书丢失、域名不匹配、有效期无法确认、候选证书未延长有效期，都会中止本轮。Certbot 的所有 `--domain` 须与已绑定证书的域名集合一致，候选证书必须覆盖全部原有名称。
 - 完成后等待 12 小时再检查，可设为 1 至 24 个整小时。每轮串行运行，失败后输出错误并按相同间隔重试，不会连续触发签发。收到 SIGINT 或 SIGTERM 后停止等待，已开始的发布和必要回滚完成后退出。
 - 持续模式必须指定 `--token-file`。该文件应限制为 0400 或 0600，使用普通文件，避免软链接。每轮重新打开，可原子替换已轮换的访问密钥。请按访问密钥的独立有效期安排更换，监控日志里的 401、403 和到期预警。
-- 使用现有 Certbot 定时器或私有 CA 时，改用 `--source pem --pem-dir /srv/certs/portal`，去掉 Certbot 专用选项。此模式只会同步已有 PEM 文件。避免同时运行多个签发任务。使用外部调度器时去掉 `--watch`，保留 `--apply --renew-before-days 30`。若希望签发后立即同步，单次 PEM 同步可同时去掉到期门槛。
+- 使用现有 Certbot 定时器或由其他程序负责签发时，改用 `--source pem --pem-dir /srv/certs/portal`，去掉 Certbot 专用选项。此模式只会同步已有 PEM 文件。避免同时运行多个签发任务。使用外部调度器时去掉 `--watch`，保留 `--apply --renew-before-days 30`。若希望签发后立即同步，单次 PEM 同步可同时去掉到期门槛。
 
 持续模式将每轮结果输出到日志，收到停止信号后正常退出。单次运行使用以下退出码。
 
@@ -146,7 +147,7 @@ python3 -u scripts/renew.py --id portal --sni portal.example.com \
 | 失败时的 `errorCode` | 处理 |
 |---|---|
 | `access`、`metadata` | 核对密钥文件及权限、API 连通性、绑定、域名、有效期与配置版本 |
-| `issue`、`inspect` | 检查 Certbot 本地日志、挑战、候选链、私钥匹配、有效期和域名 |
+| `issue`、`inspect` | 检查 ACME CA 文件、Certbot 本地日志、挑战、候选链、私钥匹配、有效期和域名 |
 | `import`、`preview`、`publish` | 核对证书导入、预览警告、发布冲突和当前版本。返回丢失时先查历史 |
 | `tls_rollback` | 新版本入口验证失败，已确认发布恢复配置，仍要复核实际握手 |
 | `rollback_unconfirmed` | 入口验证失败且回滚结果不确定，立即核对当前证书、版本和其他发布者的变动 |
@@ -184,3 +185,36 @@ journalctl -u gatepine-renew@portal.service -n 50
 ```bash
 GATEPINE_TEST_BINARY=target/debug/gatepine python3 -B -m unittest discover -s tests -p test_renew.py
 ```
+
+## 九、使用内网 ACME 服务
+
+仅在 `webroot` 或 `dns` 模式下指定受信任的签发机构。脚本将 `--acme-directory` 的完整 HTTPS 目录地址交给 Certbot 的 `--server`。未指定该参数时，沿用 Certbot 原有选择。更换机构前确认授权、服务条款、域名和挑战方式。
+
+指定自定义服务时必须同时传入 `--config-dir`，为该机构准备独立的 Certbot 配置目录。禁止使用默认的 `/etc/letsencrypt`。脚本无法判断其他目录的历史用途，请人工核对账户和签发记录，建议一并分开工作目录与日志目录。
+
+| 文件参数 | 谁校验什么 |
+|---|---|
+| `--acme-ca-file` | 仅指定 `--acme-directory` 后可用。Certbot 验证 ACME 服务的 HTTPS 证书 |
+| `--ca-file` | 续期脚本验证候选证书链和 GatePine 业务入口的 TLS 握手 |
+| `--admin-ca` | 续期脚本通过 HTTPS 访问管理 API 时验证管理端证书 |
+
+三个文件均填运维机上的 PEM 信任根路径，按需提供。根据 [Certbot 5.12.1 自定义 ACME 服务说明](https://eff-certbot.readthedocs.io/en/stable/using.html#changing-the-acme-server)，脚本只在调用 Certbot 的子进程环境中用 `--acme-ca-file` 设置 `REQUESTS_CA_BUNDLE`，覆盖该进程内 Requests 默认使用的信任根。若 DNS 插件也使用 Requests，证书包需同时覆盖插件访问的服务。此设置不会更改系统信任库或对另行启动的定时器生效。
+
+以下示例对已绑定证书做离线参数检查。替换示例域名和路径，核实第三节的挑战路由后再执行。目录地址可能出现在 Certbot 日志和进程参数中，勿在路径中放置密钥。
+
+```bash
+python3 scripts/renew.py --id portal --source webroot --webroot /srv/acme \
+  --acme-directory https://acme.example.org:8443/directory \
+  --acme-ca-file /etc/gatepine/acme-root.pem \
+  --config-dir /var/lib/gatepine-renew/internal/config \
+  --work-dir /var/lib/gatepine-renew/internal/work \
+  --logs-dir /var/lib/gatepine-renew/internal/logs \
+  --domain portal.example.org --sni portal.example.org \
+  --email admin@example.org --agree-tos --token-file /etc/gatepine-renew/portal.token \
+  --ca-file /etc/gatepine/site-root.pem --connect 127.0.0.1 --port 8443
+```
+
+- 目录地址最长 1024 字符。以小写 `https://` 开头，主机填 ASCII 域名、点分十进制 IPv4 或带方括号的 IPv6，可带 1 至 5 位十进制端口，范围 1 至 65535。目录路径必须非根，只用英文字母、数字和 `/ . _ ~ -`，不含连续斜杠、`.` 或 `..` 路径段。禁止凭据、查询串、片段和百分号编码。
+- 自定义服务的 Certbot 配置目录和 ACME 信任根文件均使用最长 512 字符的绝对路径，限英文字母、数字、空格和 `/ . _ -`。避开空段、纯空格段、`.`、`..`、末尾斜杠及末尾空格。离线检查不会读取证书、检查目录实际指向或探测服务。
+- 先确认签发和发布授权，再追加 `--apply` 执行一次。脚本检查配置目录实际指向，拒绝指向默认目录的链接。若提供 ACME 信任根，脚本会先检查文件能否读取和解析，失败时停止本轮。检查通过也须核对签发结果、版本和业务入口。若失败，按第六节区分签发与入口验证错误，按第八节核对是否需要恢复。
+- 续期命令沿用同一套目录及信任根，按第五节加 `--watch` 和到期条件。切回原机构时恢复对应的参数、账户及签发目录，再核对已绑定证书。切换签发机构不会自动更新客户端的信任根。
