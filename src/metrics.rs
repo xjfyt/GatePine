@@ -1,0 +1,412 @@
+//! Request accounting is in-memory and resets on process restart. Writers touch
+//! one worker shard. Only previously unseen route labels need global admission.
+//! Formatting, sorting and RSS collection happen exclusively on a scrape.
+
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use chrono::{DateTime, SecondsFormat};
+use serde_json::{Value, json};
+
+mod export;
+#[cfg(test)]
+mod tests;
+
+const WORKERS: usize = 8;
+const MINUTES: usize = 60;
+const LOGS: usize = 100;
+const ROUTES: usize = 1024;
+const OTHER: &str = "<other>";
+const UNMATCHED: &str = "<unmatched>";
+const MINUTE_US: u64 = 60_000_000;
+
+// Non-cumulative counts on writes. Convert to cumulative buckets on export.
+const UPPER_US: [u64; 20] = [
+    100,
+    250,
+    500,
+    1_000,
+    2_500,
+    5_000,
+    10_000,
+    25_000,
+    50_000,
+    100_000,
+    250_000,
+    500_000,
+    1_000_000,
+    2_500_000,
+    5_000_000,
+    10_000_000,
+    15_000_000,
+    30_000_000,
+    60_000_000,
+    120_000_000,
+];
+
+thread_local! {
+    static WORKER: usize = {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        NEXT.fetch_add(1, Relaxed) % WORKERS
+    };
+}
+
+#[derive(Clone, Copy, Default)]
+struct Traffic {
+    requests: u64,
+    errors: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+}
+
+impl Traffic {
+    fn add(&mut self, delta: Self) {
+        self.requests = self.requests.saturating_add(delta.requests);
+        self.errors = self.errors.saturating_add(delta.errors);
+        self.bytes_in = self.bytes_in.saturating_add(delta.bytes_in);
+        self.bytes_out = self.bytes_out.saturating_add(delta.bytes_out);
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "requests": self.requests, "errors": self.errors,
+            "bytesIn": self.bytes_in, "bytesOut": self.bytes_out
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Minute {
+    epoch: u64,
+    traffic: Traffic,
+}
+
+#[derive(Clone, Default)]
+struct Histogram {
+    buckets: [u64; UPPER_US.len() + 1],
+    sum_ns: u128,
+    max_us: u64,
+}
+
+impl Histogram {
+    fn observe(&mut self, duration: Duration) {
+        let us = duration.as_nanos().div_ceil(1_000).min(u64::MAX as u128) as u64;
+        let bucket = UPPER_US.partition_point(|&limit| limit < us);
+        self.buckets[bucket] += 1;
+        self.sum_ns = self.sum_ns.saturating_add(duration.as_nanos());
+        self.max_us = self.max_us.max(us);
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (count, delta) in self.buckets.iter_mut().zip(other.buckets) {
+            *count += delta;
+        }
+        self.sum_ns = self.sum_ns.saturating_add(other.sum_ns);
+        self.max_us = self.max_us.max(other.max_us);
+    }
+
+    // Conservative bucket upper bound, clipped to the observed maximum.
+    fn percentile_ms(&self, percentile: u64) -> f64 {
+        let count: u64 = self.buckets.iter().sum();
+        let mut remaining = count.saturating_mul(percentile).div_ceil(100);
+        for (&samples, &limit) in self.buckets.iter().zip(UPPER_US.iter()) {
+            if samples >= remaining {
+                return limit.min(self.max_us) as f64 / 1_000.0;
+            }
+            remaining -= samples;
+        }
+        self.max_us as f64 / 1_000.0
+    }
+}
+
+#[derive(Clone, Default)]
+struct Event {
+    unix_us: u64,
+    route: String,
+    method: String,
+    status: u16,
+    duration_ms: f64,
+    upstream: String,
+}
+
+#[derive(Clone)]
+struct Shard {
+    total: Traffic,
+    latency: Histogram,
+    minutes: [Minute; MINUTES],
+    routes: HashMap<Arc<str>, Traffic>,
+    logs: VecDeque<Event>,
+}
+
+impl Default for Shard {
+    fn default() -> Self {
+        Self {
+            total: Traffic::default(),
+            latency: Histogram::default(),
+            minutes: [Minute::default(); MINUTES],
+            routes: HashMap::new(),
+            logs: VecDeque::new(),
+        }
+    }
+}
+
+pub struct Metrics {
+    started: Instant,
+    active: AtomicU64,
+    admitted: Mutex<HashSet<Arc<str>>>,
+    overflow: Arc<str>,
+    shards: [Mutex<Shard>; WORKERS],
+}
+
+pub struct Active(Arc<Metrics>);
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Relaxed);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn unix_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
+fn timestamp(us: u64) -> String {
+    DateTime::from_timestamp_micros(us as i64)
+        .unwrap_or_default()
+        .to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+// Only host[:port] is accepted. Never copy URLs, query strings or userinfo
+// into the log ring, even if a future adapter passes the wrong string here.
+fn safe_endpoint(endpoint: &str) -> &str {
+    if endpoint.len() <= 261
+        && endpoint.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']')
+        })
+    {
+        endpoint
+    } else {
+        "-"
+    }
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Metrics {
+    pub fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            active: AtomicU64::new(0),
+            admitted: Mutex::default(),
+            overflow: Arc::from(OTHER),
+            shards: std::array::from_fn(|_| Mutex::default()),
+        }
+    }
+
+    #[must_use = "keep the guard for the full request or connection lifetime"]
+    pub fn enter(self: &Arc<Self>) -> Active {
+        self.active.fetch_add(1, Relaxed);
+        Active(Arc::clone(self))
+    }
+
+    fn route_label(&self, name: &str) -> Arc<str> {
+        let mut labels = lock(&self.admitted);
+        if let Some(key) = labels.get(name) {
+            return Arc::clone(key);
+        }
+        if labels.len() >= ROUTES {
+            return Arc::clone(&self.overflow);
+        }
+        let key = Arc::from(name);
+        labels.insert(Arc::clone(&key));
+        key
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        route: &str,
+        method: &str,
+        status: u16,
+        duration: Duration,
+        upstream: &str,
+        bytes_in: u64,
+        bytes_out: u64,
+    ) {
+        let delta = Traffic {
+            requests: 1,
+            errors: u64::from(status >= 400),
+            bytes_in,
+            bytes_out,
+        };
+        let route = if valid_id(route) || matches!(route, "<limit>" | "<udp-drop>") {
+            route
+        } else {
+            UNMATCHED
+        };
+        let method = if method.len() <= 24
+            && method
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            method
+        } else {
+            "OTHER"
+        };
+        let upstream = safe_endpoint(upstream);
+        let mut shard = lock(&self.shards[WORKER.with(|id| *id)]);
+        let now = unix_us();
+        shard.total.add(delta);
+        shard.latency.observe(duration);
+        let epoch = now / MINUTE_US;
+        let minute = &mut shard.minutes[epoch as usize % MINUTES];
+        if minute.epoch != epoch {
+            *minute = Minute {
+                epoch,
+                ..Default::default()
+            };
+        }
+        minute.traffic.add(delta);
+
+        if let Some(counts) = shard.routes.get_mut(route) {
+            counts.add(delta);
+        } else {
+            let label = if matches!(route, UNMATCHED | "<limit>" | "<udp-drop>") {
+                Arc::from(route)
+            } else {
+                self.route_label(route)
+            };
+            shard.routes.entry(label).or_default().add(delta);
+        }
+
+        // Reuse each slot's allocations once the ring has warmed up.
+        let mut event = if shard.logs.len() == LOGS {
+            shard.logs.pop_back().unwrap_or_default()
+        } else {
+            Event::default()
+        };
+        event.unix_us = now;
+        event.status = status;
+        event.duration_ms = duration.as_nanos() as f64 / 1_000_000.0;
+        route.clone_into(&mut event.route);
+        method.clone_into(&mut event.method);
+        upstream.clone_into(&mut event.upstream);
+        shard.logs.push_front(event);
+    }
+
+    fn collect(&self, include_logs: bool) -> Shard {
+        let mut merged = Shard::default();
+        for worker in &self.shards {
+            // Do not hold a writer lock while merging other shards or serializing.
+            let local = {
+                let guard = lock(worker);
+                Shard {
+                    total: guard.total,
+                    latency: guard.latency.clone(),
+                    minutes: guard.minutes,
+                    routes: guard.routes.clone(),
+                    logs: if include_logs {
+                        guard.logs.clone()
+                    } else {
+                        VecDeque::new()
+                    },
+                }
+            };
+            merged.total.add(local.total);
+            merged.latency.merge(local.latency);
+            for (id, counters) in local.routes {
+                merged.routes.entry(id).or_default().add(counters);
+            }
+            for (slot, sample) in merged.minutes.iter_mut().zip(local.minutes) {
+                if sample.epoch > slot.epoch {
+                    *slot = sample;
+                } else if sample.epoch == slot.epoch {
+                    slot.traffic.add(sample.traffic);
+                }
+            }
+            merged.logs.extend(local.logs);
+        }
+        merged
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let mut data = self.collect(true);
+        let mut result = data.total.json();
+        result["active"] = self.active.load(Relaxed).into();
+        result["uptimeSeconds"] = self.started.elapsed().as_secs().into();
+        result["p95Ms"] = data.latency.percentile_ms(95).into();
+        result["p99Ms"] = data.latency.percentile_ms(99).into();
+        result["rssBytes"] = export::rss_bytes().into();
+        result["series"] = series(&data.minutes, unix_us() / MINUTE_US);
+        let mut routes = data.routes.into_iter().collect::<Vec<_>>();
+        routes
+            .sort_unstable_by(|(a, x), (b, y)| y.requests.cmp(&x.requests).then_with(|| a.cmp(b)));
+        result["routes"] = Value::Array(
+            routes
+                .into_iter()
+                .map(|(id, counters)| {
+                    let mut item = counters.json();
+                    item["id"] = id.as_ref().into();
+                    item
+                })
+                .collect(),
+        );
+
+        data.logs
+            .make_contiguous()
+            .sort_by_key(|event| Reverse(event.unix_us));
+        result["logs"] = Value::Array(data.logs.into_iter().take(LOGS).map(|event| {
+            json!({
+                "time": timestamp(event.unix_us), "route": event.route, "method": event.method,
+                "status": event.status, "durationMs": event.duration_ms, "upstream": event.upstream
+            })
+        }).collect());
+        result
+    }
+}
+
+fn series(slots: &[Minute; MINUTES], current: u64) -> Value {
+    let first = current.saturating_sub(MINUTES as u64 - 1);
+    Value::Array(
+        (first..=current)
+            .map(|epoch| {
+                let minute = &slots[epoch as usize % MINUTES];
+                let mut item = if minute.epoch == epoch {
+                    minute.traffic.json()
+                } else {
+                    Traffic::default().json()
+                };
+                item["time"] = timestamp(epoch * MINUTE_US).into();
+                item
+            })
+            .collect(),
+    )
+}
