@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import http.client
 import http.server
+import json
 from pathlib import Path
 import signal
 import sqlite3
@@ -14,6 +15,18 @@ import time
 
 from smoke import (HOST, LOCAL, ROOT, TIMEOUT, check, fetch, fixture_ports, gateway,
                    passed, random_password, running_server)
+
+FIRST = b"data: first\n\n"
+LAST = b"data: last\n\n"
+
+
+def inspect(program, ledger, request_id):
+    output = subprocess.run([program, "inspect", ledger, request_id], env={}, capture_output=True,
+                            timeout=TIMEOUT, check=True)
+    check(not output.stderr and request_id.encode() not in output.stdout, "inspect disclosure")
+    info = json.loads(output.stdout)
+    check(info["request"]["found"], "request missing during inspection")
+    return info
 
 
 def await_state(predicate, message):
@@ -63,14 +76,17 @@ class Origin(http.server.BaseHTTPRequestHandler):
         if "Authorization" in self.headers or "X-API-Key" in self.headers:
             self.server.leaked = True
         self.send_response(503 if self.path == "/fail" else 200)
-        self.send_header("Content-Length", "2")
+        stream = self.path == "/hold"
+        if stream:
+            self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(FIRST + LAST)) if stream else "2")
         self.end_headers()
-        self.wfile.write(b"o")
-        if self.path == "/hold" and not self.server.release.wait(TIMEOUT):
+        self.wfile.write(FIRST if stream else b"o")
+        if stream and not self.server.release.wait(TIMEOUT):
             self.close_connection = True
             return
         try:
-            self.wfile.write(b"k")
+            self.wfile.write(LAST if stream else b"k")
         except (ConnectionResetError, BrokenPipeError):
             self.close_connection = True
 
@@ -105,7 +121,8 @@ def hold(stack, port, key):
     conn = stack.enter_context(contextlib.closing(http.client.HTTPConnection(LOCAL, port, timeout=TIMEOUT)))
     conn.request("GET", "/hold", headers={"Host": HOST, **key})
     response = stack.enter_context(conn.getresponse())
-    check(response.status == 200 and response.read(1) == b"o", "first body byte")
+    check(response.status == 200 and response.getheader("Content-Type") == "text/event-stream"
+          and response.read(len(FIRST)) == FIRST, "first SSE event")
     return response, response.headers["X-Request-Id"]
 
 
@@ -157,12 +174,18 @@ def exercise(binary, program):
             cfg["routes"][0]["note"] = "preserve the original version"
             publish(1)
         fetch(port, "/offline", 503, headers=key)
+        stopped = inspect(program, ledger, first)
+        check(stopped["available"] == 0 and stopped["request"]["state"] == "held", "offline hold")
         with plugin(program, path, ledger):
             fetch(port, "/still-busy", 429, headers=key)
             held.close()
             verify(ledger, first, "released", 499)
             origin.release.set()
             drained(2)
+            info = inspect(program, ledger, first)
+            check(info["reported499"] == 1 and info["available"] == 1
+                  and info["request"]["deadlineMs"] == stopped["request"]["deadlineMs"]
+                  and info["request"]["revision"] == "1", "cancel after restart")
             success = fetch(port, "/accepted", headers=key)[0]["X-Request-Id"]
             verify(ledger, success, "spent", 200, revision=2)
             drained(3)
@@ -177,10 +200,14 @@ def exercise(binary, program):
             publish(2)
             response, late = hold(pending, port, key)
             verify(short, late, "expired", revision=3)
+            check(inspect(program, short, late)["expiredWithoutReport"] == 1, "expired without report")
             origin.release.set()
-            check(response.read() == b"k", "delayed HTTP completion")
+            check(response.read() == LAST, "delayed SSE completion")
             verify(short, late, "expired", 200, revision=3)
             drained(4)
+            info = inspect(program, short, late)
+            check(info["expired2xx"] == 1 and info["available"] == 1
+                  and info["expiredWithoutReport"] == 0, "late completion should not spend")
             second = fetch(port, "/final", headers=key)[0]["X-Request-Id"]
             verify(short, second, "spent", 200, revision=3)
             drained(5)

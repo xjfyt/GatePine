@@ -151,6 +151,7 @@ version = "0.1.0"
 dependencies = [
  "gatepine-plugin-sdk",
  "rusqlite",
+ "serde_json",
  "sha2",
  "subtle",
  "tempfile",

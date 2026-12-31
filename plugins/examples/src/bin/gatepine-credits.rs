@@ -2,12 +2,16 @@
 //! No money, external accounts, response bodies, or per-token prices.
 #![forbid(unsafe_code)]
 
+#[path = "credits/inspect.rs"]
+mod inspect;
+
 use gatepine_plugin_sdk::{
     Authorize, Capabilities, Credential, Decision, Finish, Plugin, ReportMode,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
     env, fs, io,
+    io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     sync::Arc,
@@ -39,7 +43,14 @@ fn now_ms() -> io::Result<i64> {
     i64::try_from(ms).map_err(|_| invalid())
 }
 
-fn connect(file: &Path, new: bool) -> io::Result<Connection> {
+#[derive(PartialEq, Eq)]
+enum Access {
+    Create,
+    Serve,
+    Inspect,
+}
+
+fn connect(file: &Path, access: Access) -> io::Result<Connection> {
     let parent = file
         .parent()
         .filter(|p| p.is_absolute())
@@ -49,7 +60,7 @@ fn connect(file: &Path, new: bool) -> io::Result<Connection> {
         return Err(io::Error::other("use a private database directory (0700)"));
     }
     // Restart must never silently replenish a missing ledger.
-    if new {
+    if access == Access::Create {
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -60,19 +71,32 @@ fn connect(file: &Path, new: bool) -> io::Result<Connection> {
     if !meta.is_file() || meta.len() > BYTES as u64 {
         return Err(invalid());
     }
-    let db = Connection::open_with_flags(
-        file,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(io::Error::other)?;
+    let flags = if access == Access::Inspect {
+        // SQLite can create -shm and -wal even on a read-only open of a WAL
+        // database. The demo uses a rollback journal only. Reject any other
+        // header format before SQLite opens the file, then verify APP below.
+        let mut header = [0_u8; 20];
+        fs::File::open(file)?.read_exact(&mut header)?;
+        if &header[..16] != b"SQLite format 3\0" || header[18..] != [1, 1] {
+            return Err(invalid());
+        }
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    };
+    let db = Connection::open_with_flags(file, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+        .map_err(io::Error::other)?;
     db.busy_timeout(Duration::from_millis(150))
         .map_err(io::Error::other)?;
     let number = |sql: &str| {
         db.query_row(sql, [], |r| r.get::<_, i64>(0))
             .map_err(io::Error::other)
     };
-    if !new && number("PRAGMA application_id")? != APP {
+    if access != Access::Create && number("PRAGMA application_id")? != APP {
         return Err(invalid());
+    }
+    if access == Access::Inspect {
+        return Ok(db);
     }
     let pages = BYTES / number("PRAGMA page_size")?;
     if number(&format!("PRAGMA max_page_count={pages}"))? != pages {
@@ -94,7 +118,7 @@ fn initialize(file: &Path, scope: &str, owner: &str, quota: i64, ttl: i64) -> io
     {
         return Err(invalid());
     }
-    let mut db = connect(file, true)?;
+    let mut db = connect(file, Access::Create)?;
     let tx = db.transaction().map_err(io::Error::other)?;
     tx.pragma_update(None, "application_id", APP)
         .map_err(io::Error::other)?;
@@ -143,7 +167,7 @@ enum Operation {
 
 impl Credits {
     fn open(path: &Path) -> io::Result<Self> {
-        let mut db = connect(path, false)?;
+        let mut db = connect(path, Access::Serve)?;
         transaction(&mut db, Operation::Sweep, now_ms)?;
         Ok(Self(Arc::new(Mutex::new(db))))
     }
@@ -166,16 +190,16 @@ impl Credits {
     }
 }
 
-fn transaction(
-    db: &mut Connection,
-    action: Operation,
-    clock: impl FnOnce() -> io::Result<i64>,
-) -> io::Result<Decision> {
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(io::Error::other)?;
-    let now = clock()?;
-    let (rule, scope, owner, quota, ttl, last): (String, String, String, i64, i64, i64) = tx
+struct Account {
+    scope: String,
+    owner: String,
+    quota: i64,
+    ttl: i64,
+    last: i64,
+}
+
+fn account(db: &Connection) -> io::Result<Account> {
+    let (rule, scope, owner, quota, ttl, last): (String, String, String, i64, i64, i64) = db
         .query_row(
             "SELECT rule,scope,owner,quota,ttl_ms,last_ms FROM account WHERE id=1",
             [],
@@ -200,6 +224,31 @@ fn transaction(
     {
         return Err(invalid());
     }
+    Ok(Account {
+        scope,
+        owner,
+        quota,
+        ttl,
+        last,
+    })
+}
+
+fn transaction(
+    db: &mut Connection,
+    action: Operation,
+    clock: impl FnOnce() -> io::Result<i64>,
+) -> io::Result<Decision> {
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(io::Error::other)?;
+    let now = clock()?;
+    let Account {
+        scope,
+        owner,
+        quota,
+        ttl,
+        last,
+    } = account(&tx)?;
     // A clock rollback can otherwise revive a hold whose true expiry is
     // unknowable. Retire all pending holds and stop admitting until recovery.
     let rollback = now < last;
@@ -380,8 +429,12 @@ impl Plugin for Credits {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
+    let args = env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().map_err(|_| invalid()))
+        .collect::<io::Result<Vec<_>>>()?;
     match args.as_slice() {
+        [cmd, rest @ ..] if cmd == "inspect" => inspect::run(rest),
         [cmd, path, scope, owner, quota, ttl] if cmd == "init" => initialize(
             Path::new(path),
             scope,
@@ -397,7 +450,7 @@ async fn main() -> io::Result<()> {
             }
         }
         _ => Err(io::Error::other(
-            "usage: gatepine-credits init <database> <consumer-policy> <consumer> <points> <seconds> | gatepine-credits <socket> <database>",
+            "usage: gatepine-credits init <database> <consumer-policy> <consumer> <points> <seconds> | gatepine-credits inspect <database> [request-id] | gatepine-credits <socket> <database>",
         )),
     }
 }

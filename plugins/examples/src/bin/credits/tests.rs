@@ -49,7 +49,7 @@ fn event(id: Uuid, status: u16) -> Finish {
 }
 
 fn rows(file: &Path, state: &str) -> i64 {
-    connect(file, false)
+    connect(file, Access::Serve)
         .unwrap()
         .query_row("SELECT count(*) FROM calls WHERE state=?1", [state], |r| {
             r.get(0)
@@ -67,7 +67,7 @@ fn explicit_initialization_never_replenishes_or_repurposes_a_file() {
     assert!(!file.exists());
     initialize(&file, "keys", "team", 2, 30).unwrap();
     assert!(initialize(&file, "keys", "team", 50, 30).is_err());
-    let db = connect(&file, false).unwrap();
+    let db = connect(&file, Access::Serve).unwrap();
     let page: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
     let pages: i64 = db
         .query_row("PRAGMA max_page_count", [], |r| r.get(0))
@@ -226,21 +226,30 @@ async fn full_ledger_keeps_existing_holds_and_rejects_new_ids() {
         .execute(
             "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n+1<?1)
          INSERT INTO calls(request_id,revision,policy,route,method,started_ms,deadline_ms,state)
-         SELECT CAST(n AS TEXT),'1','points','api','GET',1,2,'expired' FROM ids",
+         SELECT printf('00000000-0000-4000-8000-%012d',n),'1','points','api','GET',1,3600001,'expired' FROM ids",
             [LIMIT],
         )
         .unwrap();
     assert_eq!(rows(&file, "expired"), LIMIT - 1);
+    let report = inspect::read(&file, None, now_ms).unwrap();
+    assert_eq!(report["records"], LIMIT);
+    assert_eq!(report["recordLimit"], LIMIT);
+    assert_eq!(report["expiredWithoutReport"], LIMIT - 1);
     assert!(p.authorize(&request(Uuid::new_v4())).await.is_err());
     p.finish(event(id, 503)).await.unwrap();
     assert_eq!(rows(&file, "released"), 1);
     assert!(p.authorize(&request(Uuid::new_v4())).await.is_err());
+    p.0.lock().await.execute(
+        "INSERT INTO calls VALUES('overflow','1','points','api','GET',1,3600001,'expired',NULL,NULL,NULL)",
+        [],
+    ).unwrap();
+    assert!(inspect::read(&file, None, now_ms).is_err());
 }
 
 #[tokio::test]
 async fn busy_writer_fails_closed_and_does_not_leak_a_hold() {
     let (_dir, file) = fixture();
-    let mut db = connect(&file, false).unwrap();
+    let mut db = connect(&file, Access::Serve).unwrap();
     let p = Credits::open(&file).unwrap();
     let id = Uuid::new_v4();
     let busy = db
@@ -260,4 +269,113 @@ async fn busy_writer_fails_closed_and_does_not_leak_a_hold() {
     p.finish(event(id, 200)).await.unwrap();
     p.finish(event(id, 200)).await.unwrap();
     assert_eq!(rows(&file, "spent"), 1);
+}
+
+#[tokio::test]
+async fn read_only_snapshot_counts_cancellation_and_explicit_zero_after_restart() {
+    let (_dir, file) = fixture();
+    let (first, limited, last) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let p = Credits::open(&file).unwrap();
+    assert_eq!(p.authorize(&request(first)).await.unwrap(), Decision::Allow);
+    assert_eq!(
+        p.authorize(&request(limited)).await.unwrap(),
+        Decision::Limited
+    );
+    drop(p);
+
+    let info = inspect::read(&file, Some(first), now_ms).unwrap();
+    assert_eq!(info["available"], 0);
+    assert_eq!(info["states"]["held"], 1);
+    assert_eq!(info["states"]["limited"], 1);
+    assert_eq!(info["reportsMissingUsage"], 0);
+    assert_eq!(info["request"]["revision"], u64::MAX.to_string());
+    assert_eq!(info["nextDeadlineMs"], info["request"]["deadlineMs"]);
+    for field in ["status", "reportedAtMs", "usagePresent"] {
+        assert_eq!(info["request"].get(field), Some(&serde_json::Value::Null));
+    }
+
+    let p = Credits::open(&file).unwrap();
+    p.finish(event(first, 499)).await.unwrap();
+    p.finish(event(first, 499)).await.unwrap();
+    assert_eq!(p.authorize(&request(last)).await.unwrap(), Decision::Allow);
+    let mut success = event(last, 200);
+    success.usage = Some(Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+    });
+    p.finish(success).await.unwrap();
+    drop(p);
+
+    let info = inspect::read(&file, Some(first), now_ms).unwrap();
+    assert_eq!(info["records"], 3);
+    assert_eq!(info["reports"], 2);
+    assert_eq!(info["reported499"], 1);
+    assert_eq!(info["reportsMissingUsage"], 1);
+    assert_eq!(info["request"]["status"], 499);
+    assert_eq!(info["request"]["usagePresent"], false);
+    assert_eq!(info["request"]["state"], "released");
+    assert!(info["nextDeadlineMs"].is_null());
+    let info = inspect::read(&file, Some(last), now_ms).unwrap();
+    assert_eq!(info["request"]["usagePresent"], true);
+    assert_eq!(info["request"]["state"], "spent");
+    assert_eq!(info["available"], 0);
+}
+
+#[tokio::test]
+async fn observing_a_deadline_or_clock_rollback_never_sweeps_or_charges() {
+    let (_dir, file) = fixture();
+    let p = Credits::open(&file).unwrap();
+    let id = Uuid::new_v4();
+    p.authorize(&request(id)).await.unwrap();
+    let mut db = p.0.lock().await;
+    let (start, end): (i64, i64) = db
+        .query_row("SELECT started_ms,deadline_ms FROM calls", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    let at = |ms| inspect::read(&file, Some(id), || Ok(ms)).unwrap();
+    let original = fs::read(&file).unwrap();
+    assert_eq!(at(start - 1)["clockBehind"], true);
+    assert_eq!(at(end - 1)["heldPastDeadline"], 0);
+    let info = at(end);
+    assert_eq!(info["heldPastDeadline"], 1);
+    assert_eq!(info["request"]["state"], "held");
+    assert_eq!(info["available"], 0);
+    assert_eq!(original, fs::read(&file).unwrap());
+
+    transaction(&mut db, Operation::Sweep, || Ok(end)).unwrap();
+    let info = at(end);
+    assert_eq!(info["expiredWithoutReport"], 1);
+    assert_eq!(info["request"]["state"], "expired");
+    assert_eq!(info["available"], 1);
+    transaction(&mut db, Operation::Finish(event(id, 200)), || Ok(end + 100)).unwrap();
+    drop(db);
+    drop(p);
+    let mut db = connect(&file, Access::Serve).unwrap();
+    transaction(&mut db, Operation::Finish(event(id, 200)), || Ok(end + 200)).unwrap();
+    let info = at(end + 200);
+    assert_eq!(info["expiredWithoutReport"], 0);
+    assert_eq!(info["expiredWithReport"], 1);
+    assert_eq!(info["expired2xx"], 1);
+    assert_eq!(info["states"]["spent"], 0);
+    assert_eq!(info["request"]["reportedAtMs"], end + 100);
+    assert_eq!(info["available"], 1);
+}
+
+#[test]
+fn inspection_uses_a_single_committed_snapshot_and_rejects_invalid_details() {
+    let (_dir, file) = fixture();
+    let mut db = connect(&file, Access::Serve).unwrap();
+    let reader = connect(&file, Access::Inspect).unwrap();
+    assert!(reader.execute("UPDATE account SET quota=2", []).is_err());
+    let tx = db.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO calls VALUES('id','12','policy','route','GET',1,3600001,'released',499,'bad',2)",
+        [],
+    ).unwrap();
+    assert_eq!(inspect::read(&file, None, now_ms).unwrap()["records"], 0);
+    tx.commit().unwrap();
+    assert!(inspect::read(&file, None, now_ms).is_err());
+    db.execute("UPDATE account SET rule='other'", []).unwrap();
+    assert!(inspect::read(&file, None, now_ms).is_err());
 }
