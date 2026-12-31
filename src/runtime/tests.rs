@@ -33,7 +33,7 @@ async fn old_snapshots_retire_before_body_completion_and_on_cancellation() -> Re
     let data = tempfile::tempdir()?;
     let history = Arc::new(History::open(&data.path().join("gateway.db"))?);
     let (_guard, workers) = Workers::start(1)?;
-    let rt = Runtime::new(data.path(), history, 16, workers)?;
+    let rt = Runtime::new(data.path(), history, 16, workers, 9080)?;
     let prepared = Prepared {
         tls: validate(&cfg, &rt.sites, &rt.certs)?,
         sockets: vec![(cfg.listeners[0].clone(), Socket::Tcp(ingress))],

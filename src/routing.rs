@@ -10,6 +10,7 @@ use std::{
 mod simulation;
 mod validation;
 pub use simulation::{compare, simulate};
+pub(crate) use validation::check_admin_port;
 pub use validation::validate;
 #[cfg(test)]
 mod tests;

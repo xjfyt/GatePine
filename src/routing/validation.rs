@@ -8,6 +8,9 @@ use std::{
     net::IpAddr,
 };
 
+mod aggregate;
+pub(crate) use aggregate::check_admin_port;
+
 fn identifier(id: &str, max: usize) -> bool {
     !matches!(id, "" | "." | "..")
         && id.len() <= max
@@ -242,7 +245,11 @@ fn check_route(r: &Route, proto: &str, services: &HashMap<&str, &str>) -> Result
     );
     ensure!(
         !r.exact_path || (web && r.action != "ai"),
-        "路由 {id} 的 exactPath 仅用于 HTTP 代理、静态站点或重定向"
+        "路由 {id} 的 exactPath 仅用于 HTTP 代理、聚合、静态站点或重定向"
+    );
+    ensure!(
+        (r.action == "aggregate") == r.aggregate.is_some(),
+        "路由 {id} 必须且只能在聚合动作下配置 aggregate"
     );
     if !r.canary_service_id.is_empty() || r.canary_percent != 0 {
         ensure!(
@@ -348,6 +355,7 @@ fn check_route(r: &Route, proto: &str, services: &HashMap<&str, &str>) -> Result
                 "路由 {id} 的监听器和上游服务协议不兼容"
             );
         }
+        "aggregate" => aggregate::check_parent(r)?,
         "ai" => ensure!(
             web && r.service_id.is_empty()
                 && r.mount.is_empty()
@@ -517,6 +525,7 @@ pub fn validate(config: &Config) -> Result<()> {
         }
         peers.push(r);
     }
+    aggregate::validate(config)?;
     crate::ai::validate(config)
 }
 

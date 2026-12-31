@@ -23,7 +23,6 @@ mod tests;
 
 const AUTHORIZATIONS: usize = 64;
 const REPORTS: usize = 256;
-const DEFAULT_TIMEOUT_MS: u32 = 500;
 
 pub(crate) struct Context<'a> {
     pub request_id: uuid::Uuid,
@@ -264,10 +263,7 @@ impl Enabled {
         let target = Target {
             path: socket(&self.root, binding),
             uid: self.uid,
-            deadline: Duration::from_millis(u64::from(match binding.timeout_ms {
-                0 => DEFAULT_TIMEOUT_MS,
-                value => value,
-            })),
+            deadline: Duration::from_millis(binding.effective_timeout_ms()),
         };
         let request = Request::Authorize(Authorize {
             version: wire::VERSION,

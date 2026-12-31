@@ -98,7 +98,13 @@ async fn main() -> Result<()> {
     history.recover_operations()?;
     let count = workers::configured()?;
     let (_guard, workers) = workers::Workers::start(count)?;
-    let rt = Runtime::new(&path, history, args.max_connections, workers)?;
+    let rt = Runtime::new(
+        &path,
+        history,
+        args.max_connections,
+        workers,
+        socket.local_addr()?.port(),
+    )?;
     rt.restore().await?;
     tokio::spawn(pool::run(rt.clone()));
     tracing::info!(workers=count,admin=%socket.local_addr()?,revision=rt.snapshot().revision,ready=rt.snapshot().ready,"GatePine");

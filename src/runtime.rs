@@ -41,6 +41,7 @@ pub struct Snapshot {
 pub struct Runtime {
     workers: crate::workers::Workers,
     pub metrics: Arc<Metrics>,
+    admin_port: u16,
     pub llm: Arc<crate::llm::Registry>,
     pub ai_capacity: Arc<Semaphore>,
     pub ai: Arc<crate::ai::stats::Registry>,
@@ -165,6 +166,7 @@ impl Runtime {
         history: Arc<History>,
         max_connections: usize,
         workers: crate::workers::Workers,
+        admin_port: u16,
     ) -> Result<Arc<Self>> {
         ensure!((1..=1_000_000).contains(&max_connections), "无效的连接上限");
         let pool = Arc::new(Pool::new());
@@ -182,6 +184,7 @@ impl Runtime {
             plugins: crate::plugins::Host::from_env()?,
             policies: Arc::new(Policies::new()),
             metrics: Arc::new(Metrics::new()),
+            admin_port,
             llm: Arc::default(),
             ai_capacity: Arc::new(Semaphore::new(crate::ai::capacity()?)),
             ai: Arc::default(),
@@ -213,6 +216,11 @@ impl Runtime {
         active: &HashMap<String, Binding>,
     ) -> Result<Prepared> {
         self.plugins.validate(&config)?;
+        crate::routing::check_admin_port(&config, self.admin_port)?;
+        ensure!(
+            config.routes.iter().all(|route| route.aggregate.is_none()),
+            "此构建暂不提供只读聚合执行器"
+        );
         let (cfg, sites, certs) = (config.clone(), self.sites.clone(), self.certs.clone());
         let tls = tokio::task::spawn_blocking(move || validate(&cfg, &sites, &certs)).await??;
         let mut sockets = Vec::new();

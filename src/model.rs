@@ -73,6 +73,8 @@ pub struct Service {
     pub retries: u8,
     pub preserve_host: bool,
     pub server_name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aggregate_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -112,37 +114,130 @@ pub struct Affinity {
     pub sticky: bool,
 }
 
-// A derived struct also accepts positional arrays and a derived enum accepts
-// object tags. The route contract requires a named object and a string source.
+// Derived structs also accept positional arrays. Read only named objects
+// without losing duplicate-field errors in an intermediate JSON value.
+fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
+    use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+    use std::marker::PhantomData;
+
+    struct Object<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    de.deserialize_map(Object(PhantomData))
+}
+
 impl<'de> Deserialize<'de> for Affinity {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::{IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer};
-
-        struct Object;
-        impl<'de> Visitor<'de> for Object {
-            type Value = Affinity;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an affinity object")
-            }
-
-            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Affinity, M::Error> {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Fields {
-                    source: String,
-                    #[serde(default)]
-                    sticky: bool,
-                }
-                let fields = Fields::deserialize(MapAccessDeserializer::new(map))?;
-                Ok(Affinity {
-                    source: AffinitySource::deserialize(fields.source.into_deserializer())?,
-                    sticky: fields.sticky,
-                })
-            }
+        use serde::de::IntoDeserializer;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            source: String,
+            #[serde(default)]
+            sticky: bool,
         }
-        deserializer.deserialize_map(Object)
+        let fields: Fields = object(deserializer)?;
+        Ok(Affinity {
+            source: AffinitySource::deserialize(fields.source.into_deserializer())?,
+            sticky: fields.sticky,
+        })
     }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Aggregate {
+    pub timeout_ms: u64,
+    pub sources: Vec<AggregateSource>,
+}
+
+impl Default for Aggregate {
+    fn default() -> Self {
+        Self {
+            timeout_ms: 1000,
+            sources: Vec::new(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Aggregate {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Fields {
+            #[serde(default = "timeout")]
+            timeout_ms: u64,
+            sources: Vec<AggregateSource>,
+        }
+        fn timeout() -> u64 {
+            Aggregate::default().timeout_ms
+        }
+        let fields: Fields = object(deserializer)?;
+        Ok(Self {
+            timeout_ms: fields.timeout_ms,
+            sources: fields.sources,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AggregateSource {
+    pub name: String,
+    pub service_id: String,
+    pub path: String,
+    pub required: bool,
+}
+
+impl<'de> Deserialize<'de> for AggregateSource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Fields {
+            name: String,
+            service_id: String,
+            path: String,
+            #[serde(default = "required")]
+            required: bool,
+        }
+        fn required() -> bool {
+            AggregateSource::default().required
+        }
+        let fields: Fields = object(deserializer)?;
+        Ok(Self {
+            name: fields.name,
+            service_id: fields.service_id,
+            path: fields.path,
+            required: fields.required,
+        })
+    }
+}
+
+impl Default for AggregateSource {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            service_id: String::new(),
+            path: String::new(),
+            required: true,
+        }
+    }
+}
+
+// An absent field leaves the route unchanged. An explicit null is invalid.
+fn read_aggregate<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<Aggregate>>, D::Error> {
+    Box::<Aggregate>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -177,6 +272,12 @@ pub struct Route {
     pub redirect: String,
     pub policy_ids: Vec<String>,
     pub idle_seconds: u64,
+    #[serde(
+        default,
+        deserialize_with = "read_aggregate",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub aggregate: Option<Box<Aggregate>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -209,6 +310,15 @@ pub struct PluginBinding {
     pub timeout_ms: u32,
     pub credential: String,
     pub report: bool,
+}
+
+impl PluginBinding {
+    pub(crate) fn effective_timeout_ms(&self) -> u64 {
+        match self.timeout_ms {
+            0 => 500,
+            value => u64::from(value),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
