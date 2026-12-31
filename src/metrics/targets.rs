@@ -1,19 +1,20 @@
 //! Count the service chosen at request time. Remapping a route must never move
 //! past traffic to a different service. API keys are route IDs and methods only.
-use super::{Histogram, OTHER, Traffic, Value, lock, valid_id};
+use super::{Histogram, OTHER, Timing, Traffic, Value, lock, valid_id};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 const SERVICES: usize = 1_024;
 const APIS: usize = 2_048;
 
 // One admission budget for the whole process, not one budget per worker.
-// Only a shard's first observation of a label needs to consult the registry.
+// Once full, the registry is immutable. Overflow traffic and shards seeing an
+// already admitted label for the first time can then avoid the global mutex.
 pub(super) struct Labels<const LIMIT: usize> {
     admitted: Mutex<HashSet<Arc<str>>>,
+    full: OnceLock<HashSet<Arc<str>>>,
     overflow: Arc<str>,
 }
 
@@ -21,6 +22,7 @@ impl<const LIMIT: usize> Default for Labels<LIMIT> {
     fn default() -> Self {
         Self {
             admitted: Mutex::default(),
+            full: OnceLock::new(),
             overflow: Arc::from(OTHER),
         }
     }
@@ -28,15 +30,24 @@ impl<const LIMIT: usize> Default for Labels<LIMIT> {
 
 impl<const LIMIT: usize> Labels<LIMIT> {
     pub fn admit(&self, name: &str) -> Arc<str> {
+        let lookup =
+            |labels: &HashSet<Arc<str>>| Arc::clone(labels.get(name).unwrap_or(&self.overflow));
+        if let Some(labels) = self.full.get() {
+            return lookup(labels);
+        }
         let mut labels = lock(&self.admitted);
+        // The last admission might have completed while this worker waited.
+        if let Some(full) = self.full.get() {
+            return lookup(full);
+        }
         if let Some(key) = labels.get(name) {
             return Arc::clone(key);
         }
-        if labels.len() >= LIMIT {
-            return Arc::clone(&self.overflow);
-        }
         let key = Arc::from(name);
         labels.insert(Arc::clone(&key));
+        if labels.len() == LIMIT {
+            self.full.get_or_init(|| std::mem::take(&mut labels));
+        }
         key
     }
 }
@@ -53,34 +64,59 @@ struct Counters {
     latency: Histogram,
 }
 
-#[derive(Clone, Default)]
-struct Rows(HashMap<Arc<str>, Counters>);
+type Entries<T> = Vec<(Arc<str>, T)>;
 
-impl Rows {
-    fn observe<const N: usize>(
-        &mut self,
-        labels: &Labels<N>,
-        name: &str,
-        update: impl FnOnce(&mut Counters),
-    ) {
-        // Keep hot updates free of string allocation and global locks.
-        if let Some(row) = self.0.get_mut(name) {
-            update(row);
+// Rows are append-only and local to a single shard. A recent index remains
+// valid across Vec growth and avoids a hash lookup on consecutive hits. The
+// index contains only admitted keys, including one shared overflow row.
+#[derive(Default)]
+pub(super) struct Rows<T, const MAX_ROWS: usize> {
+    positions: HashMap<Arc<str>, usize>,
+    pub(super) entries: Entries<T>,
+    last: usize,
+}
+
+impl<T: Default, const MAX_ROWS: usize> Rows<T, MAX_ROWS> {
+    pub fn recent(&mut self) -> Option<(&str, &mut T)> {
+        self.entries
+            .get_mut(self.last)
+            .map(|(id, value)| (&**id, value))
+    }
+
+    pub fn resolve(&mut self, name: &str, admit: impl FnOnce() -> Arc<str>) -> &mut T {
+        if let Some(&index) = self.positions.get(name) {
+            self.last = index;
+            &mut self.entries[index].1
         } else {
-            update(self.0.entry(labels.admit(name)).or_default());
+            self.insert(admit())
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        for (key, sample) in other.0 {
-            let row = self.0.entry(key).or_default();
+    pub fn insert(&mut self, key: Arc<str>) -> &mut T {
+        self.last = *self.positions.entry(key).or_insert_with_key(|id| {
+            // A final overflow row should not double thousands of histograms.
+            let len = self.entries.len();
+            if len == self.entries.capacity() && len > MAX_ROWS / 2 {
+                self.entries.reserve_exact(MAX_ROWS.saturating_sub(len));
+            }
+            self.entries.push((Arc::clone(id), T::default()));
+            len
+        });
+        &mut self.entries[self.last].1
+    }
+}
+
+impl<const MAX_ROWS: usize> Rows<Counters, MAX_ROWS> {
+    fn merge(&mut self, other: Entries<Counters>) {
+        for (key, sample) in other {
+            let row = self.insert(key);
             row.traffic.add(sample.traffic);
             row.latency.merge(sample.latency);
         }
     }
 
     fn write(&self, label: impl Fn(&str, &mut Value)) -> Value {
-        let mut rows: Vec<_> = self.0.iter().collect();
+        let mut rows: Vec<_> = self.entries.iter().collect();
         rows.sort_unstable_by(|(a, x), (b, y)| {
             y.traffic
                 .requests
@@ -100,10 +136,15 @@ impl Rows {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct Targets {
-    services: Rows,
-    apis: Rows,
+    services: Rows<Counters, { SERVICES + 1 }>,
+    apis: Rows<Counters, { APIS + 1 }>,
+}
+
+pub(super) struct Snapshot {
+    services: Entries<Counters>,
+    apis: Entries<Counters>,
 }
 
 impl Targets {
@@ -114,17 +155,35 @@ impl Targets {
         route: &str,
         method: &str,
         traffic: Traffic,
-        timing: (Duration, usize, u64),
+        timing: Timing,
     ) {
-        let (duration, bucket, us) = timing;
         let observe = |row: &mut Counters| {
             row.traffic.add(traffic);
-            row.latency.increment(duration, bucket, us);
+            row.latency.increment(timing);
         };
-        if valid_id(service) {
-            self.services.observe(&registry.services, service, observe);
+        if let Some((id, row)) = self.services.recent()
+            && id == service
+            && id != OTHER
+        {
+            observe(row);
+        } else if valid_id(service) {
+            observe(
+                self.services
+                    .resolve(service, || registry.services.admit(service)),
+            );
         }
-        if !valid_id(route) || matches!(method, "" | "TCP" | "TLS" | "UDP") {
+        // The caller already reduced invalid routes and synthetic names to
+        // markers with a leading '<'. They must never create API rows.
+        if route.starts_with('<') || matches!(method, "" | "TCP" | "TLS" | "UDP") {
+            return;
+        }
+        if let Some((key, row)) = self.apis.recent()
+            && key
+                .strip_prefix(route)
+                .and_then(|suffix| suffix.strip_prefix(' '))
+                == Some(method)
+        {
+            observe(row);
             return;
         }
         // Inputs have already been reduced to ASCII IDs and sanitized methods.
@@ -136,11 +195,18 @@ impl Targets {
         key[n] = b' ';
         key[n + 1..len].copy_from_slice(method.as_bytes());
         if let Ok(name) = std::str::from_utf8(&key[..len]) {
-            self.apis.observe(&registry.apis, name, observe);
+            observe(self.apis.resolve(name, || registry.apis.admit(name)));
         }
     }
 
-    pub fn merge(&mut self, other: Self) {
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            services: self.services.entries.clone(),
+            apis: self.apis.entries.clone(),
+        }
+    }
+
+    pub fn merge(&mut self, other: Snapshot) {
         self.services.merge(other.services);
         self.apis.merge(other.apis);
     }

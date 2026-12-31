@@ -75,7 +75,7 @@ impl Metrics {
         writeln!(text, "{name}_sum {}", data.latency.sum_ns as f64 / 1e9).unwrap();
         writeln!(text, "{name}_count {cumulative}").unwrap();
 
-        let mut routes = data.routes.into_iter().collect::<Vec<_>>();
+        let mut routes = data.routes.entries;
         routes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for (index, metric) in [
             "requests_total",

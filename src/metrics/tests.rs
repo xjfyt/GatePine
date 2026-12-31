@@ -196,7 +196,7 @@ fn dashboard_breakdown_and_non_cumulative_latency_cover_all_events() {
 fn minute_percentiles_merge_bucket_counts_across_workers() {
     let m = Metrics::new();
     for (index, samples, ms) in [(0, 95, 1), (1, 5, 800)] {
-        let mut shard = lock(&m.shards[index]);
+        let mut shard = lock(&m.shards[index].0);
         let slot = &mut shard.minutes[1];
         slot.epoch = 121;
         for _ in 0..samples {
@@ -392,4 +392,96 @@ fn target_budgets_are_global_and_preserve_overflow_counts() {
     assert_eq!(v["apis"][0]["route"], OTHER);
     assert_eq!(v["apis"][0]["method"], "*");
     assert_eq!(v["apis"][0]["requests"], 2400 - 2048);
+}
+
+#[test]
+fn shared_timing_respects_every_boundary_to_the_nanosecond() {
+    let mut h = Histogram::default();
+    for (i, limit) in UPPER_US.into_iter().enumerate() {
+        let end = Duration::from_micros(limit);
+        let at = h.observe(end);
+        let after = h.observe(end + Duration::from_nanos(1));
+        assert_eq!((at.us, at.bucket), (limit, i));
+        assert_eq!((after.us, after.bucket), (limit + 1, i + 1));
+    }
+    let last = h.observe(Duration::MAX);
+    assert_eq!(last.us, u64::MAX);
+    assert_eq!(last.bucket, UPPER_US.len());
+    assert_eq!(last.ns, Duration::MAX.as_nanos());
+}
+
+#[test]
+fn frozen_admission_keeps_known_keys_and_collapses_new_labels() {
+    let labels = targets::Labels::<2>::default();
+    let first = labels.admit("first");
+    let last = labels.admit("last");
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(Arc::ptr_eq(&first, &labels.admit("first")));
+            assert!(Arc::ptr_eq(&last, &labels.admit("last")));
+            let overflow = labels.admit("third");
+            assert_eq!(&*overflow, OTHER);
+            assert!(Arc::ptr_eq(&overflow, &labels.admit("fourth")));
+        });
+    });
+}
+
+#[test]
+fn recent_hits_and_revisiting_rows_preserve_totals_log_order_and_redaction() {
+    let m = Arc::new(Metrics::new());
+    let count = LOGS as u64;
+    for (route, method, service, status) in [
+        ("orders", "GET", "blue", 200),
+        ("order", "GET", "blue", 201),
+        ("orders", "POST", "blue", 204),
+        ("orders", "GET", "green", 403),
+    ] {
+        for _ in 0..count {
+            m.enter().record_target(
+                route,
+                method,
+                status,
+                Duration::from_micros(50),
+                "api.internal:8080",
+                2,
+                3,
+                service,
+            );
+        }
+        let v = m.snapshot();
+        assert_eq!(v["active"], 0);
+        assert_eq!(v["logs"][0]["status"], status);
+        assert_eq!(v["logs"][LOGS - 1]["route"], route);
+    }
+    for _ in 0..2 {
+        m.record_target(
+            "orders/private",
+            "POST?private",
+            400,
+            Duration::ZERO,
+            "api.internal:8080/private",
+            0,
+            0,
+            "blue/private",
+        );
+    }
+    let view = m.snapshot();
+    assert_eq!(view["routes"][0]["requests"], 3 * count);
+    assert_eq!(view["services"][0]["requests"], 3 * count);
+    assert_eq!(view["services"][1]["errors"], count);
+    assert_eq!(view["apis"].as_array().unwrap().len(), 3);
+    assert_eq!(view["apis"][0]["route"], "orders");
+    assert_eq!(view["apis"][0]["method"], "GET");
+    assert_eq!(view["apis"][0]["requests"], 2 * count);
+    assert_eq!(view["apis"][0]["bytesIn"], 4 * count);
+    assert_eq!(view["apis"][0]["bytesOut"], 6 * count);
+    assert_eq!(view["apis"][0]["p95Ms"], 0.05);
+    assert_eq!(view["logs"][0]["route"], UNMATCHED);
+    assert_eq!(view["logs"][1]["upstream"], "-");
+    assert_eq!(view["logs"][2]["upstream"], "api.internal:8080");
+    assert!(!view.to_string().contains("private"));
+    assert!(
+        m.prometheus()
+            .contains(&format!("gatepine_requests_total {}\n", 4 * count + 2))
+    );
 }

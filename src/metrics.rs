@@ -4,7 +4,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
@@ -100,18 +100,36 @@ struct Histogram {
     max_us: u64,
 }
 
+// Derive one sample for the total, minute, service and API histograms.
+#[derive(Clone, Copy)]
+struct Timing {
+    ns: u128,
+    us: u64,
+    bucket: usize,
+}
+
 impl Histogram {
-    fn observe(&mut self, duration: Duration) -> (usize, u64) {
-        let us = duration.as_nanos().div_ceil(1_000).min(u64::MAX as u128) as u64;
-        let bucket = UPPER_US.partition_point(|&limit| limit < us);
-        self.increment(duration, bucket, us);
-        (bucket, us)
+    fn observe(&mut self, duration: Duration) -> Timing {
+        let ns = duration.as_nanos();
+        let us = if duration.as_secs() == 0 {
+            u64::from(duration.subsec_nanos().div_ceil(1_000))
+        } else {
+            ns.div_ceil(1_000).min(u128::from(u64::MAX)) as u64
+        };
+        let bucket = if us <= UPPER_US[0] {
+            0
+        } else {
+            UPPER_US.partition_point(|&limit| limit < us)
+        };
+        let timing = Timing { ns, us, bucket };
+        self.increment(timing);
+        timing
     }
 
-    fn increment(&mut self, duration: Duration, bucket: usize, us: u64) {
-        self.buckets[bucket] += 1;
-        self.sum_ns = self.sum_ns.saturating_add(duration.as_nanos());
-        self.max_us = self.max_us.max(us);
+    fn increment(&mut self, timing: Timing) {
+        self.buckets[timing.bucket] += 1;
+        self.sum_ns = self.sum_ns.saturating_add(timing.ns);
+        self.max_us = self.max_us.max(timing.us);
     }
 
     fn merge(&mut self, other: Self) {
@@ -142,17 +160,17 @@ struct Event {
     route: String,
     method: String,
     status: u16,
-    duration_ms: f64,
+    duration: Duration,
     upstream: String,
 }
 
-#[derive(Clone)]
 struct Shard {
     total: Traffic,
     latency: Histogram,
     breakdown: dashboard::Breakdown,
     minutes: Box<[Minute; MINUTES]>,
-    routes: HashMap<Arc<str>, Traffic>,
+    // Plus unmatched, connection limit, UDP drops and the overflow bucket.
+    routes: targets::Rows<Traffic, { ROUTES + 4 }>,
     targets: targets::Targets,
     logs: VecDeque<Event>,
 }
@@ -164,12 +182,18 @@ impl Default for Shard {
             latency: Histogram::default(),
             breakdown: dashboard::Breakdown::default(),
             minutes: Box::new([Minute::default(); MINUTES]),
-            routes: HashMap::new(),
+            routes: Default::default(),
             targets: targets::Targets::default(),
             logs: VecDeque::new(),
         }
     }
 }
+
+// Keep the mutex of one worker away from its neighbor's frequently written
+// counters, including on CPUs with a 128-byte cache line.
+#[repr(align(128))]
+#[derive(Default)]
+struct Worker(Mutex<Shard>);
 
 pub struct Metrics {
     started: Instant,
@@ -178,10 +202,20 @@ pub struct Metrics {
     active: AtomicU64,
     labels: targets::Labels<ROUTES>,
     registry: targets::Registry,
-    shards: [Mutex<Shard>; WORKERS],
+    shards: [Worker; WORKERS],
 }
 
 pub struct Active(Arc<Metrics>);
+
+// The active guard already keeps the registry alive through cancellation and
+// response streaming. HTTP access records need only this one strong reference.
+impl std::ops::Deref for Active {
+    type Target = Metrics;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 impl Drop for Active {
     fn drop(&mut self) {
@@ -245,7 +279,7 @@ impl Metrics {
             active: AtomicU64::new(0),
             labels: Default::default(),
             registry: Default::default(),
-            shards: std::array::from_fn(|_| Mutex::default()),
+            shards: std::array::from_fn(|_| Worker::default()),
         }
     }
 
@@ -289,26 +323,54 @@ impl Metrics {
             bytes_in,
             bytes_out,
         };
-        let route = if valid_id(route) || matches!(route, "<limit>" | "<udp-drop>") {
-            route
-        } else {
-            UNMATCHED
-        };
-        let method = if method.len() <= METHOD_BYTES
-            && method
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        let mut guard = lock(&self.shards[WORKER.with(|id| *id)].0);
+        let shard = &mut *guard;
+        let now = unix_us();
+        let previous = shard.logs.front();
+        let method = if previous.is_some_and(|event| event.method == method)
+            || (method.len() <= METHOD_BYTES
+                && method
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'))
         {
             method
         } else {
             "OTHER"
         };
-        let upstream = safe_endpoint(upstream);
-        let mut shard = lock(&self.shards[WORKER.with(|id| *id)]);
-        let now = unix_us();
+        let upstream = if previous.is_some_and(|event| event.upstream == upstream) {
+            upstream
+        } else {
+            safe_endpoint(upstream)
+        };
+        // A matching row has already passed validation. The shared overflow
+        // bucket is never a valid caller-supplied route ID.
+        let route = if let Some((label, counts)) = shard.routes.recent()
+            && label == route
+            && label != OTHER
+        {
+            counts.add(delta);
+            route
+        } else {
+            let route = if valid_id(route) || matches!(route, "<limit>" | "<udp-drop>") {
+                route
+            } else {
+                UNMATCHED
+            };
+            shard
+                .routes
+                .resolve(route, || {
+                    if route.starts_with('<') {
+                        Arc::from(route)
+                    } else {
+                        self.labels.admit(route)
+                    }
+                })
+                .add(delta);
+            route
+        };
         shard.total.add(delta);
         shard.breakdown.record(status, method);
-        let (bucket, us) = shard.latency.observe(duration);
+        let timing = shard.latency.observe(duration);
         let epoch = now / MINUTE_US;
         let minute = &mut shard.minutes[epoch as usize % MINUTES];
         if minute.epoch != epoch {
@@ -318,74 +380,61 @@ impl Metrics {
             };
         }
         minute.traffic.add(delta);
-        minute.latency.increment(duration, bucket, us);
-        shard.targets.record(
-            &self.registry,
-            service,
-            route,
-            method,
-            delta,
-            (duration, bucket, us),
-        );
+        minute.latency.increment(timing);
+        shard
+            .targets
+            .record(&self.registry, service, route, method, delta, timing);
 
-        if let Some(counts) = shard.routes.get_mut(route) {
-            counts.add(delta);
+        // Keep the most recent event first even for identical timestamps.
+        // Rotate a full deque in place and reuse its strings across requests.
+        if shard.logs.len() == LOGS {
+            shard.logs.rotate_right(1);
         } else {
-            let label = if matches!(route, UNMATCHED | "<limit>" | "<udp-drop>") {
-                Arc::from(route)
-            } else {
-                self.labels.admit(route)
-            };
-            shard.routes.entry(label).or_default().add(delta);
+            if shard.logs.is_empty() {
+                shard.logs.reserve_exact(LOGS);
+            }
+            shard.logs.push_front(Event::default());
         }
-
-        // Reuse each slot's allocations once the ring has warmed up.
-        let mut event = if shard.logs.len() == LOGS {
-            shard.logs.pop_back().unwrap_or_default()
-        } else {
-            Event::default()
-        };
+        let event = &mut shard.logs[0];
         event.unix_us = now;
         event.status = status;
-        event.duration_ms = duration.as_nanos() as f64 / 1_000_000.0;
-        route.clone_into(&mut event.route);
-        method.clone_into(&mut event.method);
-        upstream.clone_into(&mut event.upstream);
-        shard.logs.push_front(event);
+        event.duration = duration;
+        if event.route != route {
+            route.clone_into(&mut event.route);
+        }
+        if event.method != method {
+            method.clone_into(&mut event.method);
+        }
+        if event.upstream != upstream {
+            upstream.clone_into(&mut event.upstream);
+        }
     }
 
     fn collect(&self, include_details: bool) -> Shard {
         let mut merged = Shard::default();
         for worker in &self.shards {
-            // Do not hold a writer lock while merging other shards or serializing.
-            let local = {
-                let guard = lock(worker);
-                Shard {
-                    total: guard.total,
-                    latency: guard.latency,
-                    breakdown: guard.breakdown,
-                    minutes: guard.minutes.clone(),
-                    routes: guard.routes.clone(),
-                    targets: if include_details {
-                        guard.targets.clone()
-                    } else {
-                        Default::default()
-                    },
-                    logs: if include_details {
-                        guard.logs.clone()
-                    } else {
-                        VecDeque::new()
-                    },
-                }
-            };
-            merged.total.add(local.total);
-            merged.latency.merge(local.latency);
-            merged.breakdown.merge(local.breakdown);
-            merged.targets.merge(local.targets);
-            for (id, counters) in local.routes {
-                merged.routes.entry(id).or_default().add(counters);
+            // Copy only the dense rows under the lock. Lookup indexes never
+            // leave their worker. Merge, sort and format off the writer path.
+            let guard = lock(&worker.0);
+            let total = guard.total;
+            let latency = guard.latency;
+            let breakdown = guard.breakdown;
+            let minutes = guard.minutes.clone();
+            let routes = guard.routes.entries.clone();
+            let details = include_details.then(|| (guard.targets.snapshot(), guard.logs.clone()));
+            drop(guard);
+
+            merged.total.add(total);
+            merged.latency.merge(latency);
+            merged.breakdown.merge(breakdown);
+            if let Some((targets, logs)) = details {
+                merged.targets.merge(targets);
+                merged.logs.extend(logs);
             }
-            for (slot, sample) in merged.minutes.iter_mut().zip(local.minutes.iter()) {
+            for (id, counters) in routes {
+                merged.routes.insert(id).add(counters);
+            }
+            for (slot, sample) in merged.minutes.iter_mut().zip(minutes.iter()) {
                 if sample.epoch > slot.epoch {
                     *slot = *sample;
                 } else if sample.epoch == slot.epoch {
@@ -393,7 +442,6 @@ impl Metrics {
                     slot.latency.merge(sample.latency);
                 }
             }
-            merged.logs.extend(local.logs);
         }
         merged
     }
@@ -413,7 +461,7 @@ impl Metrics {
         data.latency.write(&mut result, data.total.requests);
         result["rssBytes"] = export::rss_bytes().into();
         result["series"] = series(&data.minutes, now / MINUTE_US);
-        let mut routes = data.routes.into_iter().collect::<Vec<_>>();
+        let mut routes = data.routes.entries;
         routes
             .sort_unstable_by(|(a, x), (b, y)| y.requests.cmp(&x.requests).then_with(|| a.cmp(b)));
         result["routes"] = Value::Array(
@@ -433,7 +481,7 @@ impl Metrics {
         result["logs"] = Value::Array(data.logs.into_iter().take(LOGS).map(|event| {
             json!({
                 "time": timestamp(event.unix_us), "route": event.route, "method": event.method,
-                "status": event.status, "durationMs": event.duration_ms, "upstream": event.upstream
+                "status": event.status, "durationMs": event.duration.as_nanos() as f64 / 1_000_000.0, "upstream": event.upstream
             })
         }).collect());
         result
