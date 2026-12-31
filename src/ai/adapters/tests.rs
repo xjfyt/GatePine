@@ -171,10 +171,11 @@ async fn stream_failures_are_opaque_and_never_emit_success_marker() {
 
 #[tokio::test]
 async fn sse_is_lazy_and_dropping_early_releases_upstream() {
-    let guard = Arc::new(());
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let guard = Arc::new(AtomicUsize::new(0));
     let held = guard.clone();
     let upstream = stream::poll_fn(move |_| {
-        let _owner = &held;
+        held.fetch_add(1, Ordering::Relaxed);
         std::task::Poll::Ready(Some(Ok::<_, Infallible>(Bytes::from_static(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"next\"}}]}\n\n",
         ))))
@@ -187,9 +188,80 @@ async fn sse_is_lazy_and_dropping_early_releases_upstream() {
     .unwrap();
     let mut output = body.into_data_stream();
     assert_eq!(Arc::strong_count(&guard), 2);
+    assert_eq!(guard.load(Ordering::Relaxed), 0);
     assert!(output.next().await.unwrap().is_ok());
+    assert_eq!(guard.load(Ordering::Relaxed), 1);
     drop(output);
     assert_eq!(Arc::strong_count(&guard), 1);
+}
+
+#[tokio::test]
+async fn chat_first_content_requires_text_or_tool_arguments() {
+    for (delta, expected) in [
+        (json!({"role":"assistant","content":""}), false),
+        (json!({"reasoning_content":"analysis"}), false),
+        (json!({"refusal":"declined"}), false),
+        (
+            json!({"tool_calls":[{"function":{"name":"lookup","arguments":""}}]}),
+            false,
+        ),
+        (json!({"content":"松"}), true),
+        (json!({"tool_calls":[{"function":{"arguments":"{"}}]}), true),
+        (json!({"function_call":{"arguments":"}"}}), true),
+    ] {
+        let frame = json!({"choices":[{"delta":{}},{"delta":delta}]});
+        let usage = json!({"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2}});
+        let wire = format!(
+            ": keepalive\n\ndata: {frame}\n\ndata: {frame}\n\ndata: {usage}\n\ndata: [DONE]\n\n"
+        );
+        let response = decode(&target("openai"), supply(SSE, wire), false, true)
+            .await
+            .unwrap();
+        let registry = Arc::new(crate::llm::Registry::default());
+        let tracker = registry.translated("origin", &response);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(tracker.finish(200, 0, bytes.len() as u64), Some((1, 2)));
+        let view = registry.snapshot().unwrap();
+        assert_eq!(view["firstContentSamples"], u64::from(expected));
+        assert_eq!(view["firstContentMs"].is_number(), expected);
+    }
+}
+
+#[tokio::test]
+async fn messages_uses_only_the_last_cumulative_usage_and_requires_message_stop() {
+    let events = [
+        json!({"type":"message_start","message":{"usage":{"input_tokens":4,"cache_read_input_tokens":3}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"lookup","id":"a","input":{}}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}),
+        json!({"type":"ping"}),
+        json!({"type":"message_delta","delta":{},"usage":{"output_tokens":5}}),
+    ].map(|v| format!("data: {v}\n\n")).concat();
+    for complete in [false, true] {
+        let mut wire = events.clone();
+        if complete {
+            wire.push_str("data: {\"type\":\"message_stop\"}\n\ndata: ignored\n\n");
+        }
+        let response = decode(&target("anthropic"), supply(SSE, wire), false, true)
+            .await
+            .unwrap();
+        let registry = Arc::new(crate::llm::Registry::default());
+        let tracker = registry.translated("origin", &response);
+        let body = to_bytes(response.into_body(), 4096).await;
+        if complete {
+            let bytes = body.unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert_eq!(text.matches("\"finish_reason\":\"tool_calls\"").count(), 1);
+            assert_eq!(text.matches("\"completion_tokens\":5").count(), 1);
+            assert!(text.ends_with("data: [DONE]\n\n"));
+            assert_eq!(tracker.finish(200, 0, bytes.len() as u64), Some((7, 5)));
+        } else {
+            assert!(body.is_err());
+            assert_eq!(tracker.finish(502, 0, 0), None);
+        }
+        // A generated empty tool object does not count as provider output.
+        assert_eq!(registry.snapshot().unwrap()["firstContentSamples"], 0);
+    }
 }
 
 #[tokio::test]

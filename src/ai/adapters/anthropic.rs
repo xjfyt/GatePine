@@ -275,9 +275,11 @@ fn prompt(usage: &Value) -> Option<u64> {
         .checked_add(usage["cache_read_input_tokens"].as_u64().unwrap_or(0))
 }
 
-fn counts(input: Option<u64>, usage: &Value) -> Option<Value> {
-    let prompt = input.or_else(|| prompt(usage))?;
-    let output = usage["output_tokens"].as_u64()?;
+fn counts(usage: &Value) -> Option<Value> {
+    totals(prompt(usage)?, usage["output_tokens"].as_u64()?)
+}
+
+fn totals(prompt: u64, output: u64) -> Option<Value> {
     Some(
         json!({"prompt_tokens":prompt,"completion_tokens":output,"total_tokens":prompt.checked_add(output)?}),
     )
@@ -318,7 +320,7 @@ pub(super) fn response(input: Value, alias: &str) -> Result<Value> {
         "object":"chat.completion","model":alias,
         "choices":[{"index":0,"message":msg,"finish_reason":reason}]
     });
-    if let Some(usage) = counts(None, &input["usage"]) {
+    if let Some(usage) = counts(&input["usage"]) {
         out["usage"] = usage;
     }
     Ok(out)
@@ -331,6 +333,12 @@ enum Block {
 }
 
 #[derive(Default)]
+struct Summary {
+    reason: Option<&'static str>,
+    output: Option<u64>,
+}
+
+#[derive(Default)]
 pub(super) struct Stream {
     started: bool,
     finished: bool,
@@ -338,9 +346,20 @@ pub(super) struct Stream {
     index: u64,
     tools: u64,
     prompt: Option<u64>,
+    summary: Option<Summary>,
 }
 
 impl Stream {
+    // An empty tool call gets a synthetic "{}" after the block closes.
+    // Only mark actual provider data as the first content sample.
+    pub(super) fn in_block(&self) -> bool {
+        self.block.is_some()
+    }
+
+    pub(super) fn finished(&self) -> bool {
+        self.finished
+    }
+
     pub(super) fn event(&mut self, input: Value) -> Result<Event> {
         let tag = string(&input["type"])?;
         if tag == "ping" {
@@ -354,21 +373,40 @@ impl Stream {
             return Ok(Event::Chunk(chunk(json!({"role":"assistant"}), None, None)));
         }
         ensure!(self.started);
-        if self.finished {
-            ensure!(tag == "message_stop");
-            self.started = false;
-            return Ok(Event::Done);
-        }
         if tag == "message_delta" {
             ensure!(self.block.is_none());
-            let reason = finish(&input["delta"]["stop_reason"])?;
-            self.finished = true;
-            return Ok(Event::Chunk(chunk(
-                json!({}),
-                Some(reason),
-                counts(self.prompt, &input["usage"]),
-            )));
+            // A stream may send more than one cumulative update. Delay only
+            // the finish chunk, never buffer the content or tool arguments.
+            ensure!(
+                input["delta"].is_object()
+                    || (input["delta"].is_null() && input["usage"].is_object())
+            );
+            let summary = self.summary.get_or_insert_default();
+            let reason = &input["delta"]["stop_reason"];
+            if !reason.is_null() {
+                let reason = finish(reason)?;
+                ensure!(summary.reason.is_none_or(|prev| prev == reason));
+                summary.reason = Some(reason);
+            }
+            let usage = &input["usage"];
+            self.prompt = self.prompt.or_else(|| prompt(usage));
+            if let Some(output) = usage["output_tokens"].as_u64() {
+                summary.output = Some(output);
+            }
+            return Ok(Event::Skip);
         }
+        if tag == "message_stop" {
+            let summary = self.summary.take().context("missing message delta")?;
+            let reason = summary.reason.context("missing stop reason")?;
+            self.started = false;
+            self.finished = true;
+            let usage = self
+                .prompt
+                .zip(summary.output)
+                .and_then(|(input, output)| totals(input, output));
+            return Ok(Event::Chunk(chunk(json!({}), Some(reason), usage)));
+        }
+        ensure!(self.summary.is_none());
         ensure!(input["index"].as_u64() == Some(self.index));
         let data = match tag {
             "content_block_start" if self.block.is_none() => self.start(&input["content_block"])?,
@@ -535,7 +573,7 @@ mod tests {
         );
         assert_eq!(answer["usage"]["total_tokens"], 10);
         assert!(!answer.to_string().contains("private"));
-        assert!(counts(None, &json!({"input_tokens":u64::MAX,"output_tokens":2})).is_none());
+        assert!(counts(&json!({"input_tokens":u64::MAX,"output_tokens":2})).is_none());
     }
 
     fn part(event: Event) -> Value {
@@ -569,13 +607,46 @@ mod tests {
             s.event(json!({"type":"content_block_stop","index":1})),
             Ok(Event::Skip)
         ));
-        let end=part(s.event(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}})).unwrap());
+        for event in [
+            json!({"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":1}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}),
+            json!({"type":"ping"}),
+            json!({"type":"message_delta","delta":{},"usage":{"output_tokens":3}}),
+        ] {
+            assert!(matches!(s.event(event), Ok(Event::Skip)));
+            assert!(!s.finished());
+        }
+        let end = part(s.event(json!({"type":"message_stop"})).unwrap());
         assert_eq!(end["usage"]["total_tokens"], 7);
         assert_eq!(end["choices"][0]["finish_reason"], "tool_calls");
-        assert!(matches!(
-            s.event(json!({"type":"message_stop"})),
-            Ok(Event::Done)
-        ));
+        assert!(s.finished());
+        assert!(s.event(json!({"type":"message_stop"})).is_err());
+    }
+
+    #[test]
+    fn message_delta_requires_a_consistent_stop_reason_and_closed_content() {
+        let mut s = Stream::default();
+        s.event(json!({"type":"message_start","message":{}}))
+            .unwrap();
+        s.event(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})).unwrap();
+        let end = json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}});
+        assert!(s.event(end.clone()).is_err());
+        s.event(json!({"type":"content_block_stop","index":0}))
+            .unwrap();
+        s.event(end).unwrap();
+        assert!(
+            s.event(json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}))
+                .is_err()
+        );
+        assert!(s.event(json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"late"}})).is_err());
+        let mut incomplete = Stream::default();
+        incomplete
+            .event(json!({"type":"message_start","message":{}}))
+            .unwrap();
+        incomplete
+            .event(json!({"type":"message_delta","delta":{},"usage":{"output_tokens":8}}))
+            .unwrap();
+        assert!(incomplete.event(json!({"type":"message_stop"})).is_err());
     }
 
     #[test]

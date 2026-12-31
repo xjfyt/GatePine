@@ -9,21 +9,60 @@ use serde_json::Value;
 use tokio::time::timeout;
 
 const EVENT_LIMIT: usize = 256 * 1024;
+// One large event must not set the working set for the rest of a long stream.
+const REUSE_LIMIT: usize = 8 * 1024;
 const DONE: &[u8] = b"data: [DONE]\n\n";
 
-/// Advance one byte at a time. This handles split UTF-8, a split CRLF pair,
-/// comments, a leading BOM, and multi-line data without rescanning any text.
+/// The prefix holds joined data fields. The suffix holds the unfinished line.
+/// Split UTF-8, CRLF pairs and the leading BOM may span transport frames.
 #[derive(Default)]
 pub(in crate::ai) struct Parser {
     first_line_read: bool,
     after_cr: bool,
     count: usize,
-    line: Vec<u8>,
-    pub(in crate::ai) data: Vec<u8>,
+    line: usize,
+    data: Vec<u8>,
 }
 
 impl Parser {
-    pub(in crate::ai) fn push(&mut self, byte: u8) -> Result<bool> {
+    /// Consume through the first complete event, even when it spans many
+    /// frames. Neither protocol decoder can keep a borrowed event alive.
+    pub(in crate::ai) fn read<T>(
+        &mut self,
+        pending: &mut Bytes,
+        decode: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<Option<T>> {
+        for (index, &byte) in pending.iter().enumerate() {
+            if self.push(byte)? {
+                // Detach a small remainder once as we cross the threshold.
+                // Repeatedly copying the tail of a batch would be quadratic.
+                let start = index + 1;
+                *pending = if start == pending.len() {
+                    Bytes::new()
+                } else if pending.len() > REUSE_LIMIT && pending.len() - start <= REUSE_LIMIT {
+                    Bytes::copy_from_slice(&pending[start..])
+                } else {
+                    pending.slice(start..)
+                };
+                let event = decode(&self.data);
+                self.reset();
+                return event.map(Some);
+            }
+        }
+        *pending = Bytes::new();
+        Ok(None)
+    }
+
+    fn reset(&mut self) {
+        self.line = 0;
+        if self.data.capacity() > REUSE_LIMIT {
+            self.data = Vec::new();
+        } else {
+            self.data.clear();
+        }
+    }
+
+    fn push(&mut self, byte: u8) -> Result<bool> {
         let cr = self.after_cr;
         self.after_cr = byte == b'\r';
         if cr && byte == b'\n' {
@@ -32,31 +71,59 @@ impl Parser {
         self.count += 1;
         ensure!(self.count <= EVENT_LIMIT, "event too large");
         if !matches!(byte, b'\r' | b'\n') {
-            self.line.push(byte);
+            self.data.push(byte);
             return Ok(false);
         }
-        let mut line = self.line.as_slice();
+        let mut line = &self.data[self.line..];
         if !self.first_line_read {
             self.first_line_read = true;
             line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
         }
         if line.is_empty() {
-            self.line.clear();
             self.count = 0;
-            return Ok(!self.data.is_empty());
+            if self.line == 0 {
+                self.reset();
+                return Ok(false);
+            }
+            return Ok(true);
         }
         if let Some(data) = line.strip_prefix(b"data:") {
-            self.data
-                .extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+            let len = data.strip_prefix(b" ").unwrap_or(data).len();
+            let start = self.data.len() - len;
+            self.data.copy_within(start.., self.line);
+            self.data.truncate(self.line + len);
             self.data.push(b'\n');
         } else if line == b"data" {
+            self.data.truncate(self.line);
             self.data.push(b'\n');
-        } else if let Some(name) = line.strip_prefix(b"event:") {
-            ensure!(name.trim_ascii() != b"error", "provider error event");
+        } else {
+            if let Some(name) = line.strip_prefix(b"event:") {
+                ensure!(name.trim_ascii() != b"error", "provider error event");
+            }
+            self.data.truncate(self.line);
+            if self.line == 0 && self.data.capacity() > REUSE_LIMIT {
+                self.reset();
+            }
         }
-        self.line.clear();
+        self.line = self.data.len();
         Ok(false)
     }
+}
+
+fn has_content(value: &Value) -> bool {
+    let nonempty = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
+    value["choices"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            let delta = &row["delta"];
+            nonempty(&delta["content"])
+                || nonempty(&delta["function_call"]["arguments"])
+                || delta["tool_calls"].as_array().is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|call| nonempty(&call["function"]["arguments"]))
+                })
+        })
+    })
 }
 
 enum Wire {
@@ -98,12 +165,18 @@ struct Decoder {
     id: String,
     created: i64,
     sent: bool,
+    content: bool,
     usage: Option<crate::llm::ReportedUsage>,
     slot: crate::llm::StreamUsage,
 }
 
 impl Decoder {
     async fn next(&mut self) -> Result<Option<Bytes>> {
+        // Messages translates its message_stop into a final Chat chunk with
+        // the most recent counters, followed by our own [DONE] on this poll.
+        if matches!(&self.wire, Wire::Anthropic(state) if state.finished()) {
+            return Ok(None);
+        }
         loop {
             if self.pending.is_empty() {
                 match self.upstream.next().await {
@@ -119,42 +192,49 @@ impl Decoder {
                 // frames so an idle input cannot starve timers and shutdown.
                 tokio::task::consume_budget().await;
             }
-            for (index, &byte) in self.pending.iter().enumerate() {
-                if !self.parser.push(byte)? {
+            let Some((event, len)) = self.parser.read(&mut self.pending, |data| {
+                Ok((self.wire.event(data)?, data.len()))
+            })?
+            else {
+                continue;
+            };
+            match event {
+                Event::Skip => {
+                    tokio::task::consume_budget().await;
                     continue;
                 }
-                let event_len = self.parser.data.len();
-                let event = self.wire.event(&self.parser.data)?;
-                self.parser.data.clear();
-                match event {
-                    Event::Skip => continue,
-                    Event::Done => {
-                        ensure!(self.sent, "empty event stream");
-                        return Ok(None);
+                Event::Done => {
+                    ensure!(self.sent, "empty event stream");
+                    return Ok(None);
+                }
+                Event::Chunk(mut value) => {
+                    let usage = &value["usage"];
+                    if let (Some(input), Some(output)) = (
+                        usage["prompt_tokens"].as_u64(),
+                        usage["completion_tokens"].as_u64(),
+                    ) {
+                        self.usage = Some(crate::llm::ReportedUsage(input, output));
                     }
-                    Event::Chunk(mut value) => {
-                        let usage = &value["usage"];
-                        if let (Some(input), Some(output)) = (
-                            usage["prompt_tokens"].as_u64(),
-                            usage["completion_tokens"].as_u64(),
-                        ) {
-                            self.usage = Some(crate::llm::ReportedUsage(input, output));
-                        }
-                        value["id"] = self.id.as_str().into();
-                        value["created"] = self.created.into();
-                        value["model"] = self.alias.as_str().into();
-                        value["object"] = "chat.completion.chunk".into();
-                        let mut out = Vec::with_capacity(event_len + self.alias.len() + 192);
-                        out.extend_from_slice(b"data: ");
-                        serde_json::to_writer(&mut out, &value)?;
-                        out.extend_from_slice(b"\n\n");
-                        self.sent = true;
-                        self.pending = self.pending.slice(index + 1..);
-                        return Ok(Some(out.into()));
+                    value["id"] = self.id.as_str().into();
+                    value["created"] = self.created.into();
+                    value["model"] = self.alias.as_str().into();
+                    value["object"] = "chat.completion.chunk".into();
+                    // Upstream metadata may be much larger than the projected delta.
+                    let mut out = Vec::with_capacity(len.min(REUSE_LIMIT) + self.alias.len() + 192);
+                    out.extend_from_slice(b"data: ");
+                    serde_json::to_writer(&mut out, &value)?;
+                    out.extend_from_slice(b"\n\n");
+                    if !self.content
+                        && !matches!(&self.wire, Wire::Anthropic(state) if !state.in_block())
+                        && has_content(&value)
+                    {
+                        self.slot.mark_content();
+                        self.content = true;
                     }
+                    self.sent = true;
+                    return Ok(Some(out.into()));
                 }
             }
-            self.pending = Bytes::new();
         }
     }
 }
@@ -179,6 +259,7 @@ pub(super) fn translate(
         id: completion_id(),
         created: chrono::Utc::now().timestamp(),
         sent: false,
+        content: false,
         slot,
         usage: None,
     };
@@ -201,4 +282,68 @@ pub(super) fn translate(
         }
     });
     Ok(Body::from_stream(events))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn burst_releases_scratch_and_detaches_the_small_pending_tail() {
+        let owner: Arc<[u8]> = format!("data:{}\n\ndata: small\n\n", "x".repeat(EVENT_LIMIT - 7))
+            .into_bytes()
+            .into();
+        let original = Arc::downgrade(&owner);
+        let mut pending = Bytes::from_owner(owner);
+        let mut parser = Parser::default();
+        let large = parser.read(&mut pending, |data| Ok(data.len())).unwrap();
+        assert_eq!(large, Some(EVENT_LIMIT - 6));
+        assert!(parser.data.capacity() <= REUSE_LIMIT);
+        assert!(original.upgrade().is_none());
+        assert_eq!(pending, "data: small\n\n");
+        for _ in 0..4096 {
+            let small = parser
+                .read(&mut pending, |data| Ok(data == b"small\n"))
+                .unwrap();
+            assert_eq!(small, Some(true));
+            assert!(parser.data.capacity() <= REUSE_LIMIT);
+            assert!(pending.is_empty());
+            pending = Bytes::from_static(b"data: small\n\n");
+        }
+    }
+
+    #[test]
+    fn metadata_releases_scratch_and_still_counts_towards_the_event_limit() {
+        let mut parser = Parser::default();
+        let mut pending = Bytes::from(format!(":{}\r\n", "x".repeat(EVENT_LIMIT - 4)));
+        assert!(parser.read(&mut pending, |_| Ok(())).unwrap().is_none());
+        assert!(parser.data.capacity() <= REUSE_LIMIT);
+        let mut next = Bytes::from_static(b"data: x\n\n");
+        assert!(parser.read(&mut next, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn multiple_data_lines_survive_large_ignored_fields_and_mixed_delimiters() {
+        let wire = format!(
+            "\u{feff}data: a\r\n: {}\rdata:\ndata\r\ndata:  b\r\n\r\n",
+            "x".repeat(32 * 1024)
+        );
+        for size in [1, 2, 3, 511, 65_536] {
+            let mut parser = Parser::default();
+            let mut seen = Vec::new();
+            for chunk in wire.as_bytes().chunks(size) {
+                let mut pending = Bytes::copy_from_slice(chunk);
+                while !pending.is_empty() {
+                    if let Some(data) = parser.read(&mut pending, |data| Ok(data.to_vec())).unwrap()
+                    {
+                        seen.push(data);
+                    }
+                }
+            }
+            assert_eq!(seen, [b"a\n\n\n b\n".to_vec()]);
+            assert_eq!(parser.count, 0);
+            assert!(parser.data.capacity() <= REUSE_LIMIT);
+        }
+    }
 }

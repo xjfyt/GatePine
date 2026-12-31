@@ -14,6 +14,7 @@ struct Decoder {
     parser: Parser,
     output: Output,
     sequence: u64,
+    content: bool,
     usage: crate::llm::StreamUsage,
 }
 
@@ -28,15 +29,12 @@ fn index(value: &Value, name: &str) -> Result<u64> {
 }
 
 impl Decoder {
-    fn event(&mut self) -> Result<(Bytes, bool)> {
-        let bytes = &self.parser.data;
-        ensure!(crate::ai::json_within_budget(bytes, 16_384));
-        let value: Value = serde_json::from_slice(bytes)?;
-        self.parser.data.clear();
+    fn event(&mut self, mut value: Value) -> Result<(Bytes, bool)> {
         ensure!(value["error"].is_null());
-        let Some(kind) = value["type"].as_str() else {
+        let Some(Value::String(tag)) = value.get_mut("type").map(Value::take) else {
             bail!("missing event type")
         };
+        let kind = tag.as_str();
         let mut out = json!({"type":kind,"sequence_number":self.sequence});
         self.sequence += 1;
         let mut done = false;
@@ -84,7 +82,7 @@ impl Decoder {
                         "refusal"
                     };
                     ensure!(value[field].is_string());
-                    out[field] = value[field].clone();
+                    out[field] = value[field].take();
                     if kind.starts_with("response.output_text.") {
                         out["logprobs"] = json!([]);
                     }
@@ -98,6 +96,13 @@ impl Decoder {
         frame.extend_from_slice(b"\ndata: ");
         serde_json::to_writer(&mut frame, &out)?;
         frame.extend_from_slice(b"\n\n");
+        if !self.content
+            && kind == "response.output_text.delta"
+            && out["delta"].as_str().is_some_and(|s| !s.is_empty())
+        {
+            self.usage.mark_content();
+            self.content = true;
+        }
         if done {
             let usage = &out["response"]["usage"];
             if let (Some(input), Some(output)) = (
@@ -119,13 +124,12 @@ impl Decoder {
                 self.pending = frame?;
                 tokio::task::consume_budget().await;
             }
-            for (i, &byte) in self.pending.iter().enumerate() {
-                if self.parser.push(byte)? {
-                    self.pending = self.pending.slice(i + 1..);
-                    return self.event();
-                }
+            if let Some(value) = self.parser.read(&mut self.pending, |bytes| {
+                ensure!(crate::ai::json_within_budget(bytes, 16_384));
+                Ok(serde_json::from_slice(bytes)?)
+            })? {
+                return self.event(value);
             }
-            self.pending = Bytes::new();
         }
     }
 }
@@ -137,6 +141,7 @@ pub(super) fn translate(body: Body, output: Output, usage: crate::llm::StreamUsa
         parser: Parser::default(),
         output,
         sequence: 0,
+        content: false,
         usage,
     };
     Body::from_stream(stream::try_unfold(Some(decoder), |state| async move {

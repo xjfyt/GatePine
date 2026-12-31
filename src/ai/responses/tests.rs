@@ -279,4 +279,28 @@ async fn translated_terminal_usage_is_independent_of_the_passive_observer_limit(
     let tracker = registry.translated("origin", &s);
     assert!(to_bytes(s.into_body(), 256 * 1024).await.unwrap().len() > 64 * 1024);
     assert_eq!(tracker.finish(200, 0, 0), Some((5, 7)));
+    assert_eq!(registry.snapshot().unwrap()["firstContentSamples"], 0);
+}
+
+#[tokio::test]
+async fn first_content_uses_only_nonempty_text_deltas_and_not_terminal_replays() {
+    for text in ["", "松"] {
+        let wire = [
+            json!({"type":"response.refusal.delta","delta":"no"}),
+            json!({"type":"response.output_text.delta","delta":text}),
+            json!({"type":"response.output_text.delta","delta":text}),
+            json!({"type":"response.output_text.done","text":"done"}),
+            json!({"type":"response.completed","response":answer()}),
+        ]
+        .map(|event| format!("data: {event}\n\n"))
+        .concat();
+        let response = sse(Body::from(wire)).await;
+        let registry = Arc::new(crate::llm::Registry::default());
+        let tracker = registry.translated("origin", &response);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(tracker.finish(200, 0, bytes.len() as u64), Some((5, 7)));
+        let view = registry.snapshot().unwrap();
+        assert_eq!(view["firstContentSamples"], u64::from(!text.is_empty()));
+        assert_eq!(view["firstContentMs"].is_null(), text.is_empty());
+    }
 }
