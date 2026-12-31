@@ -142,3 +142,35 @@ python3 -B scripts/native-comparison/run.py --gatepine-image gatepine:local \
 ```
 
 每个客户端线程在同一时间只发一个请求，读取并校验完整响应后再开始下一次。先测直连，再对两端交替预热和计时。检查各轮错误数、计时期间新增连接以及有效请求速率。这里的 P99 取自饱和吞吐窗口，包含内容检查，不能直接与前一节每秒固定 2,000 次请求的 P99 比较。两种客户端和上游消耗不同，结果分开报告。若直接访问上游已经接近负载上限，或各轮波动过大，应更换独立机器复核。
+
+有三个可用逻辑 CPU 时，可用 `--pin-cpus` 依次指定客户端、代理和上游的编号。三个编号必须不同。两个代理在同一个逻辑 CPU 上交替接受负载，Nginx 使用一个工作进程，GatePine 使用一个数据面工作线程，每个容器限 1 CPU 和 512 MiB。该操作不会让宿主机的其他进程避开这三个 CPU。先确认所在容器环境的 CPU 分配和本地镜像版本，再运行测试。
+
+```bash
+python3 -B scripts/native-comparison/run.py --gatepine-image gatepine:local \
+  --rust-image rust:trixie --nginx-image nginx:stable-alpine \
+  --pin-cpus 0,1,2 --response-bytes 4,16384 --concurrency 16 \
+  --rounds 5 --window-ms 3000 --warmup-ms 750 --require-throughput \
+  > work/native-pinned.json 2> work/native-pinned.log
+```
+
+`--rust-image` 指定编译和运行测试端的本地镜像，需提供 rustc、curl 和 POSIX shell。`--nginx-image` 指定对照镜像。保留结果中的镜像标识、限制和各轮原始值，复测时核对浮动标签是否变化。使用 `--require-throughput` 时，即使没有请求错误，只要任一场景吞吐未达到基线，脚本也会返回非零。
+
+### 1、同配置比较两次本地构建
+
+保留待比较的两份 GatePine 本地镜像，用 `--reference-image` 指定旧版。不要把同一个浮动标签分配给两端。先运行默认空策略，再比较策略较多的配置。以下标签仅为示例，需替换为本机已有的标签。
+
+```bash
+python3 -B scripts/native-comparison/run.py \
+  --gatepine-image gatepine:candidate --reference-image gatepine:baseline \
+  --policy-profile large --response-bytes 4 --concurrency 16 \
+  --rounds 5 --warmup-ms 750 --window-ms 2500 --require-throughput \
+  > work/policy-comparison.json 2> work/policy-comparison.log
+```
+
+`--policy-profile` 默认 `none`。`large` 只可用于两份 GatePine 镜像。脚本为双方分别发布相同的 512 条策略，给测试路由按序绑定末 8 条。每条策略均含 32 个不匹配测试来源的文档地址和一个自定义请求头。这样既测量查找与网段判断开销，也验证下游仍可完整取得响应。不同于普通 Nginx 对照，这组数据只表示新旧网关在该配置下的差异。
+
+### 2、区分吞吐中位数与逐轮比较
+
+`baseline` 为 `nginx` 或 `reference`，对应 `median` 中的同名记录。旧网关模式另有 `referenceMetrics`、`referenceVersion` 和 `medianAtLeastReference`。先检查两侧的 `measuredErrors`、`errorFree`、`originConnectionsAdded` 和直连容量。旧版镜像无法接受候选配置时，修正配置或选择可比版本后重测。
+
+`medianAtLeastBaseline` 以两侧各自的有效吞吐中位数和正确性判定门槛。`roundRatios` 表示同一轮内两次相邻窗口的吞吐比，`pairedMedianThroughputRatio` 对这些比值取中位数。两种算法在机器负载变化较大时可能方向相反。应保留各个窗口，说明异常轮次并在独立机器上复测。跨批、跨包长和跨并发的数据不混作一次验收。
