@@ -2,9 +2,11 @@
 //! No management credential is ever accepted by the data plane.
 mod accounts;
 mod federation;
+mod keys;
 mod login;
 #[cfg(test)]
 mod tests;
+mod usage;
 
 use axum::{
     Json, Router,
@@ -29,7 +31,7 @@ use tokio::sync::Semaphore;
 pub struct Auth {
     pub(crate) oidc: Option<crate::oidc::Provider>,
     oidc_auto_provision: bool,
-    db: Arc<Mutex<Connection>>,
+    db: Arc<Mutex<usage::Store>>,
     attempts: Mutex<login::Attempts>,
     workers: Arc<Semaphore>,
     db_slots: Arc<Semaphore>,
@@ -39,12 +41,14 @@ pub struct Auth {
 pub struct Identity {
     pub username: String,
     pub role: String,
+    scopes: Option<u8>,
 }
 
 type AuthResult<T> = Result<T, Failure>;
 type Output = AuthResult<Json<Value>>;
 type Shared = State<Arc<Auth>>;
 
+#[derive(Debug)]
 struct Failure(StatusCode, &'static str);
 
 impl IntoResponse for Failure {
@@ -102,11 +106,9 @@ pub fn router(auth: Arc<Auth>) -> Router {
             "/users/{username}",
             put(accounts::save).delete(accounts::remove),
         )
-        .route(
-            "/tokens",
-            get(accounts::tokens).post(accounts::create_token),
-        )
-        .route("/tokens/{id}", delete(accounts::revoke))
+        .route("/tokens", get(keys::list).post(keys::create))
+        .route("/tokens/{id}", delete(keys::revoke))
+        .route("/tokens/{id}/rotate", post(keys::rotate))
         .layer(DefaultBodyLimit::max(8 * 1024))
         .layer(axum::middleware::map_response(no_store))
         .with_state(auth.clone())
@@ -140,7 +142,7 @@ impl Auth {
                 .mode(0o600)
                 .open(path)?;
         }
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(3))?;
         db.execute_batch(
             "
@@ -164,11 +166,12 @@ impl Auth {
             );
         ",
         )?;
+        keys::migrate(&mut db)?;
         federation::init(&db, oidc.as_ref().map(|provider| provider.issuer.as_str()))?;
         Ok(Self {
             oidc,
             oidc_auto_provision,
-            db: Arc::new(Mutex::new(db)),
+            db: Arc::new(Mutex::new(usage::Store::new(db))),
             attempts: Mutex::new(login::Attempts::default()),
             workers: Arc::new(Semaphore::new(2)),
             db_slots: Arc::new(Semaphore::new(16)),
@@ -178,7 +181,7 @@ impl Auth {
 
     async fn run<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&mut Connection) -> AuthResult<T> + Send + 'static,
+        f: impl FnOnce(&mut usage::Store) -> AuthResult<T> + Send + 'static,
     ) -> AuthResult<T> {
         let shared = self.db.clone();
         let slot =
@@ -196,9 +199,16 @@ impl Auth {
 
     pub async fn authenticate(&self, headers: &HeaderMap) -> Result<Identity, Response> {
         let digest = bearer(headers).map_err(IntoResponse::into_response)?;
-        self.run(move |db| identify(db, &digest, false))
-            .await
-            .map_err(IntoResponse::into_response)
+        let weak = Arc::downgrade(&self.db);
+        self.run(move |db| {
+            let identity = identify(db, &digest, false)?;
+            if identity.scopes.is_some() {
+                db.record(digest, weak);
+            }
+            Ok(identity)
+        })
+        .await
+        .map_err(IntoResponse::into_response)
     }
 
     /// Synchronous for use in a blocking database task.
@@ -239,10 +249,11 @@ fn bearer(headers: &HeaderMap) -> AuthResult<DigestKey> {
 }
 
 fn identify(db: &Connection, key: &DigestKey, admin_session: bool) -> AuthResult<Identity> {
-    let (name, role, id) = db
+    let (name, role, id, mask) = db
         .query_row(
-            "SELECT u.name,c.role,CASE WHEN c.label IS NULL THEN NULL ELSE c.id END
+            "SELECT u.name,c.role,CASE WHEN c.label IS NULL THEN NULL ELSE c.id END,t.mask
          FROM credentials c JOIN users u ON u.name=c.owner
+         LEFT JOIN token_meta t ON t.credential=c.id
          WHERE c.digest=?1 AND c.expires>?2 AND NOT u.disabled",
             params![key, Utc::now().timestamp()],
             |r| {
@@ -250,6 +261,7 @@ fn identify(db: &Connection, key: &DigestKey, admin_session: bool) -> AuthResult
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<u8>>(3)?,
                 ))
             },
         )
@@ -258,40 +270,43 @@ fn identify(db: &Connection, key: &DigestKey, admin_session: bool) -> AuthResult
     if admin_session && (role != "admin" || id.is_some()) {
         return Err(Failure(StatusCode::FORBIDDEN, "需要管理员会话"));
     }
+    let scopes = id
+        .as_ref()
+        .map(|_| mask.ok_or_else(unauthorized))
+        .transpose()?;
     Ok(Identity {
+        scopes,
         username: id.map_or(name, |id| format!("token:{id}")),
         role,
     })
 }
 
-fn issue(db: &Connection, owner: &str, role: &str, label: Option<&str>) -> AuthResult<String> {
-    let now = Utc::now();
-    let timestamp = now.timestamp();
-    db.execute("DELETE FROM credentials WHERE expires<=?1", [timestamp])?;
-    let (prefix, ttl) = if label.is_some() {
-        if db.query_row(
-            "SELECT count(*) FROM credentials WHERE label IS NOT NULL",
-            [],
-            |r| r.get::<_, i64>(0),
-        )? >= 256
-        {
-            return Err(conflict("服务令牌已达上限，请先吊销闲置令牌"));
-        }
-        ("gp_t_", 90 * 86400)
-    } else {
-        db.execute("DELETE FROM credentials WHERE id IN (
-            SELECT id FROM credentials WHERE owner=?1 AND label IS NULL ORDER BY rowid DESC LIMIT -1 OFFSET 15
-        )", [owner])?;
-        ("gp_s_", 12 * 3600)
-    };
+fn generate(prefix: &str) -> AuthResult<(String, DigestKey)> {
     let mut bytes = [0u8; 32];
     OsRng.try_fill_bytes(&mut bytes).map_err(|_| internal())?;
     let token = format!("{prefix}{}", hex::encode(bytes));
-    let digest: DigestKey = Sha256::digest(token.as_bytes()).into();
+    let digest = Sha256::digest(token.as_bytes()).into();
+    Ok((token, digest))
+}
+
+fn issue_session(db: &Connection, owner: &str, role: &str) -> AuthResult<String> {
+    let now = Utc::now();
+    let timestamp = now.timestamp();
+    db.execute("DELETE FROM credentials WHERE expires<=?1", [timestamp])?;
+    db.execute("DELETE FROM credentials WHERE id IN (
+        SELECT id FROM credentials WHERE owner=?1 AND label IS NULL ORDER BY rowid DESC LIMIT -1 OFFSET 15
+    )", [owner])?;
+    let (token, digest) = generate("gp_s_")?;
     db.execute(
-        "INSERT INTO credentials(id,digest,owner,label,role,created,expires) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![uuid::Uuid::new_v4().to_string(), digest, owner, label, role,
-            now.to_rfc3339_opts(SecondsFormat::Millis,true), timestamp + ttl],
+        "INSERT INTO credentials(id,digest,owner,role,created,expires) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            digest,
+            owner,
+            role,
+            now.to_rfc3339_opts(SecondsFormat::Millis, true),
+            timestamp + 12 * 3600
+        ],
     )?;
     Ok(token)
 }

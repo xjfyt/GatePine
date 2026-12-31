@@ -182,7 +182,7 @@ pub(super) async fn bootstrap(
             "INSERT INTO users(name,password,role) VALUES(?1,?2,'admin')",
             params![name, hash],
         )?;
-        let token = issue(&tx, &name, "admin", None)?;
+        let token = issue_session(&tx, &name, "admin")?;
         audit(&tx, &name, "bootstrap", "建立首个管理员")?;
         tx.commit()?;
         Ok(Json(json!({"token":token,"username":name,"role":"admin"})))
@@ -240,7 +240,7 @@ pub(super) async fn login(
             tx.commit()?;
             return Err(Failure(StatusCode::UNAUTHORIZED, "账号或密码错误"));
         };
-        let token = issue(&tx, &name, &role, None)?;
+        let token = issue_session(&tx, &name, &role)?;
         audit(&tx, &name, "login", "建立管理会话")?;
         tx.commit()?;
         Ok(Json(json!({"token":token,"username":name,"role":role})))

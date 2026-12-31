@@ -318,9 +318,52 @@ def identities(guest, password):
     ident = next(x["id"] for x in tokens if x["name"] == "probe")
     administrator.call("/tokens/" + ident, method="DELETE")
     machine.call("/metrics", expected=(401,))
+    access_keys(administrator)
     check(administrator.call("/config")["revision"] == 0, "initial revision")
     passed("local initialization, viewer, logout, scoped management token and revocation")
     return administrator
+
+
+def access_keys(admin):
+    """Confirm the management contract for separately provisioned integrations."""
+    def issue(kind, scopes, role="viewer"):
+        return admin.call("/tokens", {"name": "fixture-" + kind, "kind": kind,
+                                      "role": role, "ttlDays": 2, "scopes": scopes})
+
+    issued = issue("mcp", ["metrics:read"])
+    machine = Admin(admin.port, issued["token"])
+    machine.call("/metrics")
+    for path in ("/config", "/certificates", "/revisions", "/audit", "/tokens", "/users"):
+        machine.call(path, expected=(403,))
+    entry = next(t for t in admin.call("/tokens") if t["id"] == issued["id"])
+    check(entry["kind"] == "mcp" and entry["scopes"] == ["metrics:read"], "MCP key grant")
+    check(entry["lastUsedAt"] and entry["useCount"] >= 1, "missing key usage")
+    path = "/tokens/" + issued["id"]
+    updated = admin.call(path + "/rotate", {})
+    check(updated["id"] == issued["id"], "key reference changed")
+    machine.call("/metrics", expected=(401,))
+    fresh = Admin(admin.port, updated["token"])
+    fresh.call("/metrics")
+    fresh.call("/audit", expected=(403,))
+    admin.call(path, method="DELETE")
+    fresh.call("/metrics", expected=(401,))
+    # Role alone must not grant broader permissions than the selected scopes.
+    issued = issue("skill", ["config:read"], "admin")
+    tool = Admin(admin.port, issued["token"])
+    current = tool.call("/config")
+    change = {"baseRevision": current["revision"], "config": current["config"]}
+    tool.call("/preview", change)
+    tool.call("/revisions")
+    tool.call("/certificates")
+    for path in ("/publish", "/rollback", "/certificates/import"):
+        tool.call(path, change, expected=(403,))
+    tool.call("/metrics", expected=(403,))
+    admin.call("/tokens/" + issued["id"], method="DELETE")
+    issued = issue("automation", ["audit:read"])
+    records = Admin(admin.port, issued["token"]).call("/audit")
+    check(any(item["action"] == "token.rotate" for item in records), "missing rotation audit")
+    admin.call("/tokens/" + issued["id"], method="DELETE")
+    passed("management key scopes, usage, rotation, audit and revocation")
 
 
 def make_config(ports, origins, certificate):

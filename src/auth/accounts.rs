@@ -14,14 +14,7 @@ pub(super) struct UserUpdate {
     create_only: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct NewToken {
-    name: String,
-    role: String,
-}
-
-fn check_role(role: &str) -> AuthResult<()> {
+pub(super) fn check_role(role: &str) -> AuthResult<()> {
     if !matches!(role, "admin" | "operator" | "viewer") {
         return Err(invalid("角色必须为 admin、operator 或 viewer"));
     }
@@ -138,78 +131,6 @@ pub(super) async fn remove(
         }
         ensure_admin(&tx)?;
         audit(&tx, &actor.username, "user.remove", &name)?;
-        tx.commit()?;
-        Ok(Json(json!({"ok":true})))
-    })
-    .await
-}
-
-pub(super) async fn tokens(State(auth): Shared, headers: HeaderMap) -> Output {
-    let key = bearer(&headers)?;
-    auth.run(move |db| {
-        identify(db, &key, true)?;
-        let mut stmt = db.prepare(
-            "SELECT id,label,role,created,strftime('%Y-%m-%dT%H:%M:%SZ',expires,'unixepoch'),owner
-             FROM credentials WHERE label IS NOT NULL AND expires>?1 ORDER BY rowid DESC",
-        )?;
-        let rows = stmt
-            .query_map([Utc::now().timestamp()], |r| {
-                Ok(json!({
-                    "id":r.get::<_,String>(0)?, "name":r.get::<_,String>(1)?,
-                    "role":r.get::<_,String>(2)?, "createdAt":r.get::<_,String>(3)?,
-                    "expiresAt":r.get::<_,String>(4)?, "owner":r.get::<_,String>(5)?,
-                }))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Json(Value::Array(rows)))
-    })
-    .await
-}
-
-pub(super) async fn create_token(
-    State(auth): Shared,
-    headers: HeaderMap,
-    Payload(input): Payload<NewToken>,
-) -> Output {
-    let key = bearer(&headers)?;
-    auth.run(move |db| {
-        let tx = db.transaction()?;
-        let actor = identify(&tx, &key, true)?;
-        check_role(&input.role)?;
-        let label = input.name.trim();
-        if label.is_empty() || label.chars().count() > 64 || label.chars().any(char::is_control) {
-            return Err(invalid("令牌名称需要 1–64 个有效字符"));
-        }
-        let token = issue(&tx, &actor.username, &input.role, Some(label))?;
-        audit(
-            &tx,
-            &actor.username,
-            "token.create",
-            &format!("{label} · {}", input.role),
-        )?;
-        tx.commit()?;
-        Ok(Json(json!({"token":token})))
-    })
-    .await
-}
-
-pub(super) async fn revoke(
-    State(auth): Shared,
-    headers: HeaderMap,
-    AxumPath(id): AxumPath<String>,
-) -> Output {
-    let key = bearer(&headers)?;
-    auth.run(move |db| {
-        let tx = db.transaction()?;
-        let actor = identify(&tx, &key, true)?;
-        if tx.execute(
-            "DELETE FROM credentials WHERE id=?1 AND label IS NOT NULL",
-            [&id],
-        )? == 0
-        {
-            return Err(Failure(StatusCode::NOT_FOUND, "服务令牌不存在"));
-        }
-        audit(&tx, &actor.username, "token.revoke", &id)?;
         tx.commit()?;
         Ok(Json(json!({"ok":true})))
     })

@@ -170,7 +170,7 @@ impl Auth {
                 tx.commit()?;
                 return Err(Failure(StatusCode::FORBIDDEN, "此身份尚未获得管理台授权，请联系管理员"));
             };
-            let token = issue(&tx, &owner, &role, None)?;
+            let token = issue_session(&tx, &owner, &role)?;
             let digest: DigestKey = Sha256::digest(token.as_bytes()).into();
             tx.execute(
                 "INSERT INTO oidc_sessions(credential,issuer) SELECT id,?1 FROM credentials WHERE digest=?2",

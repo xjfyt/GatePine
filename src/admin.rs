@@ -55,11 +55,18 @@ fn writable(id: &Identity) -> Result<(), Error> {
         Ok(())
     }
 }
-async fn protected(State(auth): State<Arc<Auth>>, mut req: Request, next: Next) -> Response {
+async fn protected(
+    State((auth, scope)): State<(Arc<Auth>, &'static str)>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let identity = match auth.authenticate(req.headers()).await {
         Ok(identity) => identity,
         Err(res) => return res,
     };
+    if !identity.permits(scope) {
+        return denied().into_response();
+    }
     req.extensions_mut().insert(Arc::new(identity));
     next.run(req).await
 }
@@ -185,25 +192,49 @@ async fn import(
     Ok(Json(json!(cert)))
 }
 pub fn router(rt: Arc<Runtime>, auth: Arc<Auth>) -> Router {
-    let routes = Router::new()
-        .route("/config", get(config))
-        .route("/simulate", post(simulate))
-        .route("/preview", post(preview))
-        .route("/publish", post(publish))
-        .route("/revisions", get(revisions))
-        .route("/revisions/{revision}", get(revision))
-        .route("/rollback", post(rollback))
-        .route("/metrics", get(metrics))
-        .route("/metrics/prometheus", get(prometheus))
-        .route("/audit", get(audit))
-        .route("/certificates", get(certificates))
-        .route("/certificates/import", post(import))
-        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
-        .layer(Extension(auth.clone()))
-        .layer(middleware::from_fn_with_state(auth.clone(), protected))
-        .with_state(rt.clone())
-        .merge(auth::router(auth))
-        .fallback(|| async { Error(StatusCode::NOT_FOUND, "未知管理接口".into()) });
+    // Associate each handler with its permission at registration. Authorization
+    // runs before extraction, without a second parser for nested request paths.
+    let scoped = |scope: &'static str, handlers: Router<Arc<Runtime>>| {
+        handlers.route_layer(middleware::from_fn_with_state(
+            (auth.clone(), scope),
+            protected,
+        ))
+    };
+    let routes = scoped(
+        "config:read",
+        Router::new()
+            .route("/config", get(config))
+            .route("/simulate", post(simulate))
+            .route("/preview", post(preview))
+            .route("/revisions", get(revisions))
+            .route("/revisions/{revision}", get(revision))
+            .route("/certificates", get(certificates)),
+    )
+    .merge(scoped(
+        "config:write",
+        Router::new()
+            .route("/publish", post(publish))
+            .route("/rollback", post(rollback)),
+    ))
+    .merge(scoped(
+        "metrics:read",
+        Router::new()
+            .route("/metrics", get(metrics))
+            .route("/metrics/prometheus", get(prometheus)),
+    ))
+    .merge(scoped(
+        "audit:read",
+        Router::new().route("/audit", get(audit)),
+    ))
+    .merge(scoped(
+        "certificates:write",
+        Router::new().route("/certificates/import", post(import)),
+    ))
+    .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+    .layer(Extension(auth.clone()))
+    .with_state(rt.clone())
+    .merge(auth::router(auth))
+    .fallback(|| async { Error(StatusCode::NOT_FOUND, "未知管理接口".into()) });
     Router::new()
         .nest("/admin/v1", routes)
         .route(
