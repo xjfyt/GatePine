@@ -1,4 +1,5 @@
 """Read synthetic management events from two isolated, independently capped stores."""
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import json
 import os
@@ -6,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from urllib.parse import urlencode
 
@@ -110,6 +112,45 @@ class AuditPage(unittest.TestCase):
         self.page(cursor=initial["cursor"], status=409)
         self.assertEqual(self.page(source="config", cursor=config_only["cursor"]), config_only)
         self.assertEqual(len(self.page(source="identity")["items"]), 50)
+
+    def test_paging_while_searching_and_publishing(self):
+        known = {item["id"] for item in self.page()["items"]}
+        for source, action, count in [("config", "publish", 4500), ("identity", "login", 1700)]:
+            rows = self.append(source, (
+                ("lab", action, f"event-{i} " + "abc" * 300, f"2026-06-01T03:00:00.{i % 1000:03d}Z")
+                for i in range(count)
+            ))
+            known.update(item["id"] for item in rows)
+        first = self.page()
+        start = threading.Barrier(3, timeout=15)
+
+        def browse():
+            start.wait()
+            page = first
+            collected = [item["id"] for item in page["items"]]
+            while page["nextCursor"]:
+                page = self.page(cursor=page["nextCursor"])
+                collected.extend(item["id"] for item in page["items"])
+                self.assertLessEqual(len(collected), len(known))
+            self.assertEqual(len(collected), len(known))
+            self.assertEqual(set(collected), known)
+
+        def search():
+            start.wait()
+            for _ in range(30):
+                self.assertEqual(self.page(q="no-such-phrase")["items"], [])
+
+        def publish():
+            start.wait()
+            for i in range(30):
+                self.assertEqual(self.admin.call("/me")["role"], "admin")
+                change = {"baseRevision": i, "config": {}, "reason": "audit lab"}
+                self.assertEqual(self.admin.call("/publish", change)["revision"], i + 1)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            jobs = [pool.submit(task) for task in (browse, search, publish)]
+            for job in jobs:
+                job.result()
 
     def test_server_side_filters_intersection_literals_and_millisecond_range(self):
         self.append("identity", [
