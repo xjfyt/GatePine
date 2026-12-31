@@ -1,0 +1,86 @@
+//! Shared configuration types. Paths and credential names refer to managed roots.
+use serde::{Deserialize, Serialize};
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    pub listeners: Vec<Listener>,
+    pub services: Vec<Service>,
+    pub routes: Vec<Route>,
+    pub certificates: Vec<Certificate>,
+    pub policies: Vec<Policy>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Listener {
+    pub id: String,
+    pub bind: String,
+    pub port: u16,
+    pub protocol: String,
+    pub certificate_ids: Vec<String>,
+    pub max_connections: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Service {
+    pub id: String,
+    pub protocol: String,
+    pub endpoints: Vec<Endpoint>,
+    pub health_path: String,
+    pub timeout_ms: u64,
+    pub retries: u8,
+    pub preserve_host: bool,
+    pub server_name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Endpoint {
+    pub host: String,
+    pub port: u16,
+    pub weight: u16,
+    pub backup: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Route {
+    pub id: String,
+    pub listener_id: String,
+    pub host: String,
+    pub path_prefix: String,
+    pub methods: Vec<String>,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub query: std::collections::BTreeMap<String, String>,
+    pub priority: i32,
+    pub action: String,
+    pub service_id: String,
+    pub strip_prefix: bool,
+    pub mount: String,
+    pub spa: bool,
+    pub redirect: String,
+    pub policy_ids: Vec<String>,
+    pub idle_seconds: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Certificate {
+    pub id: String,
+    pub cert_file: String,
+    pub key_file: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Policy {
+    pub id: String,
+    pub allow_ips: Vec<String>,
+    pub rate_per_second: u32,
+    pub max_body_bytes: usize,
+    pub api_key_env: String,
+    pub cors_origin: String,
+    pub request_headers: std::collections::BTreeMap<String, String>,
+    pub response_headers: std::collections::BTreeMap<String, String>,
+}
