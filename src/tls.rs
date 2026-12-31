@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rustls::ServerConfig;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -33,11 +33,28 @@ pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
 }
 
-pub struct TlsIndex(HashMap<String, TlsAcceptor>);
+// Keep a typed reference to the exact SNI resolver installed in rustls.
+// Reading a site's validity must not reload a possibly rotated file or
+// maintain a second copy of the certificate name index.
+struct ListenerTls {
+    acceptor: TlsAcceptor,
+    resolver: Arc<Resolver>,
+}
+
+pub struct TlsIndex(HashMap<String, ListenerTls>);
 
 impl TlsIndex {
     pub fn get(&self, listener_id: &str) -> Option<TlsAcceptor> {
-        self.0.get(listener_id).cloned()
+        Some(self.0.get(listener_id)?.acceptor.clone())
+    }
+
+    pub(crate) fn certificate_times(
+        &self,
+        listener_id: &str,
+        host: &str,
+    ) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        let pair = self.0.get(listener_id)?.resolver.find(host)?;
+        Some((pair.summary.starts, pair.summary.expires))
     }
 }
 
@@ -150,13 +167,15 @@ pub fn build(config: &Config, root: &Path) -> Result<TlsIndex> {
                 route.host
             );
         }
+        let resolver = Arc::new(resolver);
         let mut server = ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
-            .with_cert_resolver(Arc::new(resolver));
+            .with_cert_resolver(resolver.clone());
         server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         server.session_storage = rustls::server::ServerSessionMemoryCache::new(128);
-        index.insert(listener.id.clone(), TlsAcceptor::from(Arc::new(server)));
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        index.insert(listener.id.clone(), ListenerTls { acceptor, resolver });
     }
     Ok(TlsIndex(index))
 }

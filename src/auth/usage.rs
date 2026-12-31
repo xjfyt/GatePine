@@ -11,6 +11,7 @@ pub(super) struct Store {
     db: Connection,
     pending: HashMap<DigestKey, (u64, chrono::DateTime<Utc>)>,
     scheduled: bool,
+    views: site_grants::Grants,
 }
 
 impl Deref for Store {
@@ -33,7 +34,12 @@ impl Store {
             db,
             pending: HashMap::new(),
             scheduled: false,
+            views: Default::default(),
         }
+    }
+
+    pub(super) fn site_grants(&mut self) -> (&mut Connection, &mut site_grants::Grants) {
+        (&mut self.db, &mut self.views)
     }
 
     pub(super) fn record(&mut self, digest: DigestKey, weak: Weak<Mutex<Self>>) {

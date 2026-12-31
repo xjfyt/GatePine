@@ -382,6 +382,7 @@ pub fn router(rt: Arc<Runtime>, auth: Arc<Auth>, hourly: hourly::Reader) -> Rout
     .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
     .layer(Extension(auth.clone()))
     .with_state(rt.clone())
+    .merge(auth::site_grants::router(auth.clone(), rt.clone()))
     .merge(auth::router(auth))
     .fallback(|| async { Error(StatusCode::NOT_FOUND, "未知管理接口".into()) });
     Router::new()

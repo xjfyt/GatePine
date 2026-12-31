@@ -4,6 +4,7 @@ mod accounts;
 mod federation;
 mod keys;
 mod login;
+pub(crate) mod site_grants;
 #[cfg(test)]
 mod tests;
 mod usage;
@@ -311,14 +312,22 @@ fn draft_owner(db: &Connection, owner: &str) -> AuthResult<String> {
 
 type DigestKey = [u8; 32];
 
-fn bearer(headers: &HeaderMap) -> AuthResult<DigestKey> {
+fn bearer_value(headers: &HeaderMap) -> AuthResult<&str> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let (scheme, value) = values
         .next()
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.split_once(' '))
         .ok_or_else(unauthorized)?;
-    if values.next().is_some() || !scheme.eq_ignore_ascii_case("bearer") || value.len() != 69 {
+    if values.next().is_some() || !scheme.eq_ignore_ascii_case("bearer") {
+        return Err(unauthorized());
+    }
+    Ok(value)
+}
+
+fn bearer(headers: &HeaderMap) -> AuthResult<DigestKey> {
+    let value = bearer_value(headers)?;
+    if value.len() != 69 {
         return Err(unauthorized());
     }
     Ok(Sha256::digest(value).into())
