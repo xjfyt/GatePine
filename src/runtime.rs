@@ -17,7 +17,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::{
@@ -25,6 +25,8 @@ use tokio::{
     sync::{Mutex, Semaphore},
 };
 use tokio_util::sync::CancellationToken;
+
+pub(crate) const DRAIN_SECONDS: u64 = 10;
 
 pub enum Candidate {
     New(Box<Config>),
@@ -54,6 +56,7 @@ pub struct Runtime {
     pub certs: PathBuf,
     pub history: Arc<History>,
     pub cancel: CancellationToken,
+    tcp_deadline: OnceLock<tokio::time::Instant>,
     snapshot: ArcSwap<Snapshot>,
     bound: Mutex<HashMap<String, Binding>>,
     limit: usize,
@@ -201,6 +204,7 @@ impl Runtime {
             limit: max_connections,
             capacity: Arc::new(Semaphore::new(max_connections)),
             cancel: CancellationToken::new(),
+            tcp_deadline: OnceLock::new(),
         }))
     }
     pub fn connections(&self) -> (usize, usize) {
@@ -465,13 +469,23 @@ impl Runtime {
     }
     pub async fn drain(&self) {
         let _ = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(DRAIN_SECONDS),
             self.capacity.acquire_many(self.limit as u32),
         )
         .await;
     }
-    pub async fn shutdown(&self) {
+
+    pub(crate) fn tcp_deadline(&self) -> Option<tokio::time::Instant> {
+        self.tcp_deadline.get().copied()
+    }
+
+    pub async fn shutdown(&self, tcp_drain_seconds: u64) {
         let _lock = self.bound.lock().await;
+        // Publish one absolute deadline before waking any I/O worker. A
+        // second stop must never extend the first grace period.
+        self.tcp_deadline.get_or_init(|| {
+            tokio::time::Instant::now() + Duration::from_secs(tcp_drain_seconds.min(DRAIN_SECONDS))
+        });
         self.cancel.cancel();
     }
 }

@@ -17,12 +17,9 @@ pub async fn tcp(rt: Arc<Runtime>, listener: Listener, mut socket: TcpStream, pe
         ("TCP", SessionKind::Tcp)
     };
     let _session = rt.metrics.session(kind);
-    let status = tokio::select! {
-        _ = rt.cancel.cancelled() => 499,
-        result = forward(&rt, &listener, &mut socket, peer, &mut session) => {
-            result.map_or_else(|status| status, |()| 200)
-        }
-    };
+    let status = forward(&rt, &listener, &mut socket, peer, &mut session)
+        .await
+        .map_or_else(|status| status, |()| 200);
     session.record(&rt.metrics, protocol, status, start);
 }
 
@@ -33,6 +30,69 @@ async fn forward(
     peer: SocketAddr,
     session: &mut Session,
 ) -> Result<(), u16> {
+    let (mut upstream, idle, wire) = tokio::select! {
+        biased;
+        _ = rt.cancel.cancelled() => return Err(499),
+        result = open(rt, listener, socket, peer, session) => result?,
+    };
+    let _ = upstream.set_nodelay(true);
+    let (upstream_read, upstream_write) = upstream.split();
+    let (input, output) = session.counters(&rt.metrics);
+    let mut upstream_write = MeasuredWriter::new(upstream_write, input);
+    if !wire.is_empty() {
+        // Reuse the same writer for the pre-read prefix and subsequent bytes.
+        // A timeout after a short write must retain the bytes already accepted.
+        tokio::select! {
+            biased;
+            _ = rt.cancel.cancelled() => return Err(499),
+            result = timeout(idle, upstream_write.write_all(&wire)) => {
+                result.map_err(|_| 408u16)?.map_err(|_| 502u16)?;
+            }
+        }
+    }
+    drop(wire);
+    let (client_read, client_write) = socket.split();
+    let transfer = relay(
+        client_read,
+        upstream_write,
+        upstream_read,
+        MeasuredWriter::new(client_write, output),
+        idle,
+    );
+    tokio::pin!(transfer);
+    // The transfer owns any partially written bytes and both FIN states.
+    // Keep polling the same future after a stop. A clean close can finish
+    // early, and activity may reset the idle timer but never the deadline.
+    let result = tokio::select! {
+        biased;
+        _ = rt.cancel.cancelled() => {
+            let Some(deadline) = rt.tcp_deadline().filter(|at| *at > Instant::now()) else {
+                return Err(499);
+            };
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => return Err(499),
+                result = &mut transfer => result,
+            }
+        }
+        result = &mut transfer => result,
+    };
+    result.map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            408
+        } else {
+            502
+        }
+    })
+}
+
+async fn open(
+    rt: &Runtime,
+    listener: &Listener,
+    socket: &mut TcpStream,
+    peer: SocketAddr,
+    session: &mut Session,
+) -> Result<(TcpStream, Duration, Vec<u8>), u16> {
     let (host, wire) = if listener.protocol == "tls" {
         match timeout(Duration::from_secs(5), hello::read(socket)).await {
             Ok(Ok(hello)) => hello,
@@ -42,40 +102,12 @@ async fn forward(
     } else {
         (String::new(), Vec::new())
     };
-    let (mut upstream, idle) = session
+    let (upstream, idle) = session
         .connect(rt, listener, &host, peer, |addresses| async move {
             TcpStream::connect(addresses.as_slice()).await
         })
         .await?;
-    let _ = upstream.set_nodelay(true);
-    let (upstream_read, upstream_write) = upstream.split();
-    let (input, output) = session.counters(&rt.metrics);
-    let mut upstream_write = MeasuredWriter::new(upstream_write, input);
-    if !wire.is_empty() {
-        // Reuse the same writer for the pre-read prefix and subsequent bytes.
-        // A timeout after a short write must retain the bytes already accepted.
-        timeout(idle, upstream_write.write_all(&wire))
-            .await
-            .map_err(|_| 408u16)?
-            .map_err(|_| 502u16)?;
-    }
-    drop(wire);
-    let (client_read, client_write) = socket.split();
-    relay(
-        client_read,
-        upstream_write,
-        upstream_read,
-        MeasuredWriter::new(client_write, output),
-        idle,
-    )
-    .await
-    .map_err(|e| {
-        if e.kind() == io::ErrorKind::TimedOut {
-            408
-        } else {
-            502
-        }
-    })
+    Ok((upstream, idle, wire))
 }
 
 // Track progress in both directions with a single idle timer. Buffers live on

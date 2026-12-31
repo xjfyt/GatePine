@@ -46,6 +46,10 @@ struct Args {
     data_dir: PathBuf,
     #[arg(long, default_value_t = 8192, env = "GATEPINE_MAX_CONNECTIONS")]
     max_connections: usize,
+    /// Grace period at shutdown for established TCP and TLS passthrough relays.
+    #[arg(long, default_value_t = 0, env = "GATEPINE_TCP_DRAIN_SECONDS",
+        value_parser = clap::value_parser!(u64).range(0..=runtime::DRAIN_SECONDS))]
+    tcp_drain_seconds: u64,
     /// Persist up to this many UTC hours of aggregate metrics. Zero disables history.
     #[arg(long, default_value_t = 0, env = "GATEPINE_METRICS_HISTORY_HOURS",
         value_parser = clap::value_parser!(u16).range(0..=metrics::hourly::MAX_HOURS as i64))]
@@ -119,7 +123,7 @@ async fn main() -> Result<()> {
     )
     .with_graceful_shutdown(async move {
         stop().await;
-        shutdown.shutdown().await;
+        shutdown.shutdown(args.tcp_drain_seconds).await;
     })
     .await?;
     rt.drain().await;

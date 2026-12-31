@@ -114,7 +114,11 @@ async fn old_snapshots_retire_before_body_completion_and_on_cancellation() -> Re
                 "cancelled request retained a snapshot"
             );
         }
-        rt.shutdown().await;
+        rt.shutdown(0).await;
+        let first = rt.tcp_deadline().expect("shutdown deadline");
+        assert!(first <= tokio::time::Instant::now());
+        rt.shutdown(DRAIN_SECONDS).await;
+        assert_eq!(rt.tcp_deadline(), Some(first));
         Ok(())
     })
     .await
