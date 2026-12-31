@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -90,6 +90,89 @@ class Limits(unittest.TestCase):
         self.assertEqual(bench.ending("raw"), bench.ending("passthrough"))
 
 
+class Tools(unittest.TestCase):
+    def test_driver_and_limited_cgroup_do_not_override_gateway_rss(self):
+        driver = {"driverRssMiB": 42}
+        with patch.object(bench.bench, "memory", return_value=42), patch.object(sys, "platform", "linux"):
+            with patch.object(Path, "read_text", side_effect=["0::/\n", "1073741824", "134217728"]):
+                self.assertEqual(bench.driver_memory(), dict(driver, cgroupMiB=128, cgroupLimitMiB=1024))
+            for data in (["0::/host.slice/client"], ["0::/", "max"], ["0::/", "1024", OSError()]):
+                with patch.object(Path, "read_text", side_effect=data):
+                    self.assertEqual(bench.driver_memory(), driver)
+
+    def test_opt_in_and_identical_text_control(self):
+        self.assertEqual(bench.modes("all"), ("chat", "responses", "passthrough"))
+        self.assertEqual(bench.modes("tools"), ("responses", "tools-text", "tools-args", "tools-snapshot"))
+        for mode in bench.TOOLS:
+            self.assertEqual(bench.modes(mode), (mode,))
+            target, = bench.config(8021, 8022, mode, 32)["aiTargets"]
+            self.assertEqual((target["task"], target["capabilities"]), ("responses", ["stream", "tools"]))
+            payload = bench.request_body(mode, "0007")
+            self.assertGreater(len(payload), 60 * 1024)
+            self.assertLess(len(payload), 64 * 1024)
+            self.assertEqual(payload, bench.request_body("tools-text", "0007"))
+        self.assertNotIn("tools", json.loads(bench.request_body("responses", "0007")))
+        self.assertEqual(bench.delta("tools-text", "松"), bench.delta("responses", "松"))
+        self.assertEqual(bench.ending("tools-text"), bench.ending("responses"))
+
+    def test_duration_and_head_share_the_argument_budget(self):
+        for mode in ("tools", *bench.CALLS):
+            for seconds, maximum in ((2, 62), (180, 60), (3600, 10)):
+                options = ["--mode", mode, "--duration", str(seconds), "--head-kib"]
+                self.assertEqual(bench.parse([*options, str(maximum)]).head_kib, maximum)
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    bench.parse([*options, str(maximum + 1)])
+        self.assertEqual(bench.parse(["--mode", "tools-text", "--head-kib", "255"]).head_kib, 255)
+        labels = [str(i) for i in range(128 * 20)]
+        fragments = {bench.short_delta("tools-args", label, 18000) for label in labels}
+        self.assertEqual(len(fragments), len(labels))
+        for mode in bench.CALLS:
+            args = bench.parse(["--mode", mode, "--duration", "3600", "--head-kib", "10"])
+            work = bench.Round(args, mode, None, None, None, Mock())
+            args_json = work.arguments(labels[-1])
+            self.assertEqual(len(args_json.encode()), work.argument_bytes)
+            self.assertLessEqual(work.argument_bytes, 63 * 1024)
+            self.assertTrue(json.loads(args_json)["value"].startswith("松"))
+
+    @staticmethod
+    def frame(kind, seq, **fields):
+        return bench.named(kind, sequence_number=seq, **fields).replace(b"\r\n", b"\n")
+
+    def test_reject_reused_ids_wrong_indices_and_inconsistent_snapshots(self):
+        nonce = "0123456789abcdef" * 2
+        local = bench.call_item(nonce=nonce)
+        start = self.frame(bench.ITEM + "added", 0, item=local, output_index=0)
+        seen = set()
+        self.assertEqual(bench.added(start, seen), nonce)
+        with self.assertRaisesRegex(AssertionError, "reused"):
+            bench.added(start, seen)
+        for item in (bench.call_item(), dict(local, call_id="provider-call"), dict(local, arguments="{}")):
+            with self.assertRaises(AssertionError):
+                bench.added(self.frame(bench.ITEM + "added", 0, item=item, output_index=0), set())
+        fields = {"output_index": 0, "item_id": local["id"], "name": "echo", "arguments": "{}"}
+        for changes in ({}, {"output_index": 1}, {"item_id": "provider-item"}, {"arguments": '{"x":1}'}):
+            frame = self.frame(bench.ARGS + "done", 8, **dict(fields, **changes))
+            if changes:
+                with self.assertRaises(AssertionError):
+                    bench.argument(frame, 8, nonce, "{}", done=True)
+            else:
+                bench.argument(frame, 8, nonce, "{}", done=True)
+        item = bench.call_item("{}", nonce)
+        response = {"id": "resp_" + nonce, "model": bench.ALIAS, "status": "completed", "output": [item],
+                    "usage": {"input_tokens": 11, "output_tokens": 7}, "tool_choice": "auto",
+                    "tools": [{"type": "function", "name": "echo"}], "parallel_tool_calls": False}
+
+        def read(**changes):
+            frame = self.frame("response.completed", 10, response=dict(response, **changes))
+            return bench.translated(frame, "tools-args", 10, True, item)
+
+        self.assertEqual(read(), (11, 7))
+        for changes in ({"output": []}, {"id": "provider-id"}, {"provider_private": "extra"},
+                        {"tools": bench.tool_request()["tools"]}, {"parallel_tool_calls": True}):
+            with self.assertRaises(AssertionError):
+                read(**changes)
+
+
 class Framing(unittest.IsolatedAsyncioTestCase):
     async def decode(self, parts):
         reader = asyncio.StreamReader()
@@ -115,6 +198,37 @@ class Framing(unittest.IsolatedAsyncioTestCase):
         for raw in (b"data: partial\r\n", b"x" * bench.MAX_EVENT + b"\r\n\r\n"):
             with self.assertRaises(AssertionError):
                 await self.decode([raw])
+
+    async def test_tail_snapshots_match_every_delta_and_share_only_the_usage_suffix(self):
+        for mode in bench.CALLS:
+            args = bench.parse(["--quick", "--mode", mode, "--streams", "2"])
+            work = bench.Round(args, mode, None, None, None, Mock())
+            work.begin(1)
+            work.peers = {i: (None, Mock(drain=AsyncMock())) for i in range(2)}
+            work.wait, work.sample = AsyncMock(), AsyncMock()
+            suffix = await work.send_snapshots({0, 1})
+            work.sample.assert_awaited_once_with("partialTerminal", 2)
+            for i, (_, writer) in work.peers.items():
+                reader = asyncio.StreamReader()
+                for part in writer.writelines.call_args.args[0]:
+                    reader.feed_data(part)
+                reader.feed_data(suffix + b"0\r\n\r\n")
+                reader.feed_eof()
+                close, done, item, heartbeat, final = [
+                    frame async for frame in bench.events(reader, b"\r\n\r\n")]
+                self.assertEqual(heartbeat, bench.HEARTBEAT)
+                self.assertEqual(close, bench.delta(mode, work.close_args))
+                expected = work.arguments(str(i))
+                self.assertEqual(json.loads(done.split(b"data: ")[1])["arguments"], expected)
+                self.assertEqual(json.loads(item.split(b"data: ")[1])["item"], bench.call_item(expected))
+                terminal = json.loads(final.split(b"\r\n", 1)[1].replace(b"data: ", b""))["response"]
+                self.assertEqual(terminal["output"], [bench.call_item(expected)])
+                self.assertEqual(terminal["usage"], {"input_tokens": 11, "output_tokens": 7})
+                if mode == "tools-snapshot":
+                    self.assertEqual((len(expected.encode()), len(final)), (63 * 1024, 248 * 1024))
+                else:
+                    self.assertEqual(len(expected.encode()), 1024 + 3 * 10 + 2)
+                    self.assertNotIn("provider_private", terminal)
 
     async def test_first_byte_is_observed_once_before_the_event_completes(self):
         reader = asyncio.StreamReader()
@@ -273,6 +387,23 @@ class LocalGateway(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("stop threshold", result["error"])
         self.assertEqual(samples[-1]["phase"], "baseline")
+
+    def test_function_controls_use_one_stream_per_request_and_one_usage_per_completion(self):
+        rc, result, _ = self.run_fixture("--mode", "tools")
+        self.assertEqual(rc, 0, result.get("error"))
+        self.assertEqual([r["mode"] for r in result["runs"]], list(bench.RESPONSES))
+        for row in result["runs"]:
+            self.assertEqual((row["revision"], row["cancelled"], row["completed"]), (2, 1, 7))
+            self.assertEqual(row["responseTiming"]["firstContentMs"]["count"], 8)
+            self.assertEqual(row["responseTiming"]["terminalEventMs"]["count"], 7)
+            self.assertGreater(row["phases"]["head"]["driverRssMiB"], 0)
+            self.assertEqual(row["llm"]["usageCoverage"], 7 / 8)
+            self.assertEqual(row["llm"]["firstContentSamples"], 8)
+            if row["mode"] in bench.CALLS:
+                self.assertEqual(row["phases"]["toolAdded"]["active"], 8)
+                self.assertEqual(row["phases"]["partialTerminal"]["active"], 7)
+                expected = 63 * 1024 if row["mode"] == "tools-snapshot" else 1056
+                self.assertEqual(row["argumentBytesPerCompletedStream"], expected)
 
     def test_raw_proxy_lifetime_and_byte_counts_during_hot_updates(self):
         rc, result, samples = self.run_fixture("--mode", "raw", "--cycles", "2")

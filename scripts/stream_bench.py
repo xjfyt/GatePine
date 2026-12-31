@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import signal
 import socket
 import statistics
@@ -27,8 +28,16 @@ else:
 OBSERVED = "passthrough"
 RAW = "raw"
 PROXIES = (OBSERVED, RAW)
-# Keep historical "all" campaigns comparable. Raw is an opt-in control.
+# Keep historical "all" campaigns comparable. Extra controls are opt-in.
 MODES = ("chat", "responses", OBSERVED)
+CALLS = ("tools-args", "tools-snapshot")
+TOOLS = ("tools-text", *CALLS)
+RESPONSES = ("responses", *TOOLS)
+ARG_BYTES = 63 * 1024
+SNAPSHOT_BYTES = 248 * 1024
+ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+ITEM = "response.output_item."
+ARGS = "response.function_call_arguments."
 HZ = 5
 MAX_EVENT = 320 * 1024
 HEARTBEAT = b": ping\r\n\r\n"
@@ -41,14 +50,15 @@ KEY = "GATEPINE_KEY_STREAM_TEST"
 def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=bench.ROOT / "target/release/gatepine")
-    parser.add_argument("--mode", choices=("all", *MODES, RAW), default="all",
-                        help="all runs chat, responses and passthrough. Select raw to disable LLM observation.")
+    parser.add_argument("--mode", choices=("all", *MODES, RAW, "tools", *TOOLS), default="all",
+                        help="all runs chat, responses and passthrough. raw disables LLM observation. "
+                             "tools compares responses, tools-text, tools-args and tools-snapshot.")
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--quick", action="store_true", help="2 s, default 8 streams")
     timing.add_argument("--duration", type=int, help="short-delta phase in seconds (default 180)")
     parser.add_argument("--streams", type=int, help="concurrent streams per mode (default 32)")
     parser.add_argument("--cycles", type=int, default=1, help="successive rounds per process (1..20)")
-    parser.add_argument("--head-kib", type=int, help="first delta in KiB (default AI 248, both proxy modes 60)")
+    parser.add_argument("--head-kib", type=int, help="first delta in KiB (default text 248, proxy 60, arguments 1)")
     parser.add_argument("--steady", action="store_true", help="no slow readers, swap or cancellations")
     parser.add_argument("--idle", type=int, default=2, help="seconds after drain")
     parser.add_argument("--stop-rss-mib", type=int, default=256)
@@ -58,16 +68,23 @@ def parse(argv=None):
         args.duration = 2 if args.quick else 180
     if args.streams is None:
         args.streams = 8 if args.quick else 32
+    max_head = 63 if args.mode in ("all", *PROXIES) else 255
+    if args.mode in ("tools", *CALLS):
+        max_head = (ARG_BYTES - 3 * HZ * args.duration - 2) // 1024
     for name, low, high in (("streams", 1, 128), ("duration", 2, 3600), ("idle", 0, 120),
                             ("cycles", 1, 20), ("stop_rss_mib", 1, 1_048_576),
                             ("stop_open_fds", 1, 1_048_576),
-                            ("head_kib", 1, 63 if args.mode in ("all", *PROXIES) else 255)):
+                            ("head_kib", 1, max_head)):
         value = getattr(args, name)
         if value is not None and not low <= value <= high:
             parser.error(f"--{name.replace('_', '-')} must be {low}..{high}")
     if args.stop_open_fds is not None and not sys.platform.startswith("linux"):
         parser.error("--stop-open-fds requires Linux /proc")
     return args
+
+
+def modes(mode):
+    return {"all": MODES, "tools": RESPONSES}.get(mode, (mode,))
 
 
 def config(port, upstream, mode, streams, swapped=False):
@@ -81,9 +98,12 @@ def config(port, upstream, mode, streams, swapped=False):
     else:
         route.update(action="ai", policyIds=["local"])
         cfg["policies"] = [{"id": "local", "apiKeyEnv": KEY}]
-        cfg["aiTargets"] = [{"id": "model", "provider": "openai", "task": mode,
+        task = "responses" if mode in RESPONSES else mode
+        cfg["aiTargets"] = [{"id": "model", "provider": "openai", "task": task,
                              "serviceId": "backend", "routeId": route["id"], "alias": ALIAS,
                              "model": "local-model", "maxConcurrency": streams}]
+        if mode in TOOLS:
+            cfg["aiTargets"][0]["capabilities"] = ["stream", "tools"]
     if swapped:
         cfg["routes"].append({"id": "probe", "host": HOST, "listenerId": "http",
                               "pathPrefix": "/cutover", "action": "redirect", "redirect": "/after"})
@@ -94,33 +114,70 @@ def encoded(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
 
 
+def tool_request():
+    prop = {"type": "string", "description": "d" * (60 * 1024)}
+    schema = {"type": "object", "properties": {"value": prop}, "required": ["value"]}
+    return {"tools": [{"type": "function", "name": "echo", "parameters": schema}],
+            "tool_choice": "auto", "parallel_tool_calls": False}
+
+
 def request_body(mode, label):
     payload = {"model": ALIAS, "stream": True}
-    if mode == "responses":
+    if mode in RESPONSES:
         payload["input"] = label
+        if mode in TOOLS:
+            payload.update(tool_request())
     else:
         payload["messages"] = [{"role": "user", "content": label}]
     return encoded(payload)
 
 
+def named(kind, **fields):
+    event = {"type": kind, **fields}
+    return b"event: " + kind.encode() + b"\r\ndata: " + encoded(event) + b"\r\n\r\n"
+
+
 def delta(mode, content):
-    if mode == "responses":
-        name = "response.output_text.delta"
-        event = {"type": name, "delta": content}
-        return b"event: " + name.encode() + b"\r\ndata: " + encoded(event) + b"\r\n\r\n"
+    if mode in CALLS:
+        return named(ARGS + "delta", output_index=0, item_id="provider-item", delta=content)
+    if mode in RESPONSES:
+        return named("response.output_text.delta", delta=content)
     event = {"choices": [{"index": 0, "delta": {"content": content}}]}
     return b"data: " + encoded(event) + b"\r\n\r\n"
 
 
-def ending(mode):
+def ending(mode, item=None):
     # Joining the two data lines with LF must produce a single valid document.
-    if mode == "responses":
-        response = {"object": "response", "status": "completed", "output": [],
-                    "usage": {"input_tokens": INPUT, "output_tokens": OUTPUT}}
-        return (b'event: response.completed\r\ndata: {"type":"response.completed",\r\n'
+    if mode in RESPONSES:
+        response = {"object": "response", "status": "completed", "output": [item] if item else []}
+        if mode == "tools-snapshot":
+            response["provider_private"] = ""
+        response["usage"] = {"input_tokens": INPUT, "output_tokens": OUTPUT}
+        tail = (b'event: response.completed\r\ndata: {"type":"response.completed",\r\n'
                 b'data: "response":' + encoded(response) + b"}\r\n\r\n")
+        if mode == "tools-snapshot":
+            marker = b'"provider_private":"'
+            pos = tail.index(marker) + len(marker)
+            tail = tail[:pos] + b"p" * (SNAPSHOT_BYTES - len(tail)) + tail[pos:]
+        return tail
     usage = {"prompt_tokens": INPUT, "completion_tokens": OUTPUT, "total_tokens": INPUT + OUTPUT}
     return b'data: {"choices":[],\r\ndata: "usage":' + encoded(usage) + b"}\r\n\r\n"
+
+
+def short_delta(mode, label, tick):
+    if mode not in CALLS:
+        return f"{label}/{tick}"
+    # Exactly three JSON-safe bytes at 5 Hz fit the argument budget for an hour.
+    # For a given tick each stream is distinct, and vice versa (2,560 IDs, 18,000 ticks).
+    code = (int(label) << 6) ^ tick
+    return ALPHABET[code >> 12] + ALPHABET[(code >> 6) & 63] + ALPHABET[code & 63]
+
+
+def call_item(args="", nonce=None):
+    return {"type": "function_call", "name": "echo", "arguments": args,
+            "status": "completed" if args else "in_progress",
+            "id": f"fc_{nonce}_0" if nonce else "provider-item",
+            "call_id": f"call_{nonce}_0" if nonce else "provider-call"}
 
 
 def chunk(data):
@@ -167,17 +224,56 @@ async def events(reader, separator, traffic=None, first_byte=None):
             return
 
 
-def translated(frame, mode, seq, terminal=False):
-    if mode == "responses":
+def response_event(frame, name, seq):
+    prefix = b"event: " + name.encode() + b"\ndata: "
+    check(frame.startswith(prefix), "wrong Responses event")
+    event = json.loads(frame[len(prefix):])
+    check(event["sequence_number"] == seq and event["type"] == name, "wrong event sequence")
+    return event
+
+
+def call_event(frame, name, seq):
+    event = response_event(frame, name, seq)
+    check(event["output_index"] == 0, "wrong function index")
+    return event
+
+
+def added(frame, nonces):
+    item = call_event(frame, ITEM + "added", 0)["item"]
+    match = re.fullmatch(r"fc_([0-9a-f]{32})_0", item["id"])
+    check(match is not None, "expected a local function ID")
+    nonce = match[1]
+    check(item == call_item(nonce=nonce), "wrong initial function item")
+    check(nonce not in nonces, "reused function ID")
+    nonces.add(nonce)
+    return nonce
+
+
+def argument(frame, seq, nonce, expected, done=False):
+    event = call_event(frame, ARGS + ("done" if done else "delta"), seq)
+    check(event["item_id"] == f"fc_{nonce}_0", "changed argument item ID")
+    if done:
+        check(event["name"] == "echo" and event["arguments"] == expected, "wrong argument snapshot")
+    else:
+        check(event["delta"] == expected, "wrong argument fragment")
+
+
+def translated(frame, mode, seq, terminal=False, item=None):
+    if mode in RESPONSES:
         name = "response.completed" if terminal else "response.output_text.delta"
-        prefix = b"event: " + name.encode() + b"\ndata: "
-        check(frame.startswith(prefix), "wrong Responses event")
-        event = json.loads(frame[len(prefix):])
-        check(event["sequence_number"] == seq and event["type"] == name, "wrong event sequence")
+        event = response_event(frame, name, seq)
         if not terminal:
             return event["delta"]
         response = event["response"]
         check(response["status"] == "completed" and response["model"] == ALIAS, "wrong terminal")
+        if mode in TOOLS:
+            check(response["tools"] == [{"type": "function", "name": "echo"}]
+                  and response["tool_choice"] == "auto" and response["parallel_tool_calls"] is False,
+                  "wrong tool summary")
+            check("provider_private" not in response, "unexpected private snapshot data")
+            check(response["output"] == ([item] if item else []), "wrong completed output")
+            if mode in CALLS:
+                check(item and response["id"] == "resp_" + item["id"][3:-2], "wrong response ID")
         usage = response["usage"]
         return usage["input_tokens"], usage["output_tokens"]
     check(frame.startswith(b"data: "), "unexpected Chat event")
@@ -228,11 +324,15 @@ def accounting(metrics, mode, count, cancelled, swapped, cycle=1, traffic=None, 
     for key, expected in (("activeStreams", 0), ("peakStreams", concurrency), ("completedStreams", done),
                           ("cancelledStreams", cancelled), ("failedStreams", 0),
                           ("usageUnknown", cancelled), ("firstContentSamples", 0 if mode == OBSERVED else count)):
-        if key in llm:  # Earlier binaries do not report the split stream metrics.
+        if key in llm or mode in TOOLS:  # Earlier binaries do not report the split stream metrics.
             check(llm[key] == expected, f"{key}: expected {expected}, got {llm[key]}")
+    if mode in TOOLS:
+        check(abs(llm["usageCoverage"] - done / count) < 1e-9, "incorrect usage coverage")
     keys = ("requests", "errors", "usageSamples", "inputTokens", "outputTokens", "usageUnknown",
             "completedStreams", "cancelledStreams", "failedStreams", "peakStreams", "firstContentSamples",
             "bytesIn", "bytesOut")
+    if mode in RESPONSES:
+        keys += ("firstContentMs", "firstContentP50Ms", "firstContentP95Ms", "usageCoverage")
     return {k: llm[k] for k in keys if k in llm}
 
 
@@ -254,6 +354,23 @@ def summary(rows):
             "peakSampledRssMiB": max(row["peakSampledRssMiB"] for row in rows),
             "peakOpenFds": max(row["peakOpenFds"] for row in rows) if fds else None,
             "postWarmup": trend}
+
+
+def driver_memory():
+    """Separate the fixture's RSS from the gateway and optional bounded cgroup."""
+    values = {"driverRssMiB": bench.memory(os.getpid())}
+    if sys.platform.startswith("linux"):
+        # Only use the visible root of a private, limited v2 hierarchy. Avoid
+        # attributing host-wide totals to a process in a nested host cgroup.
+        with contextlib.suppress(OSError, ValueError):
+            if "0::/" in Path("/proc/self/cgroup").read_text().splitlines():
+                root = Path("/sys/fs/cgroup")
+                limit = int((root / "memory.max").read_text())
+                current = int((root / "memory.current").read_text())
+                if limit > 0 and current >= 0:
+                    values["cgroupMiB"] = round(current / 1048576, 3)
+                    values["cgroupLimitMiB"] = round(limit / 1048576, 3)
+    return values
 
 
 @contextlib.contextmanager
@@ -308,11 +425,19 @@ class Round:
     def __init__(self, args, mode, key, proc, session, monitor):
         self.args, self.mode, self.key = args, mode, key
         self.proc, self.session, self.monitor = proc, session, monitor
-        self.path = "/v1/responses" if mode == "responses" else "/v1/chat/completions"
+        self.path = "/v1/responses" if mode in RESPONSES else "/v1/chat/completions"
         self.n, self.ticks = args.streams, args.duration * HZ
         self.proxy = mode in PROXIES
-        self.head_kib = args.head_kib or (60 if self.proxy else 248)
-        self.text = "松" + "x" * (1024 * self.head_kib - 3)
+        self.call = mode in CALLS
+        self.nonces = set()
+        self.head_kib = args.head_kib or (1 if self.call else 60 if self.proxy else 248)
+        prefix = '{"value":"松' if self.call else "松"
+        self.text = prefix + "x" * (1024 * self.head_kib - len(prefix.encode()))
+        if self.call:
+            size = 1024 * self.head_kib + 3 * self.ticks + 2
+            padding = ARG_BYTES - size if mode == "tools-snapshot" else 0
+            self.close_args = "z" * padding + '"}'
+            self.argument_bytes = size + padding
         self.head = delta(mode, self.text)
         self.cancel_tick = self.ticks * 2 // 3
         self.cancel = set() if args.steady else set(range(7, self.n, 8))
@@ -326,6 +451,7 @@ class Round:
         self.offset = (cycle - 1) * self.n
         self.traffic = {"bytesIn": 0, "bytesOut": 0}
         self.first_bytes, self.terminal_bytes = [], []
+        self.snapshots = 0
         self.tasks, self.peers, self.writers = [], {}, set()
         self.seen = [-1] * self.n
         self.samples = self.peak_rss = 0
@@ -344,17 +470,20 @@ class Round:
         check(line == f"POST {self.path} HTTP/1.1".encode(), "unexpected upstream target")
         check(b"authorization" not in fields and b"x-api-key" not in fields, "unexpected credential")
         length = int(fields[b"content-length"])
-        check(0 < length <= 4096, "wrong upstream body length")
+        check(0 < length <= (65536 if self.mode in TOOLS else 4096), "wrong upstream body length")
         request = await reader.readexactly(length)
         body = json.loads(request)
         model = ALIAS if self.proxy else "local-model"
         check(body["model"] == model and body["stream"] is True, "unexpected upstream body")
-        label = body["input"] if self.mode == "responses" else body["messages"][0]["content"]
+        label = body["input"] if self.mode in RESPONSES else body["messages"][0]["content"]
         i = int(label) - self.offset
         check(0 <= i < self.n and label == self.label(i) and i not in self.peers,
               "unknown or retried stream")
         if self.proxy:
             check(request == request_body(self.mode, label), "changed proxy request bytes")
+        elif self.mode in TOOLS:
+            check(body == dict(tool_request(), model=model, stream=True, store=False, input=label),
+                  "changed upstream tool request")
         self.peers[i] = (reader, writer)
         # All writers remain owned by this round. The coordinator controls
         # completion so a fast origin can never remove a stream before a sample.
@@ -381,6 +510,7 @@ class Round:
             auth = "" if self.proxy else f"X-API-Key: {self.key}\r\n"
             writer.write((f"POST {self.path} HTTP/1.1\r\nHost: {HOST}\r\n{auth}"
                           f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body)
+            del body
             await writer.drain()
             line, fields = await headers(reader)
             check(line.split()[1] == b"200", f"stream {i}: HTTP {line.split()[1].decode()}")
@@ -390,16 +520,22 @@ class Round:
                 await asyncio.sleep(.4)
             frames = events(reader, b"\r\n\r\n" if self.proxy else b"\n\n", self.traffic,
                             self.first_byte if self.proxy else None)
+            if self.call:
+                nonce = added(await frames.__anext__(), self.nonces)
             for tick in range(self.ticks + 1):
                 if self.proxy and tick and tick % HZ == 0:
                     check(await frames.__anext__() == HEARTBEAT, "modified heartbeat")
-                expected = f"{label}/{tick}" if tick else self.text
+                expected = short_delta(self.mode, label, tick) if tick else self.text
                 frame = await frames.__anext__()
                 if self.proxy:
                     check(frame == (delta(self.mode, expected) if tick else self.head), "changed proxy bytes")
+                elif self.call:
+                    argument(frame, tick + 1, nonce, expected)
                 else:
                     check(translated(frame, self.mode, tick) == expected, "wrong model delta")
                 del frame
+                if tick == 0 and self.mode in RESPONSES:
+                    self.first_byte()
                 self.seen[i] = tick
                 if i in self.cancel and tick == self.cancel_tick:
                     return
@@ -409,9 +545,21 @@ class Round:
                 check(await frames.__anext__() == HEARTBEAT, "missing final heartbeat")
                 check(await frames.__anext__() == ending(self.mode), "changed usage bytes")
             else:
-                counts = translated(await frames.__anext__(), self.mode, self.ticks + 1, True)
+                item, seq = None, self.ticks + 1
+                if self.call:
+                    argument(await frames.__anext__(), seq + 1, nonce, self.close_args)
+                    item = call_item(self.arguments(label), nonce)
+                    argument(await frames.__anext__(), seq + 2, nonce, item["arguments"], done=True)
+                    event = call_event(await frames.__anext__(), ITEM + "done", seq + 3)
+                    check(event["item"] == item, "wrong completed function item")
+                    del event
+                    self.snapshots += 1
+                    seq += 4
+                counts = translated(await frames.__anext__(), self.mode, seq, True, item)
                 check(counts == (INPUT, OUTPUT), "wrong final usage")
-            if self.mode != "responses":
+            if self.mode in RESPONSES:
+                self.terminal_bytes.append((time.monotonic() - self.tail_start) * 1000)
+            else:
                 check(await frames.__anext__() == (DONE if self.proxy else b"data: [DONE]\n\n"), "missing DONE")
                 if self.proxy:
                     self.terminal_bytes.append((time.monotonic() - self.tail_start) * 1000)
@@ -481,6 +629,8 @@ class Round:
                  "bytesIn": stats["bytesIn"], "bytesOut": stats["bytesOut"]}
         if streams is not None:
             point["activeStreams"] = streams
+        if self.args.mode in ("tools", *TOOLS):
+            point.update(driver_memory())
         if sys.platform.startswith("linux"):
             point["openFds"] = bench.open_fds(self.proc.pid)
             self.peak_fds = max(self.peak_fds or 0, point["openFds"])
@@ -502,6 +652,30 @@ class Round:
         await asyncio.wait_for(pending, 10)
         self.check()
 
+    def arguments(self, label):
+        # Reconstruct once at the tail. Keep no history of observed fragments.
+        short = "".join(short_delta(self.mode, label, t) for t in range(1, self.ticks + 1))
+        return self.text + short + self.close_args
+
+    async def send_snapshots(self, live):
+        close = chunk(delta(self.mode, self.close_args))
+        rest = None
+        for i in live:
+            item = call_item(self.arguments(self.label(i)))
+            args = named(ARGS + "done", output_index=0, item_id=item["id"],
+                         name=item["name"], arguments=item["arguments"])
+            done = named(ITEM + "done", output_index=0, item=item)
+            tail = ending(self.mode, item)
+            split = tail.index(b'"input_tokens"') + len(b'"input_to')
+            check(rest is None or rest == tail[split:], "inconsistent terminal suffix")
+            rest = tail[split:]
+            self.peers[i][1].writelines((close, chunk(args), chunk(done),
+                                         chunk(HEARTBEAT), chunk(tail[:split])))
+        await asyncio.wait_for(asyncio.gather(*(self.peers[i][1].drain() for i in live)), 10)
+        await self.wait(lambda: self.snapshots == len(live), "argument and item snapshots")
+        await self.sample("partialTerminal", len(live))
+        return chunk(rest)
+
     async def run(self):
         self.admin = await asyncio.to_thread(self.session)
         if not self.revision:
@@ -512,6 +686,10 @@ class Round:
         self.tasks.extend(clients)
         await self.wait(lambda: len(self.peers) == self.n, "simultaneous upstream requests")
         await self.sample("admitted", self.n)
+        if self.call:
+            await self.send(chunk(named(ITEM + "added", output_index=0, item=call_item())), all_ids)
+            await self.wait(lambda: len(self.nonces) == self.offset + self.n, "initial function items")
+            await self.sample("toolAdded", self.n)
         # Force UTF-8 and CRLF splits, independently of TCP coalescing.
         split = self.head.index("松".encode()) + 1
         self.head_start = time.monotonic()
@@ -533,7 +711,7 @@ class Round:
             for i in live:
                 check(tick - self.seen[i] <= 10 * HZ, f"stream {i} stalled at {self.seen[i]}")
                 packet = chunk(HEARTBEAT) if tick % HZ == 0 else b""
-                packet += chunk(delta(self.mode, f"{self.label(i)}/{tick}"))
+                packet += chunk(delta(self.mode, short_delta(self.mode, self.label(i), tick)))
                 self.peers[i][1].write(packet)
             if tick in (self.ticks // 2, self.cancel_tick - 1, self.cancel_tick, self.ticks):
                 await self.wait(lambda: all(self.seen[i] == tick for i in live), f"delta {tick}")
@@ -552,10 +730,13 @@ class Round:
                 await self.sample("load", len(live))
         elapsed = time.monotonic() - started
         await self.sample("beforeTerminal", len(live))
-        tail = ending(self.mode)
-        split = tail.index(b"tokens") + 2
-        await self.send(chunk(HEARTBEAT) + chunk(tail[:split]), live)
-        rest = chunk(tail[split:]) + (b"" if self.mode == "responses" else chunk(DONE))
+        if self.call:
+            rest = await self.send_snapshots(live)
+        else:
+            tail = ending(self.mode)
+            split = tail.index(b"tokens") + 2
+            await self.send(chunk(HEARTBEAT) + chunk(tail[:split]), live)
+            rest = chunk(tail[split:]) + (b"" if self.mode in RESPONSES else chunk(DONE))
         self.tail_start = time.monotonic()
         await self.send(rest + b"0\r\n\r\n", live)
         for writer in self.writers:
@@ -581,13 +762,19 @@ class Round:
                "shortDeltasPerCompletedStream": self.ticks, "shortDeltaSeconds": round(elapsed, 3),
                "samples": self.samples, "peakSampledRssMiB": self.peak_rss, "peakOpenFds": self.peak_fds,
                "phases": self.phases, "llm": totals, "revision": self.revision}
-        if self.proxy:
+        if self.proxy or self.mode in RESPONSES:
             def timing(samples, expected):
-                check(len(samples) == expected, "wrong proxy byte timing sample count")
+                check(len(samples) == expected, "wrong timing sample count")
                 return {"count": len(samples), "median": round(statistics.median(samples), 3),
                         "max": round(max(samples), 3)}
-            row["proxyTiming"] = {"firstByteMs": timing(self.first_bytes, self.n),
-                                  "terminalByteMs": timing(self.terminal_bytes, len(live))}
+            if self.proxy:
+                row["proxyTiming"] = {"firstByteMs": timing(self.first_bytes, self.n),
+                                      "terminalByteMs": timing(self.terminal_bytes, len(live))}
+            else:
+                row["responseTiming"] = {"firstContentMs": timing(self.first_bytes, self.n),
+                                         "terminalEventMs": timing(self.terminal_bytes, len(live))}
+        if self.call:
+            row["argumentBytesPerCompletedStream"] = self.argument_bytes
         return row
 
     async def serve(self, rows, version):
@@ -638,7 +825,7 @@ def cli():
     try:
         binary = args.binary.resolve(strict=True)
         result["binarySha256"] = digest(binary)
-        for mode in (MODES if args.mode == "all" else (args.mode,)):
+        for mode in modes(args.mode):
             monitor.check()
             monitor.cycle = 0
             key = random_password()
