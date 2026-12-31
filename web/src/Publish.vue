@@ -1,26 +1,89 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
-import { CircleAlert, CircleCheck, Download, FileJson, LoaderCircle, Send, TriangleAlert, X, FileUp, GitPullRequest, Undo2 } from 'lucide-vue-next'
+import { computed, nextTick, ref, shallowRef, watch } from 'vue'
+import {
+  ChevronLeft, ChevronRight, CircleAlert, CircleCheck, Download, FileJson, FileUp,
+  GitPullRequest, ListFilter, LoaderCircle, Minus, Pencil, Plus, Send, TriangleAlert, Undo2, X,
+} from 'lucide-vue-next'
 import type { Config, Context, Preview, Revision } from './types'
 import { ApiError } from './client'
 
 const props = defineProps<{ctx: Context}>()
 const emit = defineEmits<{published:[revision:Revision]}>()
 const modal = ref<HTMLDialogElement>()
-const result = ref<Preview>()
+const result = shallowRef<Preview>()
 const busy = ref(false)
 const phase = ref<'preview'|'discard'|'file'>('preview')
 const error = ref('')
 const reason = ref('')
 const conflict = ref(false)
 const raw = ref('')
-let proposal: {config:Config;baseRevision:number}
+const proposal = shallowRef<{config:Config;baseRevision:number}>()
+
+const query = ref('')
+const page = ref(1)
+const pageSize = 20
+const operations = {
+  新增: {icon:Plus, tone:'added'},
+  更新: {icon:Pencil, tone:'edited'},
+  移除: {icon:Minus, tone:'removed'},
+}
+type Operation = keyof typeof operations
+const filter = ref<Operation>()
+
+// Keep the original report text when the server adds an unfamiliar change format.
+const changes = computed(() => {
+  const report = result.value
+  if (!report || !proposal.value) return []
+  const config = report.config ?? proposal.value.config
+  const hints = new Map<string,{summary:string;note?:string}>()
+  for (const l of config.listeners) hints.set('监听 · ' + l.id, {summary:l.protocol.toUpperCase() + ' · ' + l.port})
+  for (const s of config.services) hints.set('服务 · ' + s.id, {summary:s.note || s.protocol.toUpperCase() + ' · ' + s.endpoints.length + ' 个节点'})
+  for (const r of config.routes) hints.set('路由 · ' + r.id, {summary:r.pathPrefix || r.listenerId, note:r.note})
+  for (const t of config.aiTargets ?? []) hints.set('AI 部署 · ' + t.id, {summary:t.alias + ' → ' + t.model})
+  return report.changes.map(text => {
+    const match = /^(新增|更新|移除)(.+?) · (.+)$/.exec(text)
+    const op = match?.[1] as Operation | undefined
+    const hint = op && op !== '移除' ? hints.get(text.slice(op.length)) : undefined
+    return {text, op, hint, kind:match?.[2], id:match?.[3]}
+  })
+})
+const counts = computed(() => {
+  const total = {新增:0, 更新:0, 移除:0}
+  for (const change of changes.value) if (change.op) total[change.op]++
+  return total
+})
+const showFilters = computed(() => Object.values(counts.value).some(n => n>0 && n<changes.value.length))
+const filtered = computed(() => {
+  const q = query.value.trim().toLowerCase()
+  return changes.value.filter(c => (!filter.value || c.op===filter.value)
+    && (!q || c.text.toLowerCase().includes(q) || c.hint?.summary.toLowerCase().includes(q)
+      || c.hint?.note?.toLowerCase().includes(q)))
+})
+const visible = computed(() => {
+  const q = query.value.trim().toLowerCase()
+  return filtered.value.slice((page.value - 1)*pageSize,page.value*pageSize).map(change => ({
+    ...change,
+    detail:q && change.hint?.note?.toLowerCase().includes(q) ? change.hint.note : change.hint?.summary,
+  }))
+})
+const pages = computed(() => Math.ceil(filtered.value.length/pageSize))
+const list = ref<HTMLElement>()
+watch([query,filter], () => page.value = 1)
+watch([query,filter,page], () => list.value?.scrollTo(0,0))
 
 const header = computed(() => ({
-  preview: {icon:GitPullRequest, title:'预览发布', hint:'检查影响范围并记录本次发布的原因。'},
-  discard: {icon:Undo2, title:'放弃草案', hint:'重新加载当前生效版本。'},
-  file: {icon:FileJson, title:'配置文件', hint:'导出当前配置，或从 JSON 文件恢复草案。'},
+  preview: {icon:GitPullRequest, title:'预览发布', hint:'核对变更范围，填写发布说明后切换配置。'},
+  discard: {icon:Undo2, title:'放弃草案', hint:'重新加载网关当前生效的配置。'},
+  file: {icon:FileJson, title:'配置文件', hint:'导出本地备份，或从 JSON 文件恢复草案。'},
 })[phase.value])
+function formatJson() {
+  try {
+    raw.value = JSON.stringify(JSON.parse(raw.value), null, 2)
+    error.value = ''
+  } catch {
+    error.value = '无法整理 JSON，请检查格式。'
+  }
+}
 async function loadFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
@@ -41,10 +104,13 @@ async function show(mode:typeof phase.value) {
   if (busy.value) return
   phase.value = mode
   error.value = reason.value = ''
+  filter.value = undefined
+  query.value = ''
+  page.value = 1
   result.value = undefined
   conflict.value = false
   const {config,revision} = props.ctx
-  proposal = {config:JSON.parse(JSON.stringify(config)),baseRevision:revision}
+  if (mode === 'preview') proposal.value = {config:JSON.parse(JSON.stringify(config)),baseRevision:revision}
   if (mode === 'file') raw.value = JSON.stringify(config,null,2)
   await nextTick()
   modal.value?.showModal()
@@ -53,14 +119,18 @@ async function show(mode:typeof phase.value) {
 defineExpose({show})
 function close() {
   if (busy.value) return
+  clearModal()
+}
+function clearModal() {
   modal.value?.close()
-  raw.value = ''
+  result.value = proposal.value = undefined
+  raw.value = reason.value = ''
 }
 function save() {
   const download = document.createElement('a')
   const url = URL.createObjectURL(new Blob([raw.value],{type:'application/json'}))
   download.href = url
-  download.download = 'gatepine-v' + props.ctx.revision + (props.ctx.dirty?'-draft':'') + '.json'
+  download.download = 'gatepine-v' + props.ctx.revision + (props.ctx.dirty || raw.value !== JSON.stringify(props.ctx.config,null,2) ? '-draft' : '') + '.json'
   download.click()
   setTimeout(() => URL.revokeObjectURL(url),500)
 }
@@ -83,15 +153,14 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
       props.ctx.config = normalized.config
       props.ctx.toast('已用导入配置替换草案，待发布生效。','success')
     } else if (mode === 'preview') {
-      result.value = await props.ctx.api<Preview>('/preview','POST',proposal)
+      result.value = await props.ctx.api<Preview>('/preview','POST',proposal.value)
       return
     } else {
-      if (!result.value || !reason.value.trim()) return
-      const current = await props.ctx.api<Revision>('/publish','POST',{...proposal,reason:reason.value.trim()})
+      if (!result.value || !proposal.value || conflict.value || !reason.value.trim()) return
+      const current = await props.ctx.api<Revision>('/publish','POST',{...proposal.value,reason:reason.value.trim()})
       emit('published',current)
     }
-    modal.value?.close()
-    raw.value = ''
+    clearModal()
   } catch (e) {
     error.value = e instanceof SyntaxError ? '无法解析 JSON，请检查格式。' : (e as Error).message
     conflict.value = e instanceof ApiError && e.status === 409
@@ -100,94 +169,246 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
 </script>
 
 <template>
-  <dialog ref="modal" aria-labelledby="gp-review-title" @cancel.prevent="close">
+  <dialog ref="modal" :class="phase" aria-labelledby="gp-review-title" aria-describedby="gp-review-description" @cancel.prevent="close">
     <header>
       <div class="heading">
-        <span><component :is="header.icon" :size="19"/></span>
+        <span><component :is="header.icon" :size="20" aria-hidden="true"/></span>
         <div>
           <h2 id="gp-review-title">{{ header.title }}</h2>
-          <p class="muted">{{ phase==='file' && ctx.role==='viewer' ? '导出当前生效版本的配置内容。' : header.hint }}</p>
+          <p id="gp-review-description" class="muted">{{ phase==='file' && ctx.role==='viewer' ? '导出当前生效版本的配置内容。' : header.hint }}</p>
         </div>
       </div>
       <button class="icon-btn" aria-label="关闭" :disabled="busy" @click="close"><X :size="18"/></button>
     </header>
     <form @submit.prevent="act(phase==='preview'?'publish':phase)">
-      <section>
+      <section :key="phase">
         <template v-if="phase==='preview'">
-          <div class="summary"><span>基于配置 <b class="mono">v{{ ctx.revision }}</b></span>
-            <span v-if="result" class="badge ok"><CircleCheck :size="14"/>预检通过</span>
+          <div class="summary">
+            <span>基于配置 <b class="mono">v{{ proposal?.baseRevision }}</b></span>
+            <div role="status">
+              <span v-if="result && !conflict" class="pass"><CircleCheck :size="15"/>预检通过</span>
+              <span v-else-if="busy"><LoaderCircle :size="15" class="gp-spin"/>正在预检配置…</span>
+            </div>
           </div>
-          <p v-if="busy&&!result"><LoaderCircle :size="15" class="gp-spin"/> 正在预检配置…</p>
           <template v-if="result">
             <div class="changes">
-              <b>{{ result.changes.length }} 项变更</b>
-              <p v-for="(change,i) in result.changes" :key="i"><span class="dot" :class="{removed:change.startsWith('移除')}"/>{{ change }}</p>
-              <p v-if="!result.changes.length">资源标识未变更，请核对完整草案。</p>
+              <div class="changes-head">
+                <b>{{ changes.length }} 项变更</b>
+                <div v-if="showFilters" class="counts" role="group" aria-label="按操作筛选">
+                  <template v-for="(count,op) in counts" :key="op">
+                    <button v-if="count" type="button" :class="operations[op].tone" :aria-pressed="filter===op"
+                        :title="filter===op ? '显示全部变更' : '只看' + op" @click="filter = filter===op ? undefined : op">
+                      <component :is="operations[op].icon" :size="12" aria-hidden="true"/>{{ op }} {{ count }}
+                    </button>
+                  </template>
+                </div>
+              </div>
+              <div v-if="changes.length>10" class="search">
+                <ListFilter :size="15" aria-hidden="true"/>
+                <input v-model="query" type="search" placeholder="搜索资源标识、类型或备注" aria-label="搜索变更" @keydown.enter.prevent/>
+              </div>
+              <div ref="list" class="items" role="region" aria-label="资源变更" tabindex="0">
+                <div v-for="(change,i) in visible" :key="i" class="item">
+                  <template v-if="change.op">
+                    <span :class="operations[change.op].tone">
+                      <component :is="operations[change.op].icon" :size="12" aria-hidden="true"/>{{ change.op }}
+                    </span>
+                    <span class="kind">{{ change.kind }}</span>
+                    <code>{{ change.id }}</code>
+                    <small v-if="change.hint" :title="change.hint.note || change.hint.summary">{{ change.detail }}</small>
+                  </template>
+                  <p v-else>{{ change.text }}</p>
+                </div>
+                <p v-if="!changes.length" class="empty">预检未列出资源变更，请核对完整草案。</p>
+                <p v-else-if="!visible.length" class="empty">没有匹配的变更。<button type="button" @click="query='';filter=undefined">清除筛选</button></p>
+              </div>
+              <div v-if="pages>1 || filter || query" class="pager">
+                <span class="muted" aria-live="polite">共 {{ filtered.length }} 项</span>
+                <template v-if="pages>1">
+                  <button type="button" class="icon-btn" aria-label="上一页变更" :disabled="page===1" @click="page--"><ChevronLeft :size="15"/></button>
+                  {{ page }} / {{ pages }}
+                  <button type="button" class="icon-btn" aria-label="下一页变更" :disabled="page===pages" @click="page++"><ChevronRight :size="15"/></button>
+                </template>
+              </div>
             </div>
-            <p v-for="(warning,i) in result.warnings" :key="i" class="warning"><TriangleAlert :size="15"/>{{ warning }}</p>
-            <label>发布说明<textarea v-model="reason" maxlength="300" rows="2" required placeholder="简述改动原因，方便以后追溯"/></label>
+            <div v-if="result.warnings.length" class="warnings" role="region" aria-label="预检提示" tabindex="0">
+              <p v-for="(warning,i) in result.warnings" :key="i"><TriangleAlert :size="15"/>{{ warning }}</p>
+            </div>
+            <div>
+              <div class="reason">
+                <label for="gp-reason">发布说明</label>
+                <small class="muted">{{ reason.length }} / 300</small>
+              </div>
+              <textarea id="gp-reason" v-model="reason" maxlength="300" rows="2" required
+                :disabled="busy || conflict" placeholder="记录改动原因，方便日后追溯"/>
+            </div>
           </template>
         </template>
         <template v-if="phase==='file'">
-          <p>当前{{ ctx.dirty?'草案':'配置' }}可导出备份。配置包含策略和请求头，请妥善保管。证书与站点文件需另外备份。</p>
-          <div class="json-tools">
-            <span class="mono">JSON · v{{ ctx.revision }}</span>
-            <label v-if="ctx.role!=='viewer'" class="btn small"><FileUp :size="14"/>选择文件
-              <input type="file" accept=".json,application/json" :disabled="busy" @change="loadFile"/>
-            </label>
+          <div class="editor">
+            <div class="json-tools">
+              <span>{{ ctx.dirty?'草案':'配置' }} <b class="mono">v{{ ctx.revision }}</b></span>
+              <template v-if="ctx.role!=='viewer'">
+                <button type="button" class="btn small ghost" :disabled="busy||!raw.trim()" @click="formatJson">整理格式</button>
+                <label class="btn small"><FileUp :size="14"/>选择文件
+                  <input type="file" accept=".json,application/json" :disabled="busy" @change="loadFile"/>
+                </label>
+              </template>
+            </div>
+            <textarea aria-label="配置 JSON" class="mono json" :disabled="busy" v-model="raw" :readonly="ctx.role==='viewer'"
+              spellcheck="false" autocomplete="off" autocapitalize="off" @input="error='';conflict=false"/>
           </div>
-          <textarea aria-label="配置 JSON" class="mono json" :disabled="busy" v-model="raw" :readonly="ctx.role==='viewer'" spellcheck="false" autocomplete="off"/>
-          <p v-if="ctx.role!=='viewer'" class="muted">粘贴完整配置后，先校验再替换当前草案。发布后才会生效。</p>
+          <div class="muted notes">
+            <p v-if="ctx.role!=='viewer'">选择文件或粘贴完整 JSON。校验通过后将替换当前草案，发布后生效。</p>
+            <p>配置包含策略和请求头，请妥善保管。证书与站点文件需单独备份。</p>
+          </div>
         </template>
-        <p v-if="phase==='discard'">这会丢弃所有未发布改动，重新载入当前网关上的配置。此操作无法撤销。</p>
+        <p v-if="phase==='discard'">所有未发布的修改都会丢失，且无法撤销。需要保留副本时，请先取消并导出草案。</p>
         <p v-if="error" role="alert" class="failure"><CircleAlert :size="15"/>{{ error }}</p>
         <p v-if="conflict" class="muted">请先导出草案，再放弃草案并基于最新版本编辑。</p>
       </section>
       <footer>
-        <button v-if="phase==='file'" type="button" class="btn ghost" @click="save"><Download :size="15"/>导出</button>
+        <button v-if="phase==='file'" type="button" class="btn ghost" :disabled="busy||!raw.trim()" @click="save"><Download :size="15"/>导出</button>
         <span class="spacer"/>
         <button type="button" class="btn" :disabled="busy" @click="close">取消</button>
-        <button v-if="phase==='preview'" class="btn primary" :disabled="busy||!result||conflict||!reason.trim()"><Send :size="15"/>确认发布</button>
+        <button v-if="phase==='preview'" class="btn primary" :disabled="busy||!result||conflict||!reason.trim()">
+          <LoaderCircle v-if="busy&&result" :size="15" class="gp-spin"/><Send v-else :size="15"/>确认发布
+        </button>
         <button v-if="phase==='discard'" class="btn danger" :disabled="busy">确认放弃</button>
-        <button v-if="phase==='file'&&ctx.role!=='viewer'" class="btn primary" :disabled="busy||!raw.trim()"><FileJson :size="15"/>校验并替换草案</button>
+        <button v-if="phase==='file'&&ctx.role!=='viewer'" class="btn primary" :disabled="busy||!raw.trim()">
+          <LoaderCircle v-if="busy" :size="15" class="gp-spin"/><FileJson v-else :size="15"/>校验并替换草案
+        </button>
       </footer>
     </form>
   </dialog>
 </template>
 
 <style scoped>
-dialog{padding:0;border:1px solid var(--line);border-radius:16px;width:min(580px,94vw);max-height:90dvh;color:var(--text);box-shadow:0 20px 80px #1026602b,0 1px 6px #132c590d;background:var(--panel)}
-dialog[open]{display:flex;flex-direction:column}
-dialog::backdrop{background:#10224960;backdrop-filter:blur(3px)}
-form{display:flex;flex-direction:column;min-height:0}
-header,footer,.heading,.summary,.json-tools,p{display:flex;align-items:center;gap:8px}
-header,.summary,.json-tools{justify-content:space-between}
-.heading{gap:12px}
-.heading>span{display:grid;place-items:center;width:39px;height:39px;border-radius:10px;color:var(--blue);background:var(--soft);flex-shrink:0}
-.heading p{font-size:12px;margin-top:3px}
-header,footer{padding:17px 21px;border-bottom:1px solid var(--line)}
-section{padding:21px;display:grid;grid-template-columns:minmax(0,1fr);gap:16px;font-size:13px;overflow-y:auto;overscroll-behavior:contain}
-footer{border-top:1px solid var(--line);border-bottom:0;flex-wrap:wrap;background:var(--hover)}
-textarea{margin-top:7px}
-.summary .mono{padding:3px 6px;background:var(--soft);border-radius:4px;color:var(--blue)}
-.changes{max-height:240px;overflow:auto;border:1px solid var(--line);border-radius:9px}
-.changes b{display:block;padding:8px 12px;font-size:12px;font-weight:550;background:var(--bg);color:var(--muted)}
-p{overflow-wrap:anywhere}
-.changes p{padding:10px 12px;border-top:1px solid var(--subline)}
-.dot{width:6px;height:6px;flex-shrink:0;border-radius:50%;background:var(--blue)}
-.dot.removed{background:#e88c40}
-.warning,.failure{padding:11px 12px;background:#fff6e9;border-radius:8px;color:#945408}
-.failure{color:var(--danger);background:#fff2f3}
-.json-tools{font-size:12px;color:var(--muted)}
-.json-tools label{display:flex;align-items:center;gap:6px;position:relative;overflow:hidden}
-.json-tools input{position:absolute;inset:0;opacity:0;cursor:pointer}
-.json-tools label:focus-within{outline:2px solid var(--blue)}
-.json{margin-top:-8px;padding:12px;font-size:12px;height:min(380px,44vh);white-space:pre;tab-size:2;background:var(--hover)}
-@media(max-width:520px){
-  section,header,footer{padding:14px}
-  .heading{gap:9px}
-  footer button.btn{padding-inline:9px;font-size:12px}
-  footer .spacer{display:none}
-  footer{justify-content:flex-end}
+dialog {
+  width:min(640px,94vw);
+  max-width:none;
+  max-height:92dvh;
+  padding:0;
+  color:var(--text);
+  background:var(--panel);
+  border:1px solid var(--line);
+  border-radius:17px;
+  box-shadow:0 26px 84px -16px #10266048,0 2px 8px #132c590c;
+}
+dialog.file { width:min(730px,94vw) }
+dialog.discard { width:min(450px,94vw) }
+dialog[open],form { display:flex;flex-direction:column }
+dialog::backdrop { background:#0b1e425c;backdrop-filter:blur(4px) }
+form { min-height:0 }
+header,footer,.heading,.summary,.summary span,.reason,.json-tools,.pager,.changes-head,.counts,.search,.item span,.warnings p,.failure {
+  display:flex;align-items:center;gap:8px
+}
+header,.summary,.reason,.changes-head { justify-content:space-between }
+header,footer { padding:18px 23px;border-bottom:1px solid var(--line) }
+.heading { gap:12px }
+.heading>span {
+  display:grid;
+  place-items:center;
+  width:40px;
+  height:40px;
+  border-radius:11px;
+  color:var(--blue);
+  background:var(--soft);
+  flex-shrink:0;
+}
+.discard .heading>span { color:var(--danger);background:#fff1f1 }
+.heading p { font-size:12px;margin-top:3px }
+section {
+  display:grid;
+  grid-template-columns:minmax(0,1fr);
+  grid-auto-rows:max-content;
+  padding:20px 23px;
+  gap:16px;
+  font-size:13px;
+  overflow-y:auto;
+  overscroll-behavior:contain;
+}
+footer { border-top:1px solid var(--line);border-bottom:0;flex-wrap:wrap;background:var(--hover);padding-block:15px }
+textarea { margin-top:7px;padding:10px 12px }
+.reason label { font-weight:600 }
+.reason small { font-size:12px }
+.summary { color:var(--muted) }
+.summary .mono { padding:2px 7px;border-radius:5px;color:var(--blue);background:var(--soft) }
+.summary .pass { color:#067863;font-weight:550;gap:5px }
+.changes,.editor { border:1px solid var(--line);border-radius:11px;overflow:hidden }
+.changes-head,.json-tools { background:var(--hover);padding:9px 14px;flex-wrap:wrap }
+.changes-head b { font-weight:600 }
+.counts { gap:4px;flex-wrap:wrap }
+.counts button,.item span:first-child { padding:2px 6px;gap:3px;font-size:12px;font-weight:550;border-radius:5px }
+.added { color:#067863;--tint:#eaf8f3 }
+.edited { color:var(--blue);--tint:var(--soft) }
+.removed { color:var(--danger);--tint:#fff1f1 }
+.counts button:hover,.counts button[aria-pressed=true],.item span:first-child { background:var(--tint) }
+.counts button[aria-pressed=true] { box-shadow:inset 0 0 0 1px currentColor }
+.search { position:relative;border-top:1px solid var(--line) }
+.search svg { position:absolute;left:14px;color:var(--muted) }
+.search input { padding-left:37px;border:0;border-radius:0;height:39px;font-size:13px }
+.search input:focus,.items:focus-visible,.json:focus { outline:0;box-shadow:inset 0 0 0 2px #5786ef88 }
+.items { max-height:min(29dvh,252px);overflow:auto }
+.item {
+  display:grid;
+  grid-template-columns:auto minmax(48px,auto) minmax(0,1fr) fit-content(34%);
+  align-items:center;
+  gap:10px;
+  padding:9px 14px;
+  border-top:1px solid var(--subline);
+  overflow-wrap:anywhere;
+}
+.item:hover { background:var(--hover) }
+.item .kind { color:var(--muted);font-size:12px }
+.item code { font-size:12px }
+.item small { color:var(--muted);font-size:12px;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;text-align:right }
+.item p { grid-column:1/-1 }
+.empty { border-top:1px solid var(--subline);padding:13px 14px;color:var(--muted) }
+.empty button { color:var(--blue);margin-left:5px }
+.pager { justify-content:flex-end;padding:4px 10px 4px 14px;min-height:34px;border-top:1px solid var(--line);font-size:12px }
+.pager span { margin-right:auto }
+p { overflow-wrap:anywhere;line-height:1.65 }
+.warnings,.failure { padding:10px 13px;background:#fff7eb;border-radius:9px;color:#925305 }
+.warnings { max-height:118px;overflow:auto;font-size:12px }
+.warnings p,.failure { align-items:flex-start }
+.warnings p+p { margin-top:6px }
+.warnings svg,.failure svg { margin-top:2px }
+.failure { color:var(--danger);background:#fff2f3 }
+.json-tools { font-size:12px;color:var(--muted);gap:6px }
+.json-tools span { margin-right:auto }
+.json-tools label { display:flex;align-items:center;gap:6px;position:relative;overflow:hidden }
+.json-tools input { position:absolute;inset:0;opacity:0;cursor:pointer }
+.json-tools label:focus-within { outline:2px solid var(--blue) }
+.json {
+  height:min(380px,44vh);
+  margin:0;
+  padding:14px;
+  border:0;
+  border-top:1px solid var(--line);
+  border-radius:0;
+  white-space:pre;
+  font-size:12px;
+  line-height:1.7;
+  tab-size:2;
+}
+.notes { font-size:12px }
+.notes p+p { margin-top:4px }
+@media(max-width:520px) {
+  section,header,footer { padding:14px }
+  .heading { gap:9px }
+  .heading>span { width:34px;height:34px }
+  .changes-head,.json-tools { padding:9px 10px }
+  .item { grid-template-columns:auto minmax(40px,auto) minmax(0,1fr);padding:9px 10px;gap:3px 7px }
+  .item small { grid-column:3;text-align:left }
+  .counts { gap:2px }
+  footer button.btn { padding-inline:9px;font-size:12px }
+  footer .spacer { display:none }
+  footer { justify-content:flex-end }
+}
+@media(max-height:460px) {
+  header,footer { padding-block:9px }
+  .heading p { display:none }
+  section { padding-block:12px;gap:10px }
 }
 </style>
