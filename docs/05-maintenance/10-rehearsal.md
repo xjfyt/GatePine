@@ -3,10 +3,11 @@
 > **对应代码**
 > - `scripts/migrate.py` — 离线转换与跳过项
 > - `scripts/migration-rehearsal.py` — 合成站点、发布与回切检查
+> - `scripts/migration-compare.py`、`tests/test_migration_compare.py` — 独立 Nginx 与迁移后站点对照
 > - `tests/test_migration_rehearsal.py` — 拒绝条件、隔离检查和真实回环演练
 >
 > **维护提示** — 源模型、路由转换、证书绑定、预检、发布结果、连接统计变化时核对
-> **最后验证** — 2027-01-01，macOS arm64 本地构建，实测范围见第四节
+> **最后验证** — 2027-01-01，macOS ARM64 运行站点回切，Linux x86_64 另与 Nginx 1.30.9 对照，范围见第四、五节
 
 ## 一、先划分站点边界
 
@@ -64,3 +65,31 @@ GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" python3 -B -m unittest discove
 | 订单 | 0.806（0.657 至 2.173） | 1.075（0.932 至 2.671） |
 
 20 次过期回切均被拒绝，按当前版本恢复后，20 次演练的活动请求和客户端连接均归零。结果仅反映该环境的空载回环行为。生产证书、真实账号、公共网络和负载均衡器切换均不在脚本范围内。
+
+## 五、与独立 Nginx 对照同一站点
+
+在隔离环境准备 Python 3.9 以上版本、GatePine 和系统 Nginx。建议使用无外网的普通用户容器、可写的临时目录和只读的程序挂载。Nginx 需支持 `-e stderr` 以及常用 HTTP、代理和临时路径指令。临时目录使用仅含字母、数字、点、下划线、短横线和斜杠的绝对路径。
+
+```bash
+python3 -B scripts/migration-compare.py --binary target/release/gatepine --nginx /usr/sbin/nginx
+GATEPINE_TEST_BINARY="$PWD/target/release/gatepine" GATEPINE_TEST_NGINX=/usr/sbin/nginx \
+  python3 -B -m unittest discover -s tests -p 'test_migration_compare.py'
+```
+
+脚本只使用内置 HTTP 样本。它给独立 Nginx 和离线转换器同一份 `server` 片段，在同一回环高端口先访问 Nginx，待该子进程退出后由临时 GatePine 预览、发布并接收相同请求。两个实例共用合成的静态资源和回环上游。脚本不会跟随重定向，不修改宿主服务。它不接受站点配置文件、管理地址或业务上游参数。省略 `--nginx` 时从当前搜索路径解析 `nginx`。
+
+每条记录核对状态、完整的 `Location`、业务正文以及回源次数。回源时再核对方法、Host 和含查询串的原始请求目标。对 Nginx 的默认 HTML 状态页只核对页面类别和状态，忽略版本尾注。所有差异都限定到具体样本。重点复核下表。
+
+| 请求 | 关注点 |
+|---|---|
+| `/api` 和 `/api/` | 前缀末尾有斜杠而未单列精确位置时，Nginx 可能先跳转，GatePine 可能直接替换路径回源 |
+| `/apix` 和 `/v1x` | 区分 `location /api/`、普通字符串前缀 `location /v1` 与完整路径段的匹配边界 |
+| `/api/list`、`/api/missing` | 普通与重复查询、百分号编码、上游 404 原文和实际命中次数 |
+| `/host`、`/direct` 和未知域名 | 对比 `$host`、`$http_host` 和默认上游 Host。另查单站 Nginx 的默认站点是否等同于显式域名路由 |
+| `/legacy`、`/docs`、`/docs/` 及脚本文件 | 核对固定和目录跳转、绝对与相对目标、查询参数，以及不同目录实际返回的资源 |
+
+查看 JSON 的 `knownDifferences`、`unexpectedCases` 和每项的 `reason`。退出码 0 表示两端符合逐条登记的结果。即使为 0，也应单独检查 `equivalent`，它在存在已知差异时为 `false`。加 `--require-equivalent` 后，已知差异也令命令退出 1。任一侧结果偏离登记值、出现跳过项或进程启动失败时返回 1，参数错误返回 2。合成样本未涵盖实际业务配置、登录、TLS、跨域和缓存策略。生产切换仍需按第三节逐站核对。
+
+Linux x86_64 使用 Nginx 1.30.9 和 GatePine 发布构建（SHA-256 前缀 `207462771abb`）在断网容器的回环接口核对 16 条请求。9 条结果一致，7 条已登记差异，未出现其他差异。差异涉及 `/api` 自动跳转、`/apix` 默认错误页正文、`/host` 回源端口、`/v1x` 匹配、`/legacy` 和 `/docs` 跳转、未知域名的首页。严格等价检查按预期返回 1，不能直接据此切换同类业务。
+
+初次运行真实二进制时，测试将临时端口与单测固定端口比较，导致结果断言失败。改为先校验域名和高端口范围，再核对所有相关请求使用同一端口。复测全套 6 项均通过。

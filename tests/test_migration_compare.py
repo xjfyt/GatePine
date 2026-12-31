@@ -1,0 +1,126 @@
+"""Keep the real Nginx comparison fixture-only and strict on both sides."""
+import contextlib
+import copy
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/migration-compare.py"
+SPEC = importlib.util.spec_from_file_location("migration_compare", SCRIPT)
+tool = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(tool)
+BINARY = os.environ.get("GATEPINE_TEST_BINARY")
+NGINX = os.environ.get("GATEPINE_TEST_NGINX")
+PORT, TARGET = 18080, 18081
+
+
+class Comparison(unittest.TestCase):
+    def setUp(self):
+        self.cases = tool.probes(PORT, TARGET)
+        self.before = [case.nginx for case in self.cases]
+        self.after = [case.gatepine for case in self.cases]
+
+    def result(self):
+        return tool.compare(self.cases, self.before, self.after)
+
+    def test_only_fixed_loopback_site_and_complete_draft(self):
+        sites = Path("/tmp/gp-compare-test/sites")
+        with patch("socket.socket", side_effect=AssertionError("unexpected network use")):
+            source = tool.fixture(PORT, TARGET, sites)
+            self.assertIn(f"listen 127.0.0.1:{PORT};", source)
+            self.assertNotIn("include ", source)
+            report = tool.migrate.nginx(source, sites_root=sites)
+            tool.validate(report, PORT, TARGET)
+        self.assertTrue(report["warnings"])
+        for path, value in [
+            (("skipped",), [dict(reason="omitted")]),
+            (("config", "listeners", 0, "bind"), "0.0.0.0"),
+            (("config", "services", 0, "endpoints", 0, "host"), "192.0.2.1"),
+            (("config", "routes", 0, "host"), "other.example.test"),
+            (("config", "routes", 5, "mount"), "different-site"),
+        ]:
+            draft = copy.deepcopy(report)
+            cursor = draft
+            for key in path[:-1]:
+                cursor = cursor[key]
+            cursor[path[-1]] = value
+            with self.subTest(path=path), self.assertRaises(AssertionError):
+                tool.validate(draft, PORT, TARGET)
+        for directory in ("relative", "/tmp/a;extra", "/tmp/$variable"):
+            with self.assertRaises(AssertionError):
+                tool.fixture(PORT, TARGET, Path(directory))
+
+    def test_known_differences_are_specific_and_do_not_imply_equivalence(self):
+        result = self.result()
+        self.assertEqual((result["unexpectedCases"], result["knownDifferences"]), (0, 7))
+        self.assertFalse(result["equivalent"])
+        self.assertEqual({row["path"] for row in result["cases"] if row["reason"]},
+                         {"/api", "/apix", "/host", "/v1x", "/legacy" + tool.QUERY,
+                          "/docs" + tool.QUERY, "/"})
+        self.assertEqual(len(self.cases), 16)
+        self.before[0] = self.after[0]  # A known redirect disappeared on the reference.
+        self.assertIn("nginx.status", self.result()["cases"][0]["unexpected"])
+
+    def test_identical_regression_and_extra_origin_call_are_not_matches(self):
+        wrong = tool.Reply(200, "do-not-report")
+        self.before[1] = self.after[1] = wrong
+        self.after[0] = self.after[0]._replace(upstream=self.after[0].upstream * 2)
+        result = self.result()
+        self.assertEqual(result["unexpectedCases"], 2)
+        self.assertEqual(result["cases"][0]["unexpected"], ["gatepine.upstream"])
+        self.assertIn("nginx.body", result["cases"][1]["unexpected"])
+        self.assertIn("gatepine.body", result["cases"][1]["unexpected"])
+        self.assertNotIn("do-not-report", json.dumps(result))
+        with self.assertRaises(AssertionError):
+            tool.compare(self.cases, self.before, self.after[:-1])
+
+    def test_known_redirect_and_query_cases_still_require_exact_results(self):
+        index = next(i for i, case in enumerate(self.cases) if case.path == "/docs" + tool.QUERY)
+        self.after[index] = self.after[index]._replace(location="/docs/")
+        query = next(i for i, case in enumerate(self.cases) if case.path == "/api/list" + tool.QUERY)
+        self.after[query] = self.after[query]._replace(body=self.after[query].body.replace("page=2&", ""))
+        result = self.result()
+        self.assertEqual(result["cases"][index]["unexpected"], ["gatepine.location"])
+        self.assertEqual(result["cases"][query]["unexpected"], ["gatepine.body"])
+
+    def test_cli_rejects_external_inputs_and_can_require_equivalence(self):
+        argv = [str(SCRIPT), "--binary", "unused"]
+        for flag in ("--config", "--admin", "--origin", "--host"):
+            with patch.object(sys, "argv", argv + [flag, "unused"]), patch.object(tool, "run") as run:
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit_:
+                    tool.main()
+                self.assertEqual(exit_.exception.code, 2)
+                run.assert_not_called()
+        for flags, code in [([], 0), (["--require-equivalent"], 1)]:
+            with patch.object(sys, "argv", argv + flags), patch.object(tool, "run", return_value=self.result()):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(tool.main(), code)
+        self.after[0] = self.before[0]
+        with patch.object(sys, "argv", argv), patch.object(tool, "run", return_value=self.result()):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tool.main(), 1)
+
+    @unittest.skipUnless(BINARY and NGINX, "set GATEPINE_TEST_BINARY and GATEPINE_TEST_NGINX")
+    def test_replay_same_site_on_both_real_binaries(self):
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), "--binary", BINARY, "--nginx", NGINX],
+                                capture_output=True, text=True, timeout=90)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["status"], "checked")
+        # A real run uses an ephemeral port. Check its domain and range,
+        # then require the same authority on every corresponding request.
+        domain, port = data["cases"][0]["host"].rsplit(":", 1)
+        self.assertEqual(domain, tool.HOST)
+        self.assertTrue(1024 <= int(port) <= 65535)
+        expected = self.result()["cases"]
+        for row in expected:
+            if row["host"] == f"{tool.HOST}:{PORT}":
+                row["host"] = f"{tool.HOST}:{int(port)}"
+        self.assertEqual(data["cases"], expected)
+        self.assertFalse(data["equivalent"])
