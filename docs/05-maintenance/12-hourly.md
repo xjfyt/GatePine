@@ -5,9 +5,10 @@
 > - `src/metrics.rs`、`src/metrics/hourly.rs`、`src/metrics/hourly/store.rs` — 分钟采样、小时汇总与存储
 > - `web/src/components/overview/Hourly.ts`、`web/src/components/overview/HourlyPanel.vue`、`web/src/components/overview/HourlyCompare.vue`、`scripts/hourly-console-smoke.mjs` — 窗口、时段对比与 CSV 下载
 > - `scripts/recovery.py`、`tests/test_recovery_preflight.py`、`tests/test_hourly.py` — 冷复制边界和隔离进程回归
+> - `scripts/clients/hourly_cost.py`、`scripts/clients/test_hourly_cost.py` — 可选的低速回环对照与判定规则
 >
 > **维护提示** — 保留期限、时钟处理、写入预算、权限、升级或恢复流程变化时核对
-> **最后验证** — 2027-01-01，macOS ARM64 回环核对管理接口与 OpenAPI、默认关闭、查询权限、重启保留、SQLite 锁忙与下一分钟重试恢复。两个时区各通过 14 项单测，嵌入版 Chromium 验证缺口、比较和导出。Docker Compose 仅核对变量解析
+> **最后验证** — 2027-01-01，macOS ARM64 回环核对管理接口与 OpenAPI、默认关闭、查询权限、重启保留、SQLite 锁忙与下一分钟重试恢复。两个时区各通过 14 项单测，嵌入版 Chromium 验证缺口、比较和导出。低速对照在 Linux x86_64 实测，范围见第六节。Docker Compose 仅核对变量解析
 
 ## 一、按需开启
 
@@ -124,3 +125,20 @@ PY
 2. 按[停机备份与恢复预检](./07-recovery.md)保留完整数据目录。冷复制会带上历史库和仍存在的配套回滚日志，预检不校验小时统计表和数据内容。若提示 `orphan_hourly_journal`，先核对历史库是否缺失。在隔离环境按原保留期启动副本，核对 `status`、`updatedAt` 和已知历史点，再决定是否恢复。
 3. 若只需恢复转发，可先将保留期设为 0，使用原账号库、配置库、站点与证书恢复。历史库不参与业务配置发布或回滚。
 4. 若历史库异常且无法读取，先停机并保留原库及相关事务文件。在新的隔离副本中按需恢复同一实例的完整备份或从空历史重新收集。不要在线替换数据库，不要将不同实例的小时记录直接合并。重新启用后复查旧小时是否可读、新一分钟是否正常提交。
+
+## 六、低速回环对照
+
+使用 Python 3.9 以上版本和已构建的本机程序。在空闲机器上选择与部署相似的临时目录文件系统。脚本按指定顺序逐档创建临时实例和回环 HTTP 上游，核对响应、归档状态、自然跨分钟后的提交及正常重启后的请求、错误、HTTP 样本和字节合计。每档从空目录开始，退出时清理。运行时不需要现有实例的凭据。
+
+```bash
+python3 -I -B scripts/clients/hourly_cost.py --binary target/release/gatepine \
+  --hours 0 49 744 --rate 20 --duration 75
+```
+
+`--hours` 可选以上任意单档或不重复的组合。`--rate` 为每秒 1 至 100 次，`--duration` 为每档 75 至 900 秒。只测一档时可加 `--cross-hour`，等到 UTC 整点前再启动，可能需等待约一小时。建议反向调整档位顺序再测一轮，保留每轮 JSON 和退出码。
+
+先检查 `ok`、计划数和成功数。计划落后超过 100 毫秒的请求计入漏发，整轮判为失败。按普通时段、整分前后各 5 秒、整点前后各 5 秒分组。请求按计划发出时间归组，比较从计划发出到读完响应的 P99，同时核对客户端调度延迟。
+
+每秒采样网关 RSS、历史主库和回滚日志长度。Linux 另采进程 CPU 时间和打开的文件描述符，缺项不当作零。每段相邻采样按时间中点归组，`cpuPercent` 以单核为 100%。短时段受 CPU 计时精度影响，采样也可能错过短暂出现的回滚日志。4 MiB 上限仅适用于主库。空库低速结果不能证明满窗口开销、饱和吞吐、异常退出恢复或长期内存趋势。
+
+2027-01-01 在 Linux x86_64 回环执行上面的三档对照，发布构建 SHA-256 前缀为 `415db514b6f7`。每档各完成 1,500 次请求，未漏发。采样 RSS 峰值依次为 14.277、14.512、14.664 MiB，进程累计 CPU 时间分别为 0.32、0.31、0.36 秒。关闭时未生成历史库，两档启用时主库均为 8,192 字节，正常重启后均能查到 1,500 次请求。这里的 49 和 744 是配置上限，观测时长每档只有 75 秒。
