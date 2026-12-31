@@ -129,6 +129,10 @@ pub struct Certificate {
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Consumer {
+    #[serde(skip_serializing_if = "is_zero")]
+    pub max_concurrency: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tpm: u32,
     pub id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,

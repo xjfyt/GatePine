@@ -43,7 +43,7 @@ fn dispatch(c: &Config, req: &mut Request) -> Response {
         "127.0.0.1:4100".parse().unwrap(),
         req,
     ) {
-        Ok(()) => StatusCode::OK.into_response(),
+        Ok(_) => StatusCode::OK.into_response(),
         Err(res) => res,
     };
     after(c, route, incoming.as_ref(), &mut res);

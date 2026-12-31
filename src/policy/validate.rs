@@ -113,6 +113,11 @@ fn check_consumers(policy: &Policy) -> Result<()> {
             c.id
         );
         ensure!(
+            c.max_concurrency <= 1_000_000,
+            "策略 {id} 调用方 {} 最大并发数超出上限",
+            c.id
+        );
+        ensure!(
             c.rpm <= 1_000_000,
             "策略 {id} 调用方 {} 每分钟请求数超出上限",
             c.id

@@ -5,6 +5,8 @@ import http.client
 import http.server
 import json
 import tempfile
+import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
@@ -131,6 +133,57 @@ class Consumers(unittest.TestCase):
         reply, _ = self.get(A, CATALOG, 429)
         self.assertTrue(1 <= int(reply["Retry-After"]) <= 60)
         self.assertEqual(self.counts(), (1, 1, 1, 1))
+
+    def test_stream_is_one_concurrent_call_across_rotation_and_cancellation(self):
+        self.alice.update(maxConcurrency=1, tpm=100)
+        self.publish()
+        self.origin.release = threading.Event()
+        self.origin.interrupt = False
+        self.addCleanup(self.origin.release.set)
+        headers = {"Host": HOST, "Content-Type": "application/json", **self.headers(A, bearer=True)}
+        payload = {"model": "chat-openai", "messages": fixture.MESSAGES,
+                   "max_tokens": 32, "stream": True}
+        def usage():
+            return next(r for r in self.admin.call("/metrics")["consumers"]
+                        if r["policy"] == "shared" and r["consumer"] == "alice")
+        with contextlib.closing(http.client.HTTPConnection(LOCAL, self.port, timeout=TIMEOUT)) as c:
+            c.request("POST", fixture.CHAT, json.dumps(payload), headers)
+            with c.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                self.assertTrue(response.readline().startswith(b"data:"))
+                self.assertEqual(usage()["active"], 1)
+                self.alice.update(keyEnvs=[A_NEXT])
+                self.publish()
+                self.get(A, expected=401)
+                retry, _ = self.get(A_NEXT, expected=429)
+                self.assertEqual(retry["Retry-After"], "1")
+                self.get(B)
+                self.assertEqual(usage()["concurrencyRejected"], 1)
+        until = time.monotonic() + 3
+        while usage()["active"] and time.monotonic() < until:
+            time.sleep(.02)
+        self.assertEqual(usage()["active"], 0)
+        self.assertEqual(usage()["windowTokens"], 0)
+        self.origin.release.set()
+        self.invoke(A_NEXT, "chat-openai")
+        self.assertEqual(usage()["windowTokens"], 8)
+
+    def test_known_tokens_throttle_only_the_matching_identity_and_ai_routes(self):
+        self.alice.update(tpm=8)
+        self.publish()
+        self.invoke(A, "chat-openai")
+        self.invoke(A, "chat-openai", expected=429)
+        self.get(A)
+        self.invoke(B, "chat-openai")
+        self.assertEqual(len(self.origin.calls), 3)
+        self.assertEqual(self.counts(), (0, 2, 2, 1))
+        self.alice.update(tpm=16)
+        self.publish()
+        self.invoke(A, "chat-openai")
+        self.invoke(A, "chat-openai", expected=429)
+        rows = self.admin.call("/metrics")["consumers"]
+        self.assertEqual([(r["consumer"],r["windowTokens"],r["tokenRejected"]) for r in rows],
+                         [("alice",16,2), ("bob",8,0)])
 
     def test_rotation_preserves_window_and_isolates_other_consumers(self):
         self.alice["rpm"] = 3

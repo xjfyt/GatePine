@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
@@ -73,6 +73,11 @@ impl Credentials {
 struct Usage {
     start: Option<Instant>,
     window_requests: u64,
+    window_tokens: u64,
+    active: u64,
+    late_usage: u64,
+    concurrency_rejected: u64,
+    token_rejected: u64,
     requests: u64,
     rejected: u64,
 }
@@ -89,6 +94,7 @@ impl Usage {
         if left.is_zero() {
             self.start = Some(now);
             self.window_requests = 0;
+            self.window_tokens = 0;
         } else if rpm != 0 && self.window_requests >= u64::from(rpm) {
             self.rejected = self.rejected.saturating_add(1);
             return Err(Denied::Rate(
@@ -121,7 +127,38 @@ impl IntoResponse for Denied {
 
 struct Entry {
     rpm: u32,
-    usage: Mutex<Usage>,
+    max_concurrency: u32,
+    tpm: u32,
+    usage: Arc<Mutex<Usage>>,
+}
+
+// This guard outlives the request headers but not the downstream body. Never
+// look a consumer up by name on completion: delete/recreate must not charge a
+// new identity, whereas rotating a key must retain in-flight requests.
+pub(crate) struct Lease {
+    usage: Arc<Mutex<Usage>>,
+    window: Option<Instant>,
+    tokens: Option<u64>,
+}
+
+impl Lease {
+    pub(crate) fn finish(mut self, usage: Option<(u64, u64)>) {
+        self.tokens = usage.map(|(input, output)| input.saturating_add(output));
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut counter = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        counter.active = counter.active.saturating_sub(1);
+        if let (Some(window), Some(tokens)) = (self.window, self.tokens) {
+            if counter.start == Some(window) && !counter.remaining(Instant::now()).is_zero() {
+                counter.window_tokens = counter.window_tokens.saturating_add(tokens);
+            } else {
+                counter.late_usage = counter.late_usage.saturating_add(1);
+            }
+        }
+    }
 }
 
 type ByConsumer = HashMap<String, Entry>;
@@ -146,14 +183,22 @@ impl Registry {
                         .remove(&c.id)
                         .map(|entry| entry.usage)
                         .unwrap_or_default();
-                    (c.id.clone(), Entry { rpm: c.rpm, usage })
+                    (
+                        c.id.clone(),
+                        Entry {
+                            rpm: c.rpm,
+                            max_concurrency: c.max_concurrency,
+                            tpm: c.tpm,
+                            usage,
+                        },
+                    )
                 })
                 .collect();
             entries.insert(p.id.clone(), group);
         }
     }
 
-    pub(super) fn admit(&self, p: &Policy, c: &Consumer) -> Result<(), Denied> {
+    pub(super) fn admit(&self, p: &Policy, c: &Consumer, ai: bool) -> Result<Lease, Denied> {
         let entries = self.0.read().unwrap_or_else(|e| e.into_inner());
         let counter = entries
             .get(&p.id)
@@ -162,7 +207,28 @@ impl Registry {
         // A request can still hold its route snapshot when the publisher
         // lowers a shared quota. Admission must use the live window and RPM.
         let mut state = counter.usage.lock().unwrap_or_else(|e| e.into_inner());
-        state.admit(Instant::now(), counter.rpm)
+        let now = Instant::now();
+        if counter.max_concurrency > 0 && state.active >= u64::from(counter.max_concurrency) {
+            state.concurrency_rejected = state.concurrency_rejected.saturating_add(1);
+            state.rejected = state.rejected.saturating_add(1);
+            return Err(Denied::Rate(1));
+        }
+        let left = state.remaining(now);
+        if ai && counter.tpm > 0 && !left.is_zero() && state.window_tokens >= u64::from(counter.tpm)
+        {
+            state.token_rejected = state.token_rejected.saturating_add(1);
+            state.rejected = state.rejected.saturating_add(1);
+            return Err(Denied::Rate(
+                left.as_secs() + u64::from(left.subsec_nanos() != 0),
+            ));
+        }
+        state.admit(now, counter.rpm)?;
+        state.active = state.active.saturating_add(1);
+        Ok(Lease {
+            usage: counter.usage.clone(),
+            window: if ai { state.start } else { None },
+            tokens: None,
+        })
     }
 
     pub(super) fn snapshot(&self, cfg: &Config) -> Value {
@@ -181,6 +247,8 @@ impl Registry {
                             &p.id,
                             &c.id,
                             entry.rpm,
+                            entry.max_concurrency,
+                            entry.tpm,
                             *entry.usage.lock().unwrap_or_else(|e| e.into_inner()),
                         ));
                     }
@@ -190,11 +258,15 @@ impl Registry {
         let now = Instant::now();
         Value::Array(
             rows.into_iter()
-                .map(|(policy, consumer, rpm, s)| {
+                .map(|(policy, consumer, rpm, max_concurrency, tpm, s)| {
                     json!({
                         "policy":policy, "consumer":consumer, "rpm":rpm,
                         "windowRequests":if s.remaining(now).is_zero(){0}else{s.window_requests},
-                        "requests":s.requests,"rejected":s.rejected
+                        "requests":s.requests,"rejected":s.rejected,
+                        "active":s.active,"maxConcurrency":max_concurrency,"tpm":tpm,
+                        "windowTokens":if s.remaining(now).is_zero(){0}else{s.window_tokens},
+                        "lateUsage":s.late_usage,"concurrencyRejected":s.concurrency_rejected,
+                        "tokenRejected":s.token_rejected
                     })
                 })
                 .collect(),

@@ -66,6 +66,7 @@ struct Access {
     service: String,
     llm: Option<Box<crate::llm::Tracker>>,
     ai: Option<Box<crate::ai::stats::Lease>>,
+    consumer: Option<Box<policy::ConsumerLease>>,
     _node: Option<crate::pool::NodeFlight>,
     incomplete: bool,
     upstream: String,
@@ -88,6 +89,9 @@ impl Drop for Access {
         });
         if let Some(lease) = self.ai.take() {
             lease.finish_with_reason(self.status, usage, self.trace.reason);
+        }
+        if let Some(consumer) = self.consumer.take() {
+            consumer.finish(usage);
         }
         self.active.record_target_at(
             if self.route.is_empty() {
@@ -262,6 +266,7 @@ async fn process(conn: &Connection, req: Request) -> Response<Measured> {
         service: String::new(),
         llm: None,
         ai: None,
+        consumer: None,
         _node: None,
         incomplete: true,
         upstream: String::new(),
@@ -467,7 +472,8 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
             };
             res
         }
-        Ok(()) => {
+        Ok(consumer) => {
+            log.consumer = consumer.map(Box::new);
             if !req.headers().contains_key(HOST)
                 && let Ok(h) = HeaderValue::from_str(authority.as_str())
             {

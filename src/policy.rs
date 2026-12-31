@@ -19,6 +19,7 @@ use subtle::ConstantTimeEq;
 mod compiled;
 pub(crate) use compiled::{Chain, Table};
 mod consumer;
+pub(crate) use consumer::Lease as ConsumerLease;
 mod cors;
 mod validate;
 pub use validate::validate;
@@ -189,9 +190,10 @@ impl Policies {
         route: &Route,
         peer: SocketAddr,
         req: &mut Request,
-    ) -> Result<(), Response> {
+    ) -> Result<Option<ConsumerLease>, Response> {
+        let mut lease = None;
         if chain.empty() {
-            return Ok(());
+            return Ok(None);
         }
         if !chain.allows(peer.ip()) {
             return Err(StatusCode::FORBIDDEN.into_response());
@@ -227,9 +229,11 @@ impl Policies {
                 let i = credentials
                     .identify(req.headers_mut())
                     .map_err(IntoResponse::into_response)?;
-                self.consumers
-                    .admit(policy, &policy.consumers[i])
-                    .map_err(IntoResponse::into_response)?;
+                lease = Some(
+                    self.consumers
+                        .admit(policy, &policy.consumers[i], route.action == "ai")
+                        .map_err(IntoResponse::into_response)?,
+                );
                 if route.action == "ai" {
                     req.extensions_mut().insert(ConsumerRef(pos, i));
                 }
@@ -237,7 +241,8 @@ impl Policies {
         }
         chain
             .request(req.headers_mut())
-            .map_err(IntoResponse::into_response)
+            .map_err(IntoResponse::into_response)?;
+        Ok(lease)
     }
 }
 

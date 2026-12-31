@@ -62,6 +62,7 @@ fn invalid_caller_fields_are_rejected_before_publication() {
         |v| v.models = vec!["a//b".into()],
         |v| v.models = (0..129).map(|i| i.to_string()).collect(),
         |v| v.rpm = 1_000_001,
+        |v| v.max_concurrency = 1_000_001,
     ];
     for (i, mutate) in mutations.iter().enumerate() {
         let mut cfg = config();
@@ -160,7 +161,7 @@ fn edits_preserve_counters_and_deleted_callers_cannot_recreate_them() {
     let cfg = config();
     let old = &cfg.policies[0];
     registry.reconcile(&cfg);
-    registry.admit(old, &old.consumers[0]).unwrap();
+    registry.admit(old, &old.consumers[0], false).unwrap();
     let mut next = cfg.clone();
     let p = &mut next.policies[0];
     p.consumers[0].key_envs[0] = "GATEPINE_KEY_CHANGED".into();
@@ -168,20 +169,22 @@ fn edits_preserve_counters_and_deleted_callers_cannot_recreate_them() {
     registry.reconcile(&next);
     let p = &next.policies[0];
     assert!(matches!(
-        registry.admit(p, &p.consumers[1]),
+        registry.admit(p, &p.consumers[1], false),
         Err(Denied::Rate(_))
     ));
-    registry.admit(p, &p.consumers[0]).unwrap();
+    registry.admit(p, &p.consumers[0], false).unwrap();
     assert_eq!(
         registry.snapshot(&next)[1],
-        json!({"policy":"auth","consumer":"A","requests":1,"rejected":1,"rpm":1,"windowRequests":1})
+        json!({"policy":"auth","consumer":"A","requests":1,"rejected":1,"rpm":1,"windowRequests":1,
+            "active":0, "maxConcurrency":0, "tpm":0, "windowTokens":0, "lateUsage":0,
+            "concurrencyRejected":0, "tokenRejected":0})
     );
     next.policies[0].consumers.pop();
     registry.reconcile(&next);
-    assert_eq!(
-        registry.admit(old, &old.consumers[0]),
+    assert!(matches!(
+        registry.admit(old, &old.consumers[0], false),
         Err(Denied::Inactive)
-    );
+    ));
     assert_eq!(registry.snapshot(&next).as_array().unwrap().len(), 1);
 }
 
@@ -192,10 +195,10 @@ fn live_rate_applies_to_an_admission_racing_publication() {
     cfg.policies[0].consumers[0].rpm = 0;
     let p = &cfg.policies[0];
     registry.reconcile(&cfg);
-    registry.admit(p, &p.consumers[0]).unwrap();
+    registry.admit(p, &p.consumers[0], false).unwrap();
     registry.reconcile(&config());
     assert!(matches!(
-        registry.admit(p, &p.consumers[0]),
+        registry.admit(p, &p.consumers[0], false),
         Err(Denied::Rate(_))
     ));
     assert_eq!(registry.snapshot(&cfg)[0]["rpm"], 1);
@@ -210,11 +213,81 @@ fn concurrent_attempts_share_exactly_one_budget() {
     std::thread::scope(|s| {
         for _ in 0..16 {
             s.spawn(|| {
-                let _ = registry.admit(p, &p.consumers[0]);
+                let _ = registry.admit(p, &p.consumers[0], false);
             });
         }
     });
     let metrics = registry.snapshot(&cfg);
     assert_eq!(metrics[0]["requests"], 1);
     assert_eq!(metrics[0]["rejected"], 15);
+}
+
+#[test]
+fn concurrency_covers_the_whole_body_and_the_same_identity_after_rotation() {
+    let registry = Registry::default();
+    let mut cfg = config();
+    let caller = &mut cfg.policies[0].consumers[0];
+    caller.rpm = 0;
+    caller.max_concurrency = 1;
+    registry.reconcile(&cfg);
+    let first = registry
+        .admit(&cfg.policies[0], &cfg.policies[0].consumers[0], true)
+        .unwrap();
+    cfg.policies[0].consumers[0]
+        .key_envs
+        .push("GATEPINE_KEY_NEW".into());
+    registry.reconcile(&cfg);
+    let p = &cfg.policies[0];
+    assert!(matches!(
+        registry.admit(p, &p.consumers[0], false),
+        Err(Denied::Rate(1))
+    ));
+    let second = registry.admit(p, &p.consumers[1], true).unwrap();
+    let metrics = registry.snapshot(&cfg);
+    assert_eq!(metrics[0]["active"], 1);
+    assert_eq!(metrics[1]["active"], 1);
+    assert_eq!(metrics[0]["concurrencyRejected"], 1);
+    drop(first);
+    drop(second);
+    assert!(registry.admit(p, &p.consumers[0], true).is_ok());
+    assert_eq!(registry.snapshot(&cfg)[0]["active"], 0);
+}
+
+#[test]
+fn known_usage_limits_future_ai_calls_without_charging_another_window_or_identity() {
+    let registry = Registry::default();
+    let mut cfg = config();
+    let caller = &mut cfg.policies[0].consumers[0];
+    caller.rpm = 0;
+    caller.tpm = 100;
+    registry.reconcile(&cfg);
+    let p = &cfg.policies[0];
+    let reserve = || registry.admit(p, &p.consumers[0], true);
+    let first = reserve().unwrap();
+    let second = reserve().unwrap();
+    let late = reserve().unwrap();
+    let replaced = reserve().unwrap();
+    first.finish(Some((50, 10)));
+    second.finish(Some((30, 30)));
+    assert!(matches!(reserve(), Err(Denied::Rate(_))));
+    let metrics = registry.snapshot(&cfg);
+    assert_eq!(metrics[0]["windowTokens"], 120);
+    assert_eq!(metrics[0]["tokenRejected"], 1);
+    // A non-AI route on the same policy shares RPM and concurrency only.
+    registry
+        .admit(p, &p.consumers[0], false)
+        .unwrap()
+        .finish(Some((600, 400)));
+    assert_eq!(registry.snapshot(&cfg)[0]["windowTokens"], 120);
+    late.usage.lock().unwrap().start = Some(Instant::now() - MINUTE);
+    reserve().unwrap().finish(None);
+    late.finish(Some((99, 99)));
+    let metrics = registry.snapshot(&cfg);
+    assert_eq!(metrics[0]["windowTokens"], 0);
+    assert_eq!(metrics[0]["lateUsage"], 1);
+    registry.reconcile(&Config::default());
+    registry.reconcile(&cfg);
+    replaced.finish(Some((77, 77)));
+    assert_eq!(registry.snapshot(&cfg)[0]["windowTokens"], 0);
+    assert_eq!(registry.snapshot(&cfg)[0]["active"], 0);
 }
