@@ -58,6 +58,7 @@ jobs:
           py="$RUNNER_TEMP/gatepine-protocols/bin/python"
           "$py" -m pip install --only-binary=:all: grpcio==1.76.0 websockets==15.0.1
           "$py" scripts/protocols.py --binary target/debug/gatepine --reloads 3
+          "$py" scripts/limiter-protocols.py --binary target/debug/gatepine
       - name: Exercise the embedded console and single sign-on
         run: |
           npm ci --no-audit --no-fund
@@ -65,4 +66,5 @@ jobs:
           node scripts/console-smoke.mjs target/debug/gatepine
           node scripts/ai-console-smoke.mjs target/debug/gatepine
           node scripts/rollout-console-smoke.mjs target/debug/gatepine
+          node scripts/governance-console-smoke.mjs target/debug/gatepine
           node scripts/oidc-smoke.mjs target/debug/gatepine
