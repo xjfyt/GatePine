@@ -7,11 +7,11 @@
 > - `scripts/bench.py` — 多站点负载与内存采样
 >
 > **维护提示** — 更新里程碑、可复现验证入口、测试环境或发布状态时核对
-> **最后验证** — 2026-12-31
+> **最后验证** — 2027-01-01
 
 ## 一、首版状态
 
-[工程进度](../../PROGRESS.md)记录实际验证环境、通过项和遗留工作。[下一阶段任务清单](../09-archive/plans/2026-12-31-next-stage.md)汇总已复现问题、优先级和完成条件。[实施计划](../09-archive/plans/2026-12-31-first-release.md)保留首版目标。本文给出各项验证的范围和重跑方法。Cargo 工程版本与稳定发行状态分别记录。
+[工程进度](../../PROGRESS.md)记录实际验证环境、通过项和遗留工作。[下一阶段任务清单](../09-archive/plans/2026-12-31-next-stage.md)汇总已复现问题、优先级和完成条件。[实施计划](../09-archive/plans/2026-12-31-first-release.md)保留首版目标。具体到主机和协议的[单机网关验收](./01-gateway.md)列出最新覆盖范围、故障和重跑方法。Cargo 工程版本与稳定发行状态分别记录。
 
 | 范围 | 实现或检查入口 | 需要核对的结果 |
 |---|---|---|
@@ -59,6 +59,11 @@ node scripts/governance-console-smoke.mjs target/debug/gatepine
 node scripts/draft-console-smoke.mjs target/debug/gatepine
 node scripts/operation-console-smoke.mjs target/debug/gatepine
 node scripts/oidc-smoke.mjs target/debug/gatepine
+node scripts/compare-console-smoke.mjs target/debug/gatepine
+node scripts/diagnostics-console-smoke.mjs target/debug/gatepine
+node scripts/session-console-smoke.mjs target/debug/gatepine
+node scripts/merge-console-smoke.mjs target/debug/gatepine
+node scripts/audit-console-smoke.mjs target/debug/gatepine
 ```
 
 ## 三、性能与发行边界
