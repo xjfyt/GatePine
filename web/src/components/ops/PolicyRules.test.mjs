@@ -1,7 +1,7 @@
 // Run from web/ with Node 24 using node --test src/components/ops/PolicyRules.test.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { parseAddresses, corsDraft, corsFields, corsConflict, removesAiKey } from './PolicyRules.ts'
+import { parseAddresses, corsDraft, corsFields, corsConflict, removesAiKey, headerRows, headerFields, policyTerms } from './PolicyRules.ts'
 
 test('an authenticated AI route retains a keyed policy after edits or unbinding', () => {
   const next={id:'key',apiKeyEnv:'GATEPINE_KEY_CHAT'}
@@ -146,4 +146,70 @@ test('CORS compatibility compares sets and preserves the source arrays', () => {
     assert.equal(corsConflict({ ...b, ...diff }, a), true)
   }
   assert.deepEqual([a, b], before)
+})
+
+test('header drafts do not mutate the policy, normalize names and keep explicit empty values', () => {
+  const set = {'X-Zone': 'east', 'X-Comment': ''}
+  const remove = ['X-Old']
+  const rows = headerRows(set, remove)
+  rows[0].value = 'west'
+  rows[2].name = 'X-Trace'
+  assert.deepEqual(set, {'X-Zone': 'east', 'X-Comment': ''})
+  assert.deepEqual(remove, ['X-Old'])
+  assert.deepEqual(headerFields(rows, '请求头'), {
+    set: {'x-zone': 'west', 'x-comment': ''}, remove: ['x-trace'],
+  })
+  assert.deepEqual(headerFields(headerRows({}), '响应头'), {set: {}, remove: []})
+  assert.deepEqual(headerFields(headerRows({}, ['Server']), '响应头'), {set: {}, remove: ['server']})
+})
+
+test('a header can only appear once per direction, regardless of case or operation order', () => {
+  const conflict = headerRows({'X-Test':'one'}, ['x-TEST'])
+  for (const rows of [conflict, [...conflict].reverse()]) {
+    assert.throws(() => headerFields(rows, '请求头'), /请求头第 2 项不能同时设置和删除 x-test/)
+  }
+  for (const rows of [headerRows({'X-Test':'A','x-test':'B'}), headerRows({}, ['X-Test','x-test'])]) {
+    assert.throws(() => headerFields(rows, '响应头'), /响应头第 2 项名称重复/)
+  }
+})
+
+test('protected names cannot be modified, additional response controls cannot be removed', () => {
+  for (const name of ['AUTHORIZATION', 'X-API-Key', 'Set-Cookie', 'Vary', 'Connection',
+    'X-Real-IP', 'x-Forwarded-Host', 'access-control-allow-origin', 'Content-Length']) {
+    assert.throws(() => headerFields(headerRows({[name]: 'x'}), '请求头'), /不能改写/)
+    assert.throws(() => headerFields(headerRows({}, [name]), '响应头'), /不能改写/)
+  }
+  for (const name of ['Content-Encoding', 'Content-Type', 'Content-Range', 'grpc-status', 'Grpc-Message',
+    'grpc-status-details-bin', 'Location', 'Cache-Control', 'WWW-Authenticate', 'Retry-After']) {
+    assert.throws(() => headerFields(headerRows({}, [name]), '响应头'), /不能删除/)
+  }
+  assert.deepEqual(headerFields(headerRows({'Cache-Control': 'no-store'}), '响应头').set, {'cache-control':'no-store'})
+})
+
+test('each direction accepts 32 sets plus 32 removals, with independent caps', () => {
+  const set = Object.fromEntries(Array.from({length:32}, (_, i) => ['x-field-' + i, String(i)]))
+  const remove = Array.from({length:32}, (_, i) => 'x-old-' + i)
+  assert.deepEqual(headerFields(headerRows(set, remove), '响应头'), {set,remove})
+  assert.throws(() => headerFields(headerRows({...set, other:'extra'}, remove), '响应头'), /最多设置 32 项/)
+  assert.throws(() => headerFields(headerRows(set, [...remove, 'other']), '响应头'), /最多删除 32 项/)
+})
+
+test('names are ASCII tokens, values are bounded by UTF-8 bytes', () => {
+  const name = 'x'.repeat(128)
+  const value = '中'.repeat(1365) + 'a'
+  assert.deepEqual(headerFields(headerRows({[name]:value}), '请求头').set, {[name]:value})
+  for (const invalid of ['', 'ABC：', 'X name', 'X-K', name+'x', 'x/a']) {
+    assert.throws(() => headerFields(headerRows({}, [invalid]), '请求头'), /名称无效/)
+  }
+  for (const invalid of [value+'a', 'value\r\n', 'a\x00', 'a\x7f']) {
+    assert.throws(() => headerFields(headerRows({[name]:invalid}), '请求头'), validation)
+  }
+})
+
+test('policy search includes notes and header names but never header values', () => {
+  const p = {id:'gateway', apiKeyEnv:'', allowIps:[], requestHeaders:{'x-team':'internal'}, responseHeaders:{}}
+  const terms = policyTerms({...p, note:'订单团队', removeRequestHeaders:['x-client'], removeResponseHeaders:['server']})
+  for (const term of ['gateway','订单团队','x-team','x-client','server']) assert.ok(terms.includes(term))
+  assert.ok(!terms.includes('internal'))
+  assert.ok(policyTerms(p).includes('gateway'))
 })

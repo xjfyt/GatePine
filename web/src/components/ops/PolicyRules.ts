@@ -112,3 +112,64 @@ export function corsConflict(a: Policy, b: Policy): boolean {
   const right = signature(b)
   return !!right && left !== right
 }
+
+// Extract editable rows from the wire shape without sharing arrays with the live draft.
+export type HeaderRow = { mode:'set'|'remove'; name:string; value:string }
+
+export function headerRows(set: Record<string,string>, remove: string[] = []): HeaderRow[] {
+  return [
+    ...Object.entries(set).map(([name,value]) => ({ mode: 'set' as const, name, value })),
+    ...remove.map(name => ({ mode: 'remove' as const, name, value: '' })),
+  ]
+}
+
+const encoder = new TextEncoder()
+const protectedHeaders = new Set([
+  'host', 'content-length', 'connection', 'transfer-encoding', 'upgrade', 'authorization',
+  'cookie', 'set-cookie', 'x-api-key', 'proxy-authorization', 'proxy-authenticate', 'proxy-connection',
+  'trailer', 'keep-alive', 'te', 'expect', 'forwarded', 'x-real-ip', 'vary',
+])
+const requiredHeaders = new Set([
+  'content-encoding', 'content-range', 'content-type', 'grpc-status', 'grpc-message',
+  'grpc-status-details-bin', 'location', 'cache-control', 'www-authenticate', 'retry-after',
+])
+
+export function headerFields(rows: HeaderRow[], label: string) {
+  const set = new Map<string,string>()
+  const remove = new Set<string>()
+  for (const [index,row] of rows.entries()) {
+    const field = label + '第 ' + (index + 1) + ' 项'
+    // Check the original spelling before lowercasing. Unicode case folding can produce ASCII.
+    if (row.name.length > 128 || !/^[!#$%&'*+.^_|\x60~\w-]+$/.test(row.name)) {
+      throw Error(field + '名称无效，请填写 1–128 位 HTTP 头名称')
+    }
+    const name = row.name.toLowerCase()
+    if (protectedHeaders.has(name) || name.startsWith('x-forwarded-') || name.startsWith('access-control-')) {
+      throw Error(field + '不能改写 ' + name)
+    }
+    if (row.mode === 'remove' ? set.has(name) : remove.has(name)) {
+      throw Error(field + '不能同时设置和删除 ' + name)
+    }
+    if (set.has(name) || remove.has(name)) throw Error(field + '名称重复，请检查 ' + name)
+    if (row.mode === 'remove') {
+      if (requiredHeaders.has(name)) throw Error(field + '不能删除 ' + name)
+      if (remove.size >= 32) throw Error(label + '最多删除 32 项')
+      remove.add(name)
+    } else {
+      if (set.size >= 32) throw Error(label + '最多设置 32 项')
+      if (encoder.encode(row.value).length > 4096) throw Error(field + '值不能超过 4096 字节')
+      if (/[\x00-\x08\x0a-\x1f\x7f]/.test(row.value)) throw Error(field + '值包含无效字符')
+      set.set(name, row.value)
+    }
+  }
+  return { set: Object.fromEntries(set), remove: [...remove] }
+}
+
+// Index names, never header values. A policy may contain internal routing metadata.
+export function policyTerms(p: Policy) {
+  return [
+    p.id, p.note ?? '', p.apiKeyEnv, ...policyOrigins(p), ...p.allowIps, ...(p.denyIps ?? []),
+    ...Object.keys(p.requestHeaders), ...Object.keys(p.responseHeaders),
+    ...(p.removeRequestHeaders ?? []), ...(p.removeResponseHeaders ?? []),
+  ]
+}
