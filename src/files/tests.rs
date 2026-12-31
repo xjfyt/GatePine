@@ -61,6 +61,62 @@ async fn directory_index_resolves_relative_to_mount() {
 }
 
 #[tokio::test]
+async fn directory_index_redirects_get_and_head_before_range_or_validator_checks() {
+    let site = Site::new();
+    for method in ["GET", "HEAD"] {
+        let response = site
+            .request(
+                method,
+                "/docs?locale=zh&next=%2Fguide&next=2",
+                &[("if-none-match", "*"), ("range", "bytes=0-1")],
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/docs/?locale=zh&next=%2Fguide&next=2"
+        );
+        assert!(response.body().is_empty());
+    }
+    for uri in ["/docs/", "/docs/index.html", "/sample.txt"] {
+        let response = site.request("GET", uri, &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::LOCATION));
+    }
+    let absolute = site
+        .request("GET", "https://portal.example/docs?next=//example.org", &[])
+        .await;
+    assert_eq!(
+        absolute.headers()[header::LOCATION],
+        "/docs/?next=//example.org"
+    );
+}
+
+#[tokio::test]
+async fn only_resolved_indexes_on_prefix_routes_get_a_directory_redirect() {
+    let mut site = Site::new();
+    let dir = site.root.path().join("portal");
+    fs::create_dir(dir.join("empty")).unwrap();
+    symlink("docs", dir.join("alias")).unwrap();
+    for path in ["/empty", "/alias", "/missing.js", "/sample.txt/"] {
+        let response = site.request("GET", path, &[]).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        assert!(!response.headers().contains_key(header::LOCATION));
+    }
+    site.route.spa = true;
+    let html = [("accept", "text/html")];
+    let fallback = site.request("GET", "/empty", &html).await;
+    assert_eq!(fallback.body().as_ref(), b"home");
+    assert!(!fallback.headers().contains_key(header::LOCATION));
+    // An exact route would no longer match after adding a slash.
+    site.route.path_prefix = "/docs".into();
+    site.route.exact_path = true;
+    let exact = site.request("GET", "/docs", &html).await;
+    assert_eq!(exact.body().as_ref(), b"guide");
+    assert!(!exact.headers().contains_key(header::LOCATION));
+}
+
+#[tokio::test]
 async fn spa_fallback_requires_opt_in_html_navigation_and_extensionless_path() {
     let mut site = Site::new();
     let html = [("accept", "text/html")];

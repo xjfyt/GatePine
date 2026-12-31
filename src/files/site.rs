@@ -15,6 +15,7 @@ const READ: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NOCTTY);
+pub(super) const MAX_RELATIVE_PATH: usize = 4096;
 
 fn component(name: &str) -> bool {
     !name.is_empty()
@@ -41,12 +42,14 @@ pub(super) struct Asset {
     pub meta: Metadata,
     pub coding: &'static str,
     pub mime: &'static str,
+    pub directory_index: bool,
 }
 
 struct Entry {
     parent: File,
     name: String,
     file: File,
+    directory_index: bool,
 }
 
 fn lookup(base: &File, names: &[String], directory: bool) -> io::Result<Entry> {
@@ -65,7 +68,8 @@ fn lookup(base: &File, names: &[String], directory: bool) -> io::Result<Entry> {
     }
     let mut file = File::from(openat(&parent, last, READ, Mode::empty())?);
     let mut name = last;
-    if file.metadata()?.is_dir() {
+    let is_dir = file.metadata()?.is_dir();
+    if is_dir {
         parent = file;
         name = "index.html";
         file = openat(&parent, name, READ, Mode::empty())?.into();
@@ -76,6 +80,7 @@ fn lookup(base: &File, names: &[String], directory: bool) -> io::Result<Entry> {
         parent,
         name: name.to_owned(),
         file,
+        directory_index: names.is_empty() || is_dir,
     })
 }
 
@@ -106,7 +111,7 @@ pub(super) fn resolve(
     spa: bool,
 ) -> Result<Asset, StatusCode> {
     let path = uri.strip_prefix('/').ok_or(StatusCode::BAD_REQUEST)?;
-    if path.len() > 4096 || path.starts_with('/') {
+    if path.len() > MAX_RELATIVE_PATH || path.starts_with('/') {
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut names = Vec::new();
@@ -127,7 +132,11 @@ pub(super) fn resolve(
                 && navigation(headers)
                 && names.last().is_some_and(|name| !name.contains('.')) =>
         {
-            lookup(&base, &[], false).map_err(failure)?
+            // The SPA entry point belongs to the site root, not the requested path.
+            Entry {
+                directory_index: false,
+                ..lookup(&base, &[], false).map_err(failure)?
+            }
         }
         other => other.map_err(failure)?,
     };
@@ -142,6 +151,7 @@ pub(super) fn resolve(
                 meta: original,
                 coding,
                 mime,
+                directory_index: entry.directory_index,
             });
         }
         let suffix = if coding == "br" { ".br" } else { ".gz" };
@@ -156,6 +166,7 @@ pub(super) fn resolve(
                     meta,
                     coding,
                     mime,
+                    directory_index: entry.directory_index,
                 });
             }
         }

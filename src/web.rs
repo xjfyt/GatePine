@@ -473,7 +473,12 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
                 req.headers_mut().insert(HOST, h);
             }
             if let Some(uri) = rewritten {
-                *req.uri_mut() = uri;
+                let original = std::mem::replace(req.uri_mut(), uri);
+                if route.action == "static" {
+                    // A stripped mount point and its slash form both resolve to "/".
+                    req.extensions_mut()
+                        .insert(axum::extract::OriginalUri(original));
+                }
             }
             log.trace.reason = match route.action.as_str() {
                 "proxy" => "upstream",

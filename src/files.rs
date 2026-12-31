@@ -45,9 +45,35 @@ pub async fn serve(root: &Path, route: &Route, req: Request) -> Response {
     let root = root.to_owned();
     let mount = route.mount.clone();
     let spa = route.spa;
+    let exact = route.exact_path;
     // File opens, metadata, and seeks are blocking even when used from Tokio.
     let result = tokio::task::spawn_blocking(move || {
         let asset = site::resolve(&root, &mount, parts.uri.path(), &parts.headers, spa)?;
+        if asset.directory_index && !exact {
+            let external = parts
+                .extensions
+                .get::<axum::extract::OriginalUri>()
+                .map_or(&parts.uri, |original| &original.0);
+            if !external.path().ends_with('/') {
+                // After appending "/" the relative path will be as long as today's
+                // absolute path. Do not redirect to a path the lookup would reject.
+                if parts.uri.path().len() > site::MAX_RELATIVE_PATH {
+                    return Err(StatusCode::URI_TOO_LONG);
+                }
+                // Only emit an origin-relative location. Never copy a URI authority or Host.
+                let mut location = format!("{}/", external.path());
+                crate::routing::normalize_path(&location).map_err(|_| StatusCode::BAD_REQUEST)?;
+                if let Some(query) = external.query() {
+                    location.push('?');
+                    location.push_str(query);
+                }
+                let value = header::HeaderValue::from_str(&location)
+                    .map_err(|_| StatusCode::BAD_REQUEST)?;
+                return Ok(
+                    (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, value)]).into_response(),
+                );
+            }
+        }
         transfer::respond(asset, &parts.headers, head, slot)
     })
     .await;
