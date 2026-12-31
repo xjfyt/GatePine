@@ -140,8 +140,14 @@ impl HttpBody for Measured {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
-        let ended =
-            frame.is_ready() && (matches!(frame, Poll::Ready(None)) || self.body.is_end_stream());
+        // The writer can finish on a trailer without asking for another frame.
+        // Incoming may still have an unknown size for chunked responses.
+        let ended = match &frame {
+            Poll::Pending => false,
+            Poll::Ready(None) => true,
+            Poll::Ready(Some(Ok(f))) if f.is_trailers() => true,
+            Poll::Ready(_) => self.body.is_end_stream(),
+        };
         if ended && let Some(log) = &mut self.access {
             log.incomplete = false;
         }
@@ -171,7 +177,6 @@ impl HttpBody for Measured {
                     && let Some(log) = &mut self.access
                     && let Some(code) = &mut log.trace.grpc_status
                 {
-                    log.incomplete = false;
                     *code = if *code == GrpcStatus::MISSING {
                         grpc::status(trailers, true)
                     } else {

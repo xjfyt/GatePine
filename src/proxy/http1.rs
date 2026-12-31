@@ -187,6 +187,7 @@ impl Pool {
             return Ok(response.map(|body| {
                 Body::new(Download {
                     body,
+                    complete: false,
                     socket: Some(socket),
                     pool: Arc::downgrade(self),
                 })
@@ -218,6 +219,9 @@ impl Pool {
 
 struct Download {
     body: Incoming,
+    // A chunked Incoming can still have an unknown length after the terminal
+    // frame. Only a parsed trailer or clean end proves this download finished.
+    complete: bool,
     socket: Option<Socket>,
     // Eviction or a DNS cutover must release unrelated idle sockets even
     // when this response remains open for hours. The stream owns its socket.
@@ -228,7 +232,7 @@ impl Drop for Download {
     fn drop(&mut self) {
         // Hyper need not poll again after it receives the last declared byte.
         // An incomplete body, in contrast, must never reenter the idle pool.
-        if self.body.is_end_stream()
+        if self.is_end_stream()
             && let Some(socket) = self.socket.take()
             && let Some(pool) = self.pool.upgrade()
         {
@@ -240,7 +244,7 @@ impl HttpBody for Download {
     type Data = Bytes;
     type Error = hyper::Error;
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.complete || self.body.is_end_stream()
     }
     fn size_hint(&self) -> SizeHint {
         self.body.size_hint()
@@ -249,6 +253,9 @@ impl HttpBody for Download {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if self.complete {
+            return Poll::Ready(None);
+        }
         let mut frame = Pin::new(&mut self.body).poll_frame(cx);
         if frame.is_pending()
             && let Some(socket) = self.socket.as_mut()
@@ -260,8 +267,12 @@ impl HttpBody for Download {
             // terminal error on Hyper's body channel, even after an EOF.
             frame = Pin::new(&mut self.body).poll_frame(cx);
         }
-        if matches!(frame, Poll::Ready(Some(Err(_)))) {
-            self.socket = None;
+        match &frame {
+            Poll::Ready(Some(Err(_))) => self.socket = None,
+            Poll::Ready(None) => self.complete = true,
+            // A downstream HTTP/1 writer may stop polling after trailers.
+            Poll::Ready(Some(Ok(last))) if last.is_trailers() => self.complete = true,
+            _ => {}
         }
         frame
     }
@@ -448,3 +459,6 @@ mod tests {
         assert!(pool.idle().is_empty());
     }
 }
+
+#[cfg(test)]
+mod chunk_tests;

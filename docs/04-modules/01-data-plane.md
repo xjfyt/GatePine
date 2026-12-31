@@ -10,6 +10,7 @@
 > - `src/policy.rs` — IP、速率、请求体、跨域、凭据与头处理
 > - `src/tls.rs` — 证书索引与 HTTPS 终止
 > - `src/proxy.rs`、`src/proxy/client.rs`、`src/proxy/headers.rs` — 上游协议、主机选择、转发与重试
+> - `src/proxy/http1.rs`、`src/proxy/http1/chunk_tests.rs`、`tests/test_http1_chunks.py` — 明文 HTTP/1 连接回收和分块传输回归
 > - `src/pool.rs` — 节点选择、解析与健康状态
 > - `src/files.rs` — 站点文件、导航回退与条件请求
 > - `src/stream.rs`、`src/metrics/writer.rs`、`src/proxy/websocket.rs` — TCP、TLS 透传、UDP 会话与升级后的隧道写入
@@ -17,7 +18,7 @@
 > - `src/metrics.rs`、`src/metrics/targets.rs`、`src/web/grpc.rs`、`src/llm.rs` — 分钟、会话、RPC、接口与可选推理统计
 >
 > **维护提示** — 修改选路顺序、协议适配、策略、回源、缓冲或超时后复核
-> **最后验证** — 2027-01-01（macOS ARM64 源码核对及本地回环验证，涵盖来源热更新、调用方授权、并发隔离、上游空闲超时、四层与 WebSocket 计量和原生 gRPC 终态。回源 Host 模式按接口设计静态核对。本文未做跨平台实流验收）
+> **最后验证** — 2027-01-01（macOS ARM64、Linux x86_64 和 Linux ARM64 本地回环核对分块响应、取消和尾部计量。回源 Host 另在 Linux x86_64 与 macOS ARM64 上验证。此前已核对来源热更新、调用方授权、并发隔离、上游空闲超时、四层与 WebSocket 计量和原生 gRPC 终态）
 
 ## 一、先确定协议边界
 
@@ -129,6 +130,12 @@ curl --noproxy '*' --resolve demo.example.com:8080:127.0.0.1 -i -X OPTIONS \
 上游池键区分事件循环、网络目标、校验名称、HTTP 主机、明文 HTTP/2 和 WebSocket。每个线程保留最近四个池的弱引用，命中时仍检查完整键，至多一秒后重新查表。弱引用不会延长空闲连接的寿命。所有工作线程合计默认最多缓存 256 个池，`GATEPINE_POOL_KEYS` 可设置为 1 至 1024。每个普通池默认保留至多 32 个基础空闲连接，明文 HTTP/1.1 在繁忙时还可从全实例共享的 256 个额外名额中借用至多 32 个，可用环境变量 `GATEPINE_POOL_IDLE` 设置为 1 到 256。h2c 和 WebSocket 的池只保留 1 个空闲连接，空闲回收时间为 30 秒。
 
 普通明文 HTTP/1.1 的非升级请求在当前任务内驱动上游到响应头。正文尚未消费完时继续按帧返回，消费方离开会取消还在等待数据的上游任务。空闲池在取用前检查连接是否仍可用。请求选择节点时保留对应版本的节点状态，响应到达后直接更新原节点。若发布替换了同名上游，旧请求的迟到失败不会摘除新节点。
+
+无请求正文的下载可以在同一任务里推进上游。判断分块传输结束时遵循 [HTTP/1.1 分块规则](https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1) 和 [Body 接口约定](https://docs.rs/http-body/latest/http_body/trait.Body.html#method.is_end_stream)。分块长度未知时，底层正文的结束提示可能一直为假。解码器给出正常结束或完整尾部字段后，连接仍须通过可用性、连接池存活和空闲额度检查才能复用。收到一个 SSE 事件或业务结束标志不会提早归还连接。取消、超时、截断和格式错误均不得将未结束的连接交给下一请求。
+
+计量层收到完整尾部字段即记录正文结束，包括没有 DATA 的应答。gRPC 的业务状态仍单独解析。该判断只表示网关已把正文交给 HTTP 层，不能证明客户端已收到全部字节。回归时用同一上游的 TCP 接入序号判断复用，同时核对访问记录和在途名额。比较命令为 `python3 -B tests/test_http1_chunks.py --baseline /path/to/old --candidate /path/to/new`。此项只衡量重复建连和终态，不计入吞吐达标比例。
+
+将 `--repeats` 设为 128，单线程、一个空闲名额、无重试。在 Linux x86_64 和 ARM64 的发布构建中，连续 128 次分块 GET 加首尾两个定长探针，修复前共使用 129 条上游连接，修复后均为 1 条。另测 GET 和带正文的 POST，正常尾部和纯尾部均记为 200，提前取消记为 499，坏块和截断记为 502，静默超时记为 504。POST 使用单独的双工驱动，正常结束后不承诺下一个请求一定取到同一连接。
 
 ### 2、重试与长流
 
