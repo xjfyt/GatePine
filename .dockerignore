@@ -6,6 +6,12 @@
 !LICENSE
 !src/
 !src/**
+!plugins/
+plugins/**
+!plugins/wire/
+!plugins/wire/Cargo.toml
+!plugins/wire/src/
+!plugins/wire/src/*.rs
 !web/
 web/**
 !web/src/

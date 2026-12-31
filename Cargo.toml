@@ -15,6 +15,7 @@ axum = { version = "0.8", features = ["http2"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
+gatepine-plugin-wire = { path = "plugins/wire" }
 hex = "0.4"
 http = "1"
 http-body = "1"

@@ -10,6 +10,7 @@ FROM rust:1.97-bookworm AS builder
 WORKDIR /app
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src/ src/
+COPY plugins/wire/ plugins/wire/
 COPY --from=console /console/dist/ web/dist/
 # Recompile the app to take the current console, even when CI restores file mtimes.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
