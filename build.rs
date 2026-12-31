@@ -17,9 +17,10 @@ fn collect(root: &Path, dir: &Path, output: &mut String) -> io::Result<()> {
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let filename = fs::canonicalize(&path)?;
+        // Cargo may reuse OUT_DIR for a checkout at another location. Resolve
+        // the asset in the package being compiled, never in the previous tree.
         output.push_str(&format!(
-            "{name:?} => Some(include_bytes!({filename:?})),\n"
+            "{name:?} => Some(include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/web/dist/\", {name:?}))),\n"
         ));
     }
     Ok(())

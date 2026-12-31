@@ -80,6 +80,8 @@ services:
 
 ## 四、镜像与自动检查
 
+同一 Cargo 缓存可供不同工作目录顺序使用。构建脚本生成的资源表只记录控制台内的相对文件名，Rust 在编译当前包时从当前 `web/dist` 读取文件。替换不同版本的前端产物后仍需确保构建脚本重新扫描文件列表。Docker 构建会显式刷新 `build.rs` 的时间戳。并行构建不同源码时请分别设置 `CARGO_TARGET_DIR`。
+
 镜像构建先用 Node.js 24 执行 `npm ci` 和 `npm run build`，再用 Rust 1.97 按 `Cargo.lock` 编译，嵌入 `web/dist`。运行阶段基于 Debian Bookworm Slim，仅复制网关二进制、许可证与 CA 证书包。开发工具链和仓库工作数据不进入运行镜像。可以独立在仓库根目录构建本地标签。
 
 ```bash
