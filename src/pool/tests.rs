@@ -5,6 +5,7 @@ fn spec() -> Service {
         port,
         weight,
         backup,
+        drain: false,
         host: "127.0.0.1".into(),
     };
     Service {
@@ -99,14 +100,15 @@ fn stale_report_cannot_remove_new_endpoint_and_unreferenced_states_are_removed()
         services: vec![new.clone()],
         ..Default::default()
     };
-    assert_eq!(pool.health(&cfg)[0]["healthy"], true);
+    let index = crate::index::Index::published(&cfg, &pool);
+    assert_eq!(pool.health(&cfg, &index)[0]["healthy"], true);
     for _ in 0..3 {
         pool.existing(&new).unwrap().record(ep, false, false);
     }
-    assert_eq!(pool.health(&cfg)[0]["healthy"], false);
+    assert_eq!(pool.health(&cfg, &index)[0]["healthy"], false);
     pool.select(&old);
     pool.reconcile(&cfg);
-    assert_eq!(pool.health(&cfg)[0]["healthy"], false);
+    assert_eq!(pool.health(&cfg, &index)[0]["healthy"], false);
     pool.reconcile(&Config::default());
     assert!(pool.existing(&new).is_none());
 }
@@ -367,4 +369,123 @@ fn indexed_upstream_keeps_only_compatible_scheduler_generations() {
     assert!(!Arc::ptr_eq(initial.group.unwrap(), current.group.unwrap()));
     assert_eq!(initial.select(&pool).unwrap().endpoint().port, 1);
     assert_eq!(current.select(&pool).unwrap().endpoint().port, 88);
+}
+
+#[test]
+fn maintenance_survives_reordering_and_blocks_old_snapshot_retries() {
+    let pool = Pool::new();
+    let mut service = spec();
+    service.retries = 1;
+    let original = Config {
+        services: vec![service.clone()],
+        ..Default::default()
+    };
+    pool.reconcile(&original);
+    let index = crate::index::Index::published(&original, &pool);
+    let pending = pool.select(&service).unwrap();
+    assert_eq!(pending.endpoint().port, 1);
+    let (pending, active) = pending.start().unwrap();
+    let stale = pool.select(&service).unwrap();
+    assert_eq!(stale.endpoint().port, 1);
+    service.endpoints[0].drain = true;
+    service.endpoints[1].drain = true;
+    service.endpoints.swap(2, 0);
+    let updated = Config {
+        services: vec![service.clone()],
+        ..Default::default()
+    };
+    pool.reconcile(&updated);
+    assert_eq!(stale.start().unwrap().0.endpoint().port, 3);
+    assert_eq!(pending.after_failure().unwrap().endpoint().port, 3);
+    assert_eq!(pool.select(&service).unwrap().endpoint().port, 3);
+    let current = crate::index::Index::published(&updated, &pool);
+    let row = &pool.health(&updated, &current)[2];
+    assert_eq!(row["endpoint"], "127.0.0.1:1");
+    assert_eq!(row["drain"], true);
+    assert_eq!(row["healthy"], true);
+    assert_eq!(row["inFlight"], 1);
+    assert_eq!(pool.health(&original, &index)[0]["inFlight"], 1);
+    drop(active);
+    assert_eq!(pool.health(&updated, &current)[2]["inFlight"], 0);
+}
+
+#[test]
+fn maintenance_does_not_clear_health_or_block_recovery_probes() {
+    let pool = Pool::new();
+    let mut service = spec();
+    service.endpoints.truncate(1);
+    service.health_path = "/check".into();
+    let publish = |s: &Service| {
+        pool.reconcile(&Config {
+            services: vec![s.clone()],
+            ..Default::default()
+        });
+        pool.existing(s).unwrap()
+    };
+    let initial = publish(&service);
+    for _ in 0..3 {
+        initial.record(&service.endpoints[0], true, false);
+    }
+    service.endpoints[0].drain = true;
+    let maintained = publish(&service);
+    assert!(pool.select(&service).is_none());
+    maintained.record(&service.endpoints[0], true, true);
+    service.endpoints[0].drain = false;
+    let restored = publish(&service);
+    assert!(pool.select(&service).is_none());
+    restored.record(&service.endpoints[0], true, true);
+    assert!(pool.select(&service).is_some());
+    service.endpoints[0].drain = true;
+    let paused = publish(&service);
+    paused.record(&service.endpoints[0], true, true);
+    assert!(pool.select(&service).is_none());
+    assert!(Pool::select_group(restored).is_none());
+    assert!(paused.choose_index(Instant::now(), &[]).is_none());
+}
+
+#[test]
+fn changed_probe_authority_requires_fresh_health_but_keeps_live_count() {
+    let pool = Pool::new();
+    let mut cfg = Config {
+        services: vec![spec()],
+        ..Default::default()
+    };
+    cfg.services[0].health_path = "/ready".into();
+    pool.reconcile(&cfg);
+    let (_, pending) = pool.select(&cfg.services[0]).unwrap().start().unwrap();
+    let original = pool.existing(&cfg.services[0]).unwrap();
+    for _ in 0..3 {
+        original.record_node(0, true, false);
+    }
+    cfg.services[0].health_host = "new.example.org".into();
+    pool.reconcile(&cfg);
+    let current = pool.existing(&cfg.services[0]).unwrap();
+    assert!(!Arc::ptr_eq(&original, &current));
+    assert_eq!(current.activity[0].count(), 1);
+    assert!(current.states()[0].down_since.is_none());
+    pool.reconcile(&Config::default());
+    pool.reconcile(&cfg);
+    let fresh = pool.existing(&cfg.services[0]).unwrap();
+    assert_eq!(fresh.activity[0].count(), 0);
+    drop(pending);
+    assert_eq!(fresh.activity[0].count(), 0);
+    assert_eq!(current.activity[0].count(), 0);
+}
+
+#[test]
+fn attempt_budget_caps_every_retry_and_never_refreshes_total() {
+    let mut service = spec();
+    let mut default = AttemptBudget::new(&service);
+    assert_eq!(default.deadline(), default.total);
+    assert!(default.advance_at(default.total - Duration::from_secs(1)));
+    assert_eq!(default.deadline(), default.total);
+    service.timeout_ms = 5000;
+    service.attempt_timeout_ms = 2000;
+    let mut budget = AttemptBudget::new(&service);
+    let start = budget.total - Duration::from_secs(5);
+    for end in [2, 4, 5] {
+        assert_eq!(budget.deadline(), start + Duration::from_secs(end));
+        assert_eq!(budget.advance_at(budget.deadline()), end < 5);
+    }
+    assert!(!budget.advance_at(start + Duration::from_secs(8)));
 }

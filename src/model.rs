@@ -78,6 +78,8 @@ pub struct Service {
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Endpoint {
+    #[serde(skip_serializing_if = "is_zero")]
+    pub drain: bool,
     pub host: String,
     pub port: u16,
     pub weight: u16,

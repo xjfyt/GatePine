@@ -4,6 +4,7 @@
 use crate::{
     index::Index,
     model::{Config, Listener, Route, Service},
+    pool::{AttemptBudget, NodeFlight},
     routing,
     runtime::Runtime,
 };
@@ -25,6 +26,7 @@ struct Session {
     upstream: String,
     bytes_in: u64,
     bytes_out: u64,
+    _node: Option<NodeFlight>,
 }
 
 impl Session {
@@ -76,32 +78,29 @@ impl Session {
         dial: impl Fn(Vec<SocketAddr>) -> F,
     ) -> Result<(T, Duration), u16> {
         let snapshot = rt.snapshot();
-        let config = snapshot.config.clone();
-        let (route, service) = self.target(&config, &snapshot.index, listener, host, peer)?;
-        drop(snapshot);
+        let config = &snapshot.config;
+        let (route, service) = self.target(config, &snapshot.index, listener, host, peer)?;
         let idle = match route.idle_seconds {
             0 if listener.protocol == "udp" => 30,
             0 => 300,
             n => n,
         };
-        let budget = Duration::from_millis(match service.timeout_ms {
-            0 => 30_000,
-            n => n,
-        });
-        let start = Instant::now();
+        let mut budget = AttemptBudget::new(service);
+        let mut selected = snapshot
+            .index
+            .upstream(config, &service.id)
+            .and_then(|(backend, _)| backend.select(&rt.pool));
+        drop(snapshot);
         let mut status = 503;
-        let mut selected = rt.pool.select(service);
         while let Some(selection) = selected {
+            let (selection, node) = selection.start().ok_or(503u16)?;
             let endpoint = selection.endpoint();
             self.upstream = if endpoint.host.contains(':') {
                 format!("[{}]:{}", endpoint.host, endpoint.port)
             } else {
                 format!("{}:{}", endpoint.host, endpoint.port)
             };
-            let Some(remaining) = budget.checked_sub(start.elapsed()) else {
-                return Err(504);
-            };
-            let connected = timeout(remaining, async {
+            let connected = tokio::time::timeout_at(budget.deadline(), async {
                 let addrs = rt.pool.resolve(endpoint).await?;
                 dial(addrs).await
             })
@@ -109,17 +108,17 @@ impl Session {
             match connected {
                 Ok(Ok(socket)) => {
                     selection.report(true);
+                    self._node = Some(node);
                     return Ok((socket, Duration::from_secs(idle)));
                 }
-                Ok(Err(_)) => {
-                    status = 502;
-                    selected = selection.after_failure();
-                }
-                Err(_) => {
-                    selection.report(false);
-                    return Err(504);
-                }
+                Ok(Err(_)) => status = 502,
+                Err(_) => status = 504,
             }
+            if selection.can_retry() && !budget.advance() {
+                selection.report(false);
+                return Err(504);
+            }
+            selected = selection.after_failure();
         }
         Err(status)
     }

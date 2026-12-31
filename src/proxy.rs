@@ -10,7 +10,7 @@ mod tests;
 
 use crate::{
     model::{Endpoint, Service},
-    pool::{Flight, Pool},
+    pool::{AttemptBudget, NodeFlight, Pool},
 };
 use anyhow::ensure;
 use axum::{
@@ -23,8 +23,10 @@ pub use client::Client;
 pub(crate) use guarded::{IdleTimeout, is_idle_timeout};
 use hyper::body::Body as _;
 use hyper_util::rt::TokioIo;
-use std::{net::SocketAddr, time::Duration};
-use tokio::time::{Instant, timeout_at};
+use std::net::SocketAddr;
+#[cfg(test)]
+use std::time::Duration;
+use tokio::time::timeout_at;
 use tokio_util::sync::CancellationToken;
 
 /// Local gateway failure. A genuine upstream 503 has no such extension.
@@ -67,7 +69,7 @@ async fn exchange(
     mut req: Request,
     peer: SocketAddr,
     secure: bool,
-    flight: &mut Option<Flight>,
+    flight: &mut Option<guarded::Slots>,
 ) -> anyhow::Result<Response> {
     ensure!(req.method() != Method::CONNECT, "不支持 CONNECT");
     let version = req.version();
@@ -154,9 +156,25 @@ pub async fn forward(
     pool: &Pool,
     shutdown: &CancellationToken,
     backend: crate::pool::Backend<'_>,
+    req: Request,
+    peer: SocketAddr,
+    secure: bool,
+) -> (Response, String) {
+    forward_tracked(client, pool, shutdown, backend, req, peer, secure, None).await
+}
+
+/// The normal HTTP path can store node ownership in its existing access
+/// guard. Protocol converters instead keep it on the provider response body.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forward_tracked(
+    client: &Client,
+    pool: &Pool,
+    shutdown: &CancellationToken,
+    backend: crate::pool::Backend<'_>,
     mut req: Request,
     peer: SocketAddr,
     secure: bool,
+    active: Option<&mut Option<NodeFlight>>,
 ) -> (Response, String) {
     let service = backend.service;
     if req.method() == Method::CONNECT {
@@ -174,18 +192,18 @@ pub async fn forward(
             "service_busy",
         );
     };
-    let budget = match service.timeout_ms {
-        0 => 30_000,
-        ms => ms.min(86_400_000),
-    };
-    let deadline = Instant::now() + Duration::from_millis(budget);
+    let mut budget = AttemptBudget::new(service);
     let mut target = crate::metrics::buffers::label();
     let mut selected = backend.select(pool);
     loop {
-        let Some(selection) = selected else {
+        let Some((selection, node)) = selected.and_then(crate::pool::Selection::start) else {
             crate::web::grpc::on_rejection(&mut req).await;
             return failure(StatusCode::SERVICE_UNAVAILABLE, target, "no_healthy");
         };
+        let mut slots = Some(guarded::Slots {
+            service: flight,
+            node: Some(node),
+        });
         let endpoint = selection.endpoint();
         client::record_target(endpoint, &mut target);
         let next = if selection.can_retry() {
@@ -194,35 +212,29 @@ pub async fn forward(
             None
         };
         let request = exchange(
-            client,
-            shutdown,
-            service,
-            endpoint,
-            req,
-            peer,
-            secure,
-            &mut flight,
+            client, shutdown, service, endpoint, req, peer, secure, &mut slots,
         );
         let result = tokio::select! {
             biased;
             ()=shutdown.cancelled()=>return failure(StatusCode::SERVICE_UNAVAILABLE,target, "shutdown"),
-            result=timeout_at(deadline,request)=>result,
+            result=timeout_at(budget.deadline(),request)=>result,
         };
-        match result {
-            Ok(Ok(response)) => {
+        let (status, reason) = match result {
+            Ok(Ok(mut response)) => {
                 selection.report(!response.status().is_server_error());
-                let response = match flight {
-                    Some(slot) if !response.body().is_end_stream() => {
-                        guarded::wrap(response, slot, service.response_idle_ms)
+                if let Some(mut slots) = slots
+                    && !response.body().is_end_stream()
+                {
+                    if let Some(active) = active {
+                        *active = slots.node.take();
                     }
-                    _ => response,
-                };
+                    if slots.service.is_some() || slots.node.is_some() {
+                        response = guarded::wrap(response, slots, service.response_idle_ms);
+                    }
+                }
                 return (response, target);
             }
-            Err(_) => {
-                selection.report(false);
-                return failure(StatusCode::GATEWAY_TIMEOUT, target, "upstream_timeout");
-            }
+            Err(_) => (StatusCode::GATEWAY_TIMEOUT, "upstream_timeout"),
             Ok(Err(err)) => {
                 if err
                     .chain()
@@ -236,13 +248,25 @@ pub async fn forward(
                 }) {
                     return failure(StatusCode::BAD_REQUEST, target, "invalid_request");
                 }
-                let Some(retry) = next else {
-                    selection.report(false);
-                    return failure(StatusCode::BAD_GATEWAY, target, "upstream_error");
-                };
-                selected = selection.after_failure();
-                req = retry;
+                (StatusCode::BAD_GATEWAY, "upstream_error")
             }
+        };
+        let Some(retry) = next else {
+            selection.report(false);
+            return failure(status, target, reason);
+        };
+        if !budget.advance() {
+            selection.report(false);
+            return failure(StatusCode::GATEWAY_TIMEOUT, target, "upstream_timeout");
         }
+        // Keep the service admission but release this particular node before
+        // selecting a different one. A timeout never converts into a replay
+        // for an unsafe method, or once response headers have arrived.
+        flight = slots.and_then(|slots| slots.service);
+        selected = selection.after_failure();
+        if selected.is_none() && status == StatusCode::GATEWAY_TIMEOUT {
+            return failure(status, target, reason);
+        }
+        req = retry;
     }
 }

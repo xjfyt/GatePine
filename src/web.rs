@@ -66,6 +66,7 @@ struct Access {
     service: String,
     llm: Option<Box<crate::llm::Tracker>>,
     ai: Option<Box<crate::ai::stats::Lease>>,
+    _node: Option<crate::pool::NodeFlight>,
     incomplete: bool,
     upstream: String,
     status: u16,
@@ -261,6 +262,7 @@ async fn process(conn: &Connection, req: Request) -> Response<Measured> {
         service: String::new(),
         llm: None,
         ai: None,
+        _node: None,
         incomplete: true,
         upstream: String::new(),
         status: 499,
@@ -493,7 +495,7 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
                     };
                     let service = backend.service;
                     let observation = service.llm.then(|| rt.llm.clone());
-                    let (res, target) = proxy::forward(
+                    let (res, target) = proxy::forward_tracked(
                         &rt.client,
                         &rt.pool,
                         &conn.shutdown,
@@ -501,6 +503,7 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
                         req,
                         peer,
                         l.protocol == "https",
+                        Some(&mut log._node),
                     )
                     .await;
                     if let Some(registry) = observation {

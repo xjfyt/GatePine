@@ -19,7 +19,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -36,6 +36,92 @@ pub struct Pool {
     changed: tokio::sync::Notify,
 }
 
+/// New attempts never push the total deadline forward, even after a failure
+/// that happened well before the per-attempt timeout.
+pub(crate) struct AttemptBudget {
+    limit: Duration,
+    total: tokio::time::Instant,
+    current: tokio::time::Instant,
+}
+
+impl AttemptBudget {
+    pub(crate) fn new(service: &Service) -> Self {
+        let now = tokio::time::Instant::now();
+        let total = match service.timeout_ms {
+            0 => 30_000,
+            ms => ms.min(3_600_000),
+        };
+        let limit = Duration::from_millis(match service.attempt_timeout_ms {
+            0 => total,
+            ms => ms.min(total),
+        });
+        Self {
+            limit,
+            total: now + Duration::from_millis(total),
+            current: now + limit,
+        }
+    }
+
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        self.current
+    }
+
+    pub(crate) fn advance(&mut self) -> bool {
+        self.advance_at(tokio::time::Instant::now())
+    }
+
+    fn advance_at(&mut self, now: tokio::time::Instant) -> bool {
+        if now >= self.total {
+            return false;
+        }
+        self.current = self.total.min(now + self.limit);
+        true
+    }
+}
+
+// The high bit and count share one modification order. Once maintenance starts,
+// no stale selector can claim a new attempt after an operator observes zero.
+const DRAIN: usize = 1 << (usize::BITS - 1);
+
+#[derive(Default)]
+struct Activity {
+    packed: AtomicUsize,
+}
+
+impl Activity {
+    fn set_drain(&self, drain: bool) {
+        if drain {
+            self.packed.fetch_or(DRAIN, Ordering::Relaxed);
+        } else {
+            self.packed.fetch_and(!DRAIN, Ordering::Relaxed);
+        }
+    }
+    fn draining(&self) -> bool {
+        self.packed.load(Ordering::Relaxed) & DRAIN != 0
+    }
+    fn count(&self) -> usize {
+        self.packed.load(Ordering::Relaxed) & !DRAIN
+    }
+    fn acquire(self: &Arc<Self>) -> Option<NodeFlight> {
+        self.packed
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                if n < DRAIN - 1 { Some(n + 1) } else { None }
+            })
+            .ok()?;
+        Some(NodeFlight(self.clone()))
+    }
+}
+
+/// Only the activity counter follows a long-lived stream. Old service specs,
+/// scheduler generations and route tables can all be dropped independently.
+pub(crate) struct NodeFlight(Arc<Activity>);
+
+impl Drop for NodeFlight {
+    fn drop(&mut self) {
+        self.0.packed.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Keep all attempts on the same service generation. Validation bounds a service
 /// to 256 endpoints and five retries, so the history fits inline with no allocation.
 pub struct Selection {
@@ -47,6 +133,23 @@ pub struct Selection {
 impl Selection {
     pub fn endpoint(&self) -> &Endpoint {
         &self.group.spec.endpoints[usize::from(self.node)]
+    }
+    pub(crate) fn start(mut self) -> Option<(Self, NodeFlight)> {
+        // A publication can begin draining the chosen node between the draw
+        // and admission. Redraw within this generation, without charging a
+        // failed attempt to a node that was never contacted.
+        for _ in 0..self.group.activity.len() {
+            if let Some(flight) = self.group.activity[usize::from(self.node)].acquire() {
+                return Some((self, flight));
+            }
+            let tried = &self.tried[..usize::from(self.retries_used)];
+            self.node = self
+                .group
+                .choose_index(Instant::now(), tried)?
+                .try_into()
+                .ok()?;
+        }
+        None
     }
     pub fn report(self, success: bool) {
         self.group
@@ -93,6 +196,7 @@ impl Backend<'_> {
 pub(crate) struct Group {
     spec: Service,
     nodes: Mutex<Vec<State>>,
+    activity: Vec<Arc<Activity>>,
     // With one choice there is no weight cursor. While healthy, successful
     // requests have no effect on the state. All transitions still take the
     // nodes lock, including the first failure and the last recovery probe.
@@ -136,10 +240,62 @@ impl State {
 
 impl Group {
     fn new(spec: &Service) -> Self {
+        Self::published(spec, None)
+    }
+
+    fn published(spec: &Service, previous: Option<&Self>) -> Self {
+        let mut nodes = vec![State::default(); spec.endpoints.len()];
+        let mut activity = Vec::with_capacity(spec.endpoints.len());
+        let previous = previous.filter(|p| p.spec.protocol == spec.protocol);
+        let identity = |node: &Endpoint| {
+            let host = node
+                .host
+                .parse::<std::net::IpAddr>()
+                .map(|addr| addr.to_string())
+                .unwrap_or_else(|_| node.host.to_ascii_lowercase());
+            (host, node.port)
+        };
+        let positions = previous.map(|p| {
+            p.spec
+                .endpoints
+                .iter()
+                .enumerate()
+                .map(|(i, peer)| (identity(peer), i))
+                .collect::<HashMap<_, _>>()
+        });
+        let previous_states = previous
+            .filter(|p| {
+                p.spec.health_path == spec.health_path
+                    && p.spec.health_host == spec.health_host
+                    && p.spec.server_name == spec.server_name
+                    && p.spec.preserve_host == spec.preserve_host
+            })
+            .map(|p| p.states().clone());
+        for (i, ep) in spec.endpoints.iter().enumerate() {
+            // Validation rejects duplicate host/port pairs. Match by identity
+            // rather than index so that reordering never swaps live counts.
+            let shared = previous
+                .and_then(|p| {
+                    let old = *positions.as_ref()?.get(&identity(ep))?;
+                    if let Some(states) = &previous_states {
+                        nodes[i] = states[old].clone();
+                        nodes[i].score = 0;
+                    }
+                    Some(p.activity[old].clone())
+                })
+                .unwrap_or_default();
+            shared.set_drain(ep.drain);
+            activity.push(shared);
+        }
+        let single_clean = nodes.len() == 1
+            && !spec.endpoints[0].drain
+            && nodes[0].failures == 0
+            && nodes[0].down_since.is_none();
         Self {
             spec: spec.clone(),
-            single_clean: AtomicBool::new(spec.endpoints.len() == 1),
-            nodes: Mutex::new(vec![State::default(); spec.endpoints.len()]),
+            single_clean: AtomicBool::new(single_clean),
+            nodes: Mutex::new(nodes),
+            activity,
         }
     }
 
@@ -154,6 +310,7 @@ impl Group {
             && self.spec.server_name == service.server_name
             && self.spec.preserve_host == service.preserve_host
             && self.spec.timeout_ms == service.timeout_ms
+            && self.spec.attempt_timeout_ms == service.attempt_timeout_ms
             && self.spec.retries == service.retries
     }
 
@@ -163,12 +320,15 @@ impl Group {
 
     fn choose_index(&self, now: Instant, tried: &[u8]) -> Option<usize> {
         if self.single_clean.load(Ordering::Acquire) {
-            return Some(0);
+            return (!self.activity[0].draining()).then_some(0);
         }
         let mut nodes = self.states();
         let active = !self.spec.health_path.is_empty();
         if let [only] = nodes.as_mut_slice() {
-            if !only.eligible(now, active) {
+            if self.spec.endpoints[0].drain
+                || self.activity[0].draining()
+                || !only.eligible(now, active)
+            {
                 return None;
             }
             if only.down_since.is_some() {
@@ -183,7 +343,11 @@ impl Group {
             let mut total = 0;
             for (index, (ep, state)) in self.spec.endpoints.iter().zip(nodes.iter_mut()).enumerate()
             {
-                if ep.backup != standby || !state.eligible(now, active) {
+                if ep.backup != standby
+                    || ep.drain
+                    || self.activity[index].draining()
+                    || !state.eligible(now, active)
+                {
                     continue;
                 }
                 // Only untried peers take part in this weighted draw. When the
@@ -234,7 +398,7 @@ impl Group {
         states[i].record(Instant::now(), probe, success);
         if let [node] = states.as_slice() {
             self.single_clean.store(
-                node.failures == 0 && node.down_since.is_none(),
+                !self.spec.endpoints[0].drain && node.failures == 0 && node.down_since.is_none(),
                 Ordering::Release,
             );
         }
@@ -269,9 +433,9 @@ impl Pool {
         for spec in &config.services {
             let group = match current.get(&spec.id) {
                 Some(group) if group.same_upstream(spec) => group.clone(),
-                _ => {
+                previous => {
                     changed = true;
-                    Arc::new(Group::new(spec))
+                    Arc::new(Group::published(spec, previous.map(Arc::as_ref)))
                 }
             };
             next.insert(spec.id.clone(), group);
@@ -297,6 +461,9 @@ impl Pool {
     fn select_group(group: Arc<Group>) -> Option<Selection> {
         // No clock read is needed for a healthy single-endpoint service.
         let node = if group.single_clean.load(Ordering::Acquire) {
+            if group.activity[0].draining() {
+                return None;
+            }
             0
         } else {
             group.choose_index(Instant::now(), &[])?.try_into().ok()?
@@ -309,11 +476,19 @@ impl Pool {
         })
     }
 
-    pub fn health(&self, config: &Config) -> Value {
+    pub fn health(&self, config: &Config, index: &crate::index::Index) -> Value {
         let mut result = Vec::new();
         for spec in &config.services {
-            let states = self.existing(spec).map(|g| g.states().clone());
+            // A concurrent publish can already have replaced the live map.
+            // Report the generation referenced by the sampled configuration.
+            let group = index
+                .upstream(config, &spec.id)
+                .and_then(|(backend, _)| backend.group.cloned())
+                .or_else(|| self.existing(spec));
+            let states = group.as_ref().map(|g| g.states().clone());
             for (i, endpoint) in spec.endpoints.iter().enumerate() {
+                let drain = endpoint.drain;
+                let in_flight = group.as_ref().map_or(0, |g| g.activity[i].count());
                 let endpoint = if endpoint.host.contains(':') && !endpoint.host.starts_with('[') {
                     format!("[{}]:{}", endpoint.host, endpoint.port)
                 } else {
@@ -322,7 +497,10 @@ impl Pool {
                 let healthy = states
                     .as_ref()
                     .is_none_or(|states| states[i].down_since.is_none());
-                result.push(json!({"service":spec.id,"endpoint":endpoint,"healthy":healthy}));
+                result.push(json!({
+                    "service":spec.id, "endpoint":endpoint, "healthy":healthy,
+                    "drain":drain, "inFlight":in_flight
+                }));
             }
         }
         Value::Array(result)

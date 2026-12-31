@@ -1,6 +1,6 @@
 //! Pull-driven idle deadlines. A downstream that stops pulling does not start a
 //! new wait interval. If the executor polls late, available data always wins.
-use super::Flight;
+use crate::pool::{Flight, NodeFlight};
 use axum::{
     body::{Body, Bytes},
     response::Response,
@@ -37,7 +37,12 @@ pub(crate) fn is_idle_timeout(error: &axum::Error) -> bool {
     }
 }
 
-pub(super) fn wrap(response: Response, slot: Flight, idle_ms: u64) -> Response {
+pub(super) struct Slots {
+    pub service: Option<Flight>,
+    pub node: Option<NodeFlight>,
+}
+
+pub(super) fn wrap(response: Response, slot: Slots, idle_ms: u64) -> Response {
     response.map(|body| {
         Body::new(Guarded {
             body,
@@ -51,7 +56,7 @@ pub(super) fn wrap(response: Response, slot: Flight, idle_ms: u64) -> Response {
 
 struct Guarded {
     body: Body,
-    slot: Option<Flight>,
+    slot: Option<Slots>,
     interval: Duration,
     timer: Option<Pin<Box<Sleep>>>,
     waiting: bool,
@@ -111,8 +116,10 @@ impl HttpBody for Guarded {
                 self.waiting = false;
             }
             _ if self.expired(cx) => {
-                if let Some(slot) = self.slot.take() {
-                    slot.idle_timeout();
+                if let Some(slot) = self.slot.take()
+                    && let Some(service) = slot.service
+                {
+                    service.idle_timeout();
                 }
                 // Do not return a half-consumed HTTP/1 socket to the idle pool.
                 self.body = Body::empty();
@@ -150,7 +157,15 @@ mod tests {
         };
         pool.reconcile(&cfg);
         let slot = pool.admit(&cfg.services[0]).unwrap().unwrap();
-        let body = wrap(Response::new(body), slot, idle_ms).into_body();
+        let body = wrap(
+            Response::new(body),
+            Slots {
+                service: Some(slot),
+                node: None,
+            },
+            idle_ms,
+        )
+        .into_body();
         (pool, cfg, body)
     }
 

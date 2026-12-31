@@ -140,9 +140,13 @@ async fn websocket_upgrade_bridges_both_directions_and_releases_on_disconnect() 
         assert_eq!(greeting, HI);
         browser.write_all(&OK).await.unwrap();
         ack.await.unwrap();
+        let index = crate::index::Index::published(&config, &pool);
         assert_eq!(pool.service_limits(&config)[0]["inFlight"], 1);
+        assert_eq!(pool.health(&config, &index)[0]["inFlight"], 1);
         drop(browser);
-        while pool.service_limits(&config)[0]["inFlight"] != 0 {
+        while pool.service_limits(&config)[0]["inFlight"] != 0
+            || pool.health(&config, &index)[0]["inFlight"] != 0
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         close.send(()).unwrap();
