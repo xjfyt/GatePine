@@ -5,7 +5,7 @@
 > - `src/auth.rs`、`src/auth/login.rs`、`src/auth/accounts.rs` — 登录、凭据及账号管理
 > - `src/auth/keys.rs`、`src/auth/usage.rs` — 访问密钥、授权范围和使用统计
 > - `src/oidc.rs`、`src/oidc/provider.rs`、`src/oidc/state.rs`、`src/auth/federation.rs` — OIDC 回调、短期凭据与本地账号绑定
-> - `src/model.rs`、`src/routing/simulation.rs` — 配置模型与路由试算
+> - `src/model.rs`、`src/affinity.rs`、`src/routing/simulation.rs` — 配置模型、稳定分组与路由试算
 > - `src/acl.rs`、`src/policy/validate.rs`、`src/policy/compiled.rs`、`src/policy/cors.rs`、`src/web.rs` — 服务访问限制、请求头与响应头、CORS 和灰度选路
 > - `src/acl/trusted.rs`、`src/policy/consumer.rs` — 来源解析、调用方身份与共享额度
 > - `src/pool/limits.rs`、`src/proxy/guarded.rs` — 服务回源并发和响应正文空闲限制
@@ -22,7 +22,7 @@
 > - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
 >
 > **维护提示** — 调整路径、权限、字段、默认值或错误处理时，连同同目录的 OpenAPI 定义和控制台调用方一起核对
-> **最后验证** — 2027-01-01，macOS arm64 通过 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误、四层会话、WebSocket、gRPC 及 Prometheus 文本与 JSON 指标。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
+> **最后验证** — 2027-01-01，macOS arm64 通过既有 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误、四层会话、WebSocket、gRPC 及 Prometheus 文本与 JSON 指标。新增 `affinity` 按代码静态核对。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
 
 ## 一、确认管理入口
 
@@ -165,6 +165,15 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 - `canaryServiceId` 必须与主服务不同，`canaryPercent` 为 1 至 100 的整数。关闭时同时省略两项，或分别设为空字符串和 0。
 - 主服务来源限制始终生效，即使比例为 100%。选中灰度时还要通过灰度服务的来源限制。拒绝时返回 `403`，不会改投另一服务。重试仅限本次选定服务内部的节点。
 - `POST /simulate` 不进行随机抽样。命中该路由时，`target` 固定为 `app`，另返回 `canaryServiceId=trial` 和 `canaryPercent=10`。未启用灰度时省略这两项。用近期日志核对每次请求选中的服务，不能用短时间内的样本数推断配置比例。
+
+只对 HTTP(S) 代理可选配 `routes[].affinity`。省略或传 `null` 时关闭，读取配置时省略该项。启用后，`source` 必填，`sticky` 省略时按 `false` 处理，读取配置时显式返回。配置读写权限不变，预览和试算需要 `config:read`，发布与回滚需要 `config:write`。
+
+| `source` | 约束与效果 |
+|---|---|
+| `clientIp` | 必须启用灰度或设置 `sticky=true`。灰度按解析后的来源 IP 稳定分组。若开启节点保持，还在所选服务中按该来源选点 |
+| `consumer` | 必须设置 `sticky=true`，并在 `policyIds` 绑定恰好一项含非空 `consumers` 的策略。按认证后的业务调用方保持节点，只允许关闭灰度或 100% 切换 |
+
+无效组合返回 `422`。命中启用此项的路由时，单次试算和批量对照两侧的匹配结果均按各自配置给出 `affinity`。只有确定来源的 IP 灰度样例通过主服务来源检查后，才附加 `affinity.candidateServiceId`。此字段仅出现在试算结果中，不得回填到配置。示例及回退见[稳定灰度与节点保持](../03-config/06-affinity.md)。
 
 `routes[].requestId` 默认关闭，仅适用于 HTTP(S) 监听。启用后，请求命中路由时生成 UUID v4，并在回源请求、业务响应的 `X-Request-ID` 与近期日志中使用同一值。既有同名头会被覆盖。命中后在本地拒绝的请求也会返回该标识。未命中路由时不生成。管理 API 使用独立的请求标识。
 
@@ -463,7 +472,7 @@ AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出�
 
 ### 9、迁移 Prometheus 采集
 
-`GET /metrics/prometheus` 与 JSON 使用相同管理权限。以下直方图遵循 [Prometheus 文本格式](https://prometheus.io/docs/instrumenting/exposition_formats/)，单位秒，`_bucket` 按 `le` 递增累加，`le="+Inf"` 与 `_count` 相同。不要把各桶相加。全量计数器在重启后重置。
+`GET /metrics/prometheus` 与 JSON 使用相同管理权限。[运行时指标表](../05-maintenance/13-prometheus.md)列出服务保护、节点、插件和回源池的单位、标签与省略数量。节点序号只在同版配置内解释。以下直方图遵循 [Prometheus 文本格式](https://prometheus.io/docs/instrumenting/exposition_formats/)，单位秒，`_bucket` 按 `le` 递增累加，`le="+Inf"` 与 `_count` 相同。不要把各桶相加。全量计数器在重启后重置。
 
 | 指标 | 用途 |
 |---|---|

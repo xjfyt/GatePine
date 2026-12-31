@@ -3,6 +3,7 @@
 > **对应代码**
 > - `src/admin.rs` — 读取权限与当前版本检查
 > - `src/routing/simulation.rs` — 单次试算、来源判断和版本对照
+> - `src/affinity.rs`、`src/routing/simulation/decisions.rs` — 来源分组、候选服务与分支结果
 > - `tests/test_simulation.py` — 隔离网关和真实回环请求对照
 >
 > **维护提示** — 修改路由优先级、来源解析、跨域、策略顺序或模拟输入时核对实际转发与试算
@@ -61,6 +62,16 @@
 | `policyIds` | 命中路由绑定的策略 ID，按配置顺序排列。请求短路时可能没有执行其中的检查 |
 | `branches` | 各分支的 `serviceId`、`percent`、`outcome`、可选 `status`、有序说明 `reasons` 和需额外验证的 `onlineChecks`。没有固定目标服务时 ID 为空 |
 | `canaryServiceId`、`canaryPercent` | 灰度代理仍以主服务为 `target`，另列灰度服务与比例。两条分支依次为主、灰度，不随机抽样。100% 灰度保留零占比主分支供核对 |
+| `affinity` | 仅命中启用稳定灰度或节点保持的路由时返回。含 `source` 和布尔值 `sticky`。单次结果、对照的 `before` 与 `after` 各按对应配置判断 |
+| `affinity.candidateServiceId` | 仅当 `source=clientIp`、已启用灰度、样例来源确定且通过主服务来源限制时提供。值为本来源对应的主服务或灰度服务 ID |
+
+例如[稳定灰度样例](../03-config/06-affinity.md)以 `orders` 为路由 ID、灰度比例为 10%、`peerIp` 为 `192.0.2.5`。结果中 `target` 为 `stable`，另有以下字段。
+
+```json
+{"affinity":{"source":"clientIp","sticky":false,"candidateServiceId":"trial"}}
+```
+
+按 `candidateServiceId` 找到 `branches` 中同名的 `serviceId`。如果灰度服务或后续策略拒绝，候选仍为 `trial`，实际请求不会改投主服务。若缺少 `peerIp`、可信代理链错误或主服务拒绝来源，则省略候选字段。无灰度或按 `consumer` 保持节点时也没有候选字段。试算不验证真实调用方密钥，也不预测上游节点。请勿在样例中填入凭据。
 
 匹配后先解析来源，主服务规则始终生效，灰度分支还要检查灰度服务。接着依次检查路由策略来源、限速、请求大小和跨域预检。预检成功会在鉴权、插件和上游之前结束。普通跨域请求缺少允许来源响应头时，浏览器可能禁止读取响应，网关仍可能正常转发。四层只检查直连来源与服务，不产生 HTTP 状态码。
 

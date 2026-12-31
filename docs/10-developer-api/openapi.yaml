@@ -329,7 +329,7 @@ paths:
                     redirectCode: 308
                 policies:
                   - id: portal
-                    corsOrigins: [https://portal.example.org]
+                    corsOrigins: ["https://portal.example.org"]
                     corsCredentials: true
                     corsMaxAge: 600
                     corsHeaders: [Content-Type]
@@ -375,7 +375,7 @@ paths:
               peerIp: 127.0.0.1
       responses:
         '200':
-          description: 路由试算结果。重定向返回实际状态码，灰度返回两项分流参数，试算不抽样
+          description: 路由试算结果。重定向返回实际状态码，灰度保留两个分支。试算不随机抽样，按来源 IP 稳定灰度时可额外给出候选服务
           headers: *headers
           content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}
         '422': {$ref: '#/components/responses/Error'}
@@ -996,6 +996,21 @@ components:
         status: {type: integer, minimum: 100, maximum: 599, description: 仅在能推导本地 HTTP 响应时提供。在线步骤可能提前拒绝}
         reasons: {$ref: '#/components/schemas/Strings'}
         onlineChecks: {$ref: '#/components/schemas/Strings', description: 需单独在线核验的条件}
+    SimulationAffinity:
+      type: object
+      additionalProperties: false
+      required: [source, sticky]
+      description: 命中已启用稳定灰度或节点保持的路由时返回。试算不验证业务身份，不选择具体上游节点
+      properties:
+        source: {$ref: '#/components/schemas/RouteAffinity/properties/source'}
+        sticky: {type: boolean, description: 是否启用服务内节点保持}
+        candidateServiceId:
+          $ref: '#/components/schemas/Id'
+          description: 仅按来源 IP 灰度、样例来源确定且通过主服务来源检查时返回。仍需检查对应分支的拒绝条件和线上检查项
+      if: {properties: {source: {const: consumer}}}
+      then:
+        properties: {sticky: {const: true}}
+        not: {required: [candidateServiceId]}
     Match:
       type: object
       required: [routeId, action, target, path, reasons, peerSource, policyIds, branches]
@@ -1008,6 +1023,7 @@ components:
         target: {type: string, description: 主服务 ID、挂载目录或去掉查询与片段的重定向地址。AI 动作返回路由 ID，试算不选择模型部署}
         canaryServiceId: {$ref: '#/components/schemas/Id', description: 仅命中灰度代理时返回灰度服务 ID}
         canaryPercent: {type: integer, minimum: 1, maximum: 100, description: 仅命中灰度代理时返回灰度比例}
+        affinity: {$ref: '#/components/schemas/SimulationAffinity'}
         path: {type: string, description: 改写后的路径，四层路由或未命中时为空}
         reasons: {$ref: '#/components/schemas/Strings'}
         redirectCode: {type: integer, enum: [301, 302, 303, 307, 308], description: 仅命中重定向时返回实际生效的状态码}
@@ -1018,8 +1034,16 @@ components:
         canaryServiceId: [canaryPercent]
         canaryPercent: [canaryServiceId]
       allOf:
-        - if: {required: [canaryServiceId]}
+        - if: {anyOf: [{required: [canaryServiceId]}, {required: [affinity]}]}
           then: {properties: {action: {const: proxy}}}
+        - if: {required: [affinity], properties: {affinity: {required: [candidateServiceId]}}}
+          then:
+            required: [canaryServiceId]
+            properties: {peerSource: {enum: [direct, forwarded]}}
+        - if: {required: [affinity], properties: {affinity: {properties: {sticky: {const: false}}}}}
+          then: {required: [canaryServiceId]}
+        - if: {required: [affinity], properties: {affinity: {properties: {source: {const: consumer}}}}}
+          then: {properties: {policyIds: {minItems: 1}, canaryPercent: {const: 100}}}
     Config:
       type: object
       additionalProperties: false
@@ -1163,7 +1187,7 @@ components:
         protocol: {type: string, enum: [http, https, h2c, tcp, udp]}
         endpoints: {type: array, minItems: 1, maxItems: 256, items: {$ref: '#/components/schemas/Endpoint'}}
         healthPath: {type: string, description: HTTP 使用规范路径，TCP 使用 tcp，UDP 留空}
-        healthHost: {type: string, maxLength: 259, default: '', description: 已启用 HTTP 探活时覆盖 Host 或 HTTP/2 的 :authority，主机名或 IP 可附带端口。不改变连接地址、TLS SNI 和证书校验名称}
+        healthHost: {type: string, maxLength: 259, default: '', description: "已启用 HTTP 探活时覆盖 Host 或 HTTP/2 的 :authority，主机名或 IP 可附带端口。不改变连接地址、TLS SNI 和证书校验名称"}
         timeoutMs: {type: integer, minimum: 0, maximum: 3600000, default: 0, description: 建连或等候响应头的总时限，单位毫秒，0 使用 30000}
         attemptTimeoutMs: {type: integer, minimum: 0, maximum: 3600000, default: 0, description: 每次尝试的毫秒上限，不能超过有效的总时限。0 仅受总时限约束，不限制响应正文时长}
         maxInFlight: {type: integer, minimum: 0, maximum: 1000000, default: 0, description: 单服务在途回源上限。0 关闭，已满时立即返回 503。升级后的 WebSocket 仍占用名额}
@@ -1188,6 +1212,18 @@ components:
         weight: {type: integer, minimum: 0, maximum: 1000, description: 省略或 0 按 1 处理}
         backup: {type: boolean, default: false}
         drain: {type: boolean, default: false, description: 人工维护。新请求与重试跳过此节点，原有流继续，主动探活保留}
+    RouteAffinity:
+      type: object
+      additionalProperties: false
+      required: [source]
+      description: 仅用于 HTTP(S) 监听上的 proxy。按 IP 可稳定分配灰度组或保持节点。按调用方只保持节点，须绑定恰好一个含非空 consumers 的内置策略
+      properties:
+        source: {type: string, enum: [clientIp, consumer], description: 本次请求解析出的来源 IP 或内置策略认证的业务调用方}
+        sticky: {type: boolean, default: false, description: 在选定服务内按权重保持节点，健康、主备和排空规则仍生效}
+      if: {properties: {source: {const: consumer}}}
+      then:
+        required: [sticky]
+        properties: {sticky: {const: true}}
     Route:
       type: object
       additionalProperties: false
@@ -1212,7 +1248,10 @@ components:
           default: ''
           anyOf: [{const: ''}, {$ref: '#/components/schemas/Id'}]
           description: HTTP(S) 代理的灰度服务 ID。须与主服务不同，且使用 http、https 或 h2c。未启用灰度时留空
-        canaryPercent: {type: integer, minimum: 0, maximum: 100, default: 0, description: 按请求随机选择灰度的百分比。0 仅允许搭配空灰度服务，100 仍执行主服务来源检查}
+        canaryPercent: {type: integer, minimum: 0, maximum: 100, default: 0, description: 灰度百分比。默认按请求抽样，clientIp 按来源分组，consumer 只允许 0 或 100。0 仅允许搭配空灰度服务，100 仍执行主服务来源检查}
+        affinity:
+          anyOf: [{$ref: '#/components/schemas/RouteAffinity'}, {type: 'null'}]
+          description: 省略或 null 关闭，配置输出省略。启用后输出包含 sticky。clientIp 须配置灰度或启用 sticky，consumer 须启用 sticky
         stripPrefix: {type: boolean, default: false}
         rewritePrefix:
           type: string
@@ -1234,6 +1273,21 @@ components:
             required: [canaryPercent]
             properties: {action: {const: proxy}, canaryPercent: {minimum: 1}}
           else: {properties: {canaryPercent: {const: 0}}}
+        - if: {required: [affinity], properties: {affinity: {type: object}}}
+          then:
+            required: [host, pathPrefix]
+            properties:
+              action: {const: proxy}
+              host: {minLength: 1}
+              pathPrefix: {minLength: 1}
+            anyOf:
+              - required: [canaryPercent]
+                properties: {canaryPercent: {minimum: 1}}
+              - properties: {affinity: {required: [sticky], properties: {sticky: {const: true}}}}
+            if: {properties: {affinity: {properties: {source: {const: consumer}}}}}
+            then:
+              required: [policyIds]
+              properties: {policyIds: {minItems: 1}, canaryPercent: {enum: [0, 100]}}
       oneOf:
         - required: [serviceId]
           properties: {action: {const: proxy}, redirectCode: {const: 0}, serviceId: {$ref: '#/components/schemas/Id'}, mount: {const: ''}, redirect: {const: ''}, spa: {const: false}}

@@ -10,6 +10,7 @@
 | 设计问题 | 参考项目 | GatePine 的落点 |
 |---|---|---|
 | 如何让扩展与长流共存 | [Higress 插件生态与单机扩展](./projects/ecosystem.md) | 拆分授权与终态计量，插件不缓存 SSE 正文 |
+| 如何持续分配同一来源并避开故障节点 | [Higress、Envoy 与 NGINX 的分流和节点选择](../09-archive/specs/2027-01-01-affinity.md) | 按可信来源分组，认证后可保持节点，复用主备、恢复和排空逻辑 |
 | 哪些容器允许被发现 | [Traefik](./projects/traefik.md) | 明确标签和网络，主机侧生成草案，按白名单同步 |
 | 如何减少首次建站操作 | [1Panel](./projects/1panel.md) | 向导复用监听器和服务，保存后可逐条编辑路由 |
 | 如何在多层反代中识别来源 | [Caddy](./projects/caddy.md) | 每个 HTTP 监听器单独声明可信代理，发布前检查来源变化 |
