@@ -4,6 +4,7 @@ mod audit_page;
 use crate::{
     auth::{self, Auth, Identity},
     history::{DuplicateOperation, OperationId, Receipt},
+    metrics::hourly,
     model::Config,
     routing,
     runtime::{Candidate, Runtime},
@@ -11,7 +12,7 @@ use crate::{
 };
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::QueryRejection},
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -223,8 +224,32 @@ async fn audit(State(rt): Shared, Extension(auth): Extension<Arc<Auth>>) -> Outp
     events.truncate(300);
     Ok(Json(Value::Array(events)))
 }
-async fn metrics(State(rt): Shared) -> Json<Value> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HourlyQuery {
+    hours: Option<u16>,
+}
+async fn history_metrics(
+    Extension(reader): Extension<hourly::Reader>,
+    query: Result<Query<HourlyQuery>, QueryRejection>,
+) -> Result<Json<hourly::Report>, Error> {
+    let invalid = || {
+        Error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "hours 应为 1 至 744 的整数".into(),
+        )
+    };
+    let hours = query.map_err(|_| invalid())?.hours.unwrap_or(24);
+    if !(1..=hourly::MAX_HOURS).contains(&hours) {
+        return Err(invalid());
+    }
+    Ok(Json(reader.report(hours)))
+}
+async fn metrics(State(rt): Shared, Extension(reader): Extension<hourly::Reader>) -> Json<Value> {
     let mut view = rt.metrics.snapshot();
+    if let Some(status) = reader.status() {
+        view["hourly"] = json!(status);
+    }
     if let Some(llm) = rt.llm.snapshot() {
         view["llm"] = llm;
     }
@@ -285,7 +310,7 @@ async fn import(
     .await?;
     Ok(Json(json!(cert)))
 }
-pub fn router(rt: Arc<Runtime>, auth: Arc<Auth>) -> Router {
+pub fn router(rt: Arc<Runtime>, auth: Arc<Auth>, hourly: hourly::Reader) -> Router {
     // Associate each handler with its permission at registration. Authorization
     // runs before extraction, without a second parser for nested request paths.
     let scoped = |scope: &'static str, handlers: Router<Arc<Runtime>>| {
@@ -316,6 +341,8 @@ pub fn router(rt: Arc<Runtime>, auth: Arc<Auth>) -> Router {
         "metrics:read",
         Router::new()
             .route("/metrics", get(metrics))
+            .route("/metrics/hourly", get(history_metrics))
+            .layer(Extension(hourly))
             .route("/metrics/prometheus", get(prometheus)),
     ))
     .merge(scoped(

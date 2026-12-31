@@ -43,6 +43,10 @@ struct Args {
     data_dir: PathBuf,
     #[arg(long, default_value_t = 8192, env = "GATEPINE_MAX_CONNECTIONS")]
     max_connections: usize,
+    /// Persist up to this many UTC hours of aggregate metrics. Zero disables history.
+    #[arg(long, default_value_t = 0, env = "GATEPINE_METRICS_HISTORY_HOURS",
+        value_parser = clap::value_parser!(u16).range(0..=metrics::hourly::MAX_HOURS as i64))]
+    metrics_history_hours: u16,
 }
 
 fn ensure_dir(path: &Path) -> Result<()> {
@@ -96,7 +100,9 @@ async fn main() -> Result<()> {
     rt.restore().await?;
     tokio::spawn(pool::run(rt.clone()));
     tracing::info!(workers=count,admin=%socket.local_addr()?,revision=rt.snapshot().revision,ready=rt.snapshot().ready,"GatePine");
-    let router = admin::router(rt.clone(), auth);
+    let (hourly, archive) =
+        metrics::hourly::start(&path, rt.metrics.clone(), args.metrics_history_hours);
+    let router = admin::router(rt.clone(), auth, hourly);
     let shutdown = rt.clone();
     axum::serve(
         socket,
@@ -109,5 +115,6 @@ async fn main() -> Result<()> {
     .await?;
     rt.drain().await;
     rt.plugins.drain().await;
+    archive.finish().await;
     Ok(())
 }

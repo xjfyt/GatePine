@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 pub(crate) mod buffers;
 mod dashboard;
 mod export;
+pub(crate) mod hourly;
 mod live;
 mod targets;
 #[cfg(test)]
