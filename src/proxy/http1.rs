@@ -18,7 +18,7 @@ use hyper_util::{client::legacy::connect::HttpConnector, rt::TokioIo};
 use std::{
     future::poll_fn,
     pin::{Pin, pin},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -188,7 +188,7 @@ impl Pool {
                 Body::new(Download {
                     body,
                     socket: Some(socket),
-                    pool: self.clone(),
+                    pool: Arc::downgrade(self),
                 })
             }));
         }
@@ -219,7 +219,9 @@ impl Pool {
 struct Download {
     body: Incoming,
     socket: Option<Socket>,
-    pool: Arc<Pool>,
+    // Eviction or a DNS cutover must release unrelated idle sockets even
+    // when this response remains open for hours. The stream owns its socket.
+    pool: Weak<Pool>,
 }
 
 impl Drop for Download {
@@ -228,8 +230,9 @@ impl Drop for Download {
         // An incomplete body, in contrast, must never reenter the idle pool.
         if self.body.is_end_stream()
             && let Some(socket) = self.socket.take()
+            && let Some(pool) = self.pool.upgrade()
         {
-            self.pool.recycle(socket);
+            pool.recycle(socket);
         }
     }
 }
@@ -295,6 +298,65 @@ impl HttpBody for Stream {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_download_survives_eviction_without_pinning_other_idle_sockets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::timeout;
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool = Arc::new(Pool::new(
+            HttpConnector::new_with_resolver(Resolver::default()),
+            format!("http://{}/", origin.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            HeaderValue::from_static("origin.test"),
+            2,
+            None,
+        ));
+        let first = pool.connect().await.unwrap();
+        let mut idle = origin.accept().await.unwrap().0;
+        let second = pool.connect().await.unwrap();
+        let mut sending = origin.accept().await.unwrap().0;
+        pool.recycle(first);
+        pool.recycle(second);
+        let read_head = async {
+            let mut data = [0; 256];
+            let mut used = 0;
+            while !data[..used].ends_with(b"\r\n\r\n") {
+                let n = sending.read(&mut data[used..]).await.unwrap();
+                assert_ne!(n, 0);
+                used += n;
+            }
+            sending
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nA")
+                .await
+                .unwrap();
+        };
+        let request = Request::builder().uri("/").body(Body::empty()).unwrap();
+        let (response, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(pool.request(request), read_head)
+        })
+        .await
+        .unwrap();
+        let body = response.unwrap().into_body();
+        let weak = Arc::downgrade(&pool);
+        drop(pool);
+        assert!(weak.upgrade().is_none());
+        let mut byte = [0];
+        assert_eq!(
+            timeout(Duration::from_secs(2), idle.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        sending.write_all(b"BCD").await.unwrap();
+        let result = timeout(Duration::from_secs(2), axum::body::to_bytes(body, 4))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&result[..], b"ABCD");
+    }
 
     #[tokio::test]
     async fn burst_slots_are_shared_and_returned_on_checkout_expiry_and_drop() {
