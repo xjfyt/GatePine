@@ -369,7 +369,7 @@ paths:
               method: GET
       responses:
         '200':
-          description: 路由试算结果，命中重定向时 redirectCode 表示业务端状态码
+          description: 路由试算结果。重定向返回实际状态码，灰度返回两项分流参数，试算不抽样
           headers: *headers
           content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}
         '422': {$ref: '#/components/responses/Error'}
@@ -737,13 +737,21 @@ components:
       properties:
         routeId: {type: string, description: 未命中时为空字符串}
         action: {type: string, enum: [proxy, static, redirect, ai, noMatch]}
-        target: {type: string, description: 服务 ID、挂载目录或去掉查询与片段的重定向地址。AI 动作返回路由 ID，试算不选择模型部署}
+        target: {type: string, description: 主服务 ID、挂载目录或去掉查询与片段的重定向地址。AI 动作返回路由 ID，试算不选择模型部署}
+        canaryServiceId: {$ref: '#/components/schemas/Id', description: 仅命中灰度代理时返回灰度服务 ID}
+        canaryPercent: {type: integer, minimum: 1, maximum: 100, description: 仅命中灰度代理时返回灰度比例}
         path: {type: string, description: 改写后的路径，四层路由或未命中时为空}
         reasons: {$ref: '#/components/schemas/Strings'}
         redirectCode: {type: integer, enum: [301, 302, 303, 307, 308], description: 仅命中重定向时返回实际生效的状态码}
       if: {properties: {action: {const: redirect}}}
       then: {required: [redirectCode]}
       else: {not: {required: [redirectCode]}}
+      dependentRequired:
+        canaryServiceId: [canaryPercent]
+        canaryPercent: [canaryServiceId]
+      allOf:
+        - if: {required: [canaryServiceId]}
+          then: {properties: {action: {const: proxy}}}
     Config:
       type: object
       additionalProperties: false
@@ -788,6 +796,11 @@ components:
         routeId: {$ref: '#/components/schemas/Id', description: action 为 ai 的路由 ID}
         alias: {$ref: '#/components/schemas/AiModelName', description: 调用方使用的模型别名}
         provider: {type: string, enum: [openai, anthropic, gemini], description: 上游协议。openai 也用于兼容该协议的服务}
+        task:
+          type: string
+          default: ''
+          enum: ['', chat, embeddings, responses]
+          description: 空值兼容原有聊天和 openai 向量请求。显式指定后只参加该任务的调度，responses 须显式启用
         serviceId:
           $ref: '#/components/schemas/Id'
           description: 绑定 HTTP(S) 服务。禁止 preserveHost 和自定义 serverName，非回环上游要求使用 HTTPS 并绑定密钥
@@ -808,8 +821,12 @@ components:
         weight: {type: integer, minimum: 0, maximum: 1000, default: 0, description: 同优先级部署的选择权重，0 按 1 处理}
         maxConcurrency: {type: integer, minimum: 0, maximum: 1024, default: 0, description: 部署并发上限，0 按 32 处理}
         rpm: {type: integer, minimum: 0, maximum: 1000000, default: 0, description: 每分钟请求上限，0 关闭这项限制}
+        tpm: {type: integer, minimum: 0, maximum: 1000000000, default: 0, description: 每 60 秒已上报输入与输出 Token 合计达到此值后暂停接收新请求，0 关闭软限额。不预扣在途用量}
       if: {properties: {provider: {const: gemini}}}
       then: {properties: {model: {not: {pattern: '[/:]'}}}}
+      allOf:
+        - if: {required: [task], properties: {task: {enum: [embeddings, responses]}}}
+          then: {properties: {provider: {const: openai}}}
     Listener:
       type: object
       additionalProperties: false
@@ -875,12 +892,19 @@ components:
         listenerId: {$ref: '#/components/schemas/Id'}
         host: {type: string}
         pathPrefix: {type: string}
+        exactPath: {type: boolean, default: false, description: 仅 HTTP(S) 代理、静态和重定向可开启。按规范化路径精确匹配 pathPrefix，不包含查询串}
         methods: {type: array, maxItems: 32, uniqueItems: true, items: {type: string, maxLength: 32}}
         headers: {$ref: '#/components/schemas/Fields', maxProperties: 32}
         query: {$ref: '#/components/schemas/Fields', maxProperties: 32}
         priority: {type: integer, format: int32, default: 0}
         action: {type: string, enum: [proxy, static, redirect, ai]}
         serviceId: {type: string}
+        canaryServiceId:
+          type: string
+          default: ''
+          anyOf: [{const: ''}, {$ref: '#/components/schemas/Id'}]
+          description: HTTP(S) 代理的灰度服务 ID。须与主服务不同，且使用 http、https 或 h2c。未启用灰度时留空
+        canaryPercent: {type: integer, minimum: 0, maximum: 100, default: 0, description: 按请求随机选择灰度的百分比。0 仅允许搭配空灰度服务，100 仍执行主服务来源检查}
         stripPrefix: {type: boolean, default: false}
         rewritePrefix:
           type: string
@@ -896,6 +920,12 @@ components:
         idleSeconds: {type: integer, minimum: 0, maximum: 31536000}
       if: {required: [rewritePrefix], properties: {rewritePrefix: {minLength: 1}}}
       then: {properties: {action: {const: proxy}, stripPrefix: {const: false}}}
+      allOf:
+        - if: {required: [canaryServiceId], properties: {canaryServiceId: {minLength: 1}}}
+          then:
+            required: [canaryPercent]
+            properties: {action: {const: proxy}, canaryPercent: {minimum: 1}}
+          else: {properties: {canaryPercent: {const: 0}}}
       oneOf:
         - required: [serviceId]
           properties: {action: {const: proxy}, redirectCode: {const: 0}, serviceId: {$ref: '#/components/schemas/Id'}, mount: {const: ''}, redirect: {const: ''}, spa: {const: false}}
@@ -907,6 +937,7 @@ components:
           description: AI 路由要求 HTTP(S) 监听和至少一个含 apiKeyEnv 的策略。入口前缀后接 /v1，部署通过 aiTargets 绑定
           properties:
             action: {const: ai}
+            exactPath: {const: false}
             host: {minLength: 1}
             pathPrefix: {minLength: 1}
             methods:
@@ -922,12 +953,20 @@ components:
             rewritePrefix: {const: ''}
             stripPrefix: {const: false}
             spa: {const: false}
+    RemovedHeaders:
+      type: array
+      maxItems: 32
+      default: []
+      uniqueItems: true
+      description: 按名称移除全部同名值。忽略大小写，禁止重复、受保护名称或同一策略同方向的设置项
+      items: {type: string, minLength: 1, maxLength: 128, pattern: '^[!#$%&''*+.^_`|~0-9A-Za-z-]+$'}
     Policy:
       type: object
       additionalProperties: false
       required: [id]
       properties:
         id: {$ref: '#/components/schemas/Id'}
+        note: {$ref: '#/components/schemas/Note'}
         allowIps: {$ref: '#/components/schemas/IpList'}
         denyIps: {$ref: '#/components/schemas/IpList'}
         ratePerSecond: {type: integer, minimum: 0, maximum: 1000000}
@@ -954,6 +993,8 @@ components:
           description: 非空时限定预检允许的请求头名称，按不区分大小写去重
         requestHeaders: {$ref: '#/components/schemas/Fields', maxProperties: 32}
         responseHeaders: {$ref: '#/components/schemas/Fields', maxProperties: 32}
+        removeRequestHeaders: {$ref: '#/components/schemas/RemovedHeaders'}
+        removeResponseHeaders: {$ref: '#/components/schemas/RemovedHeaders'}
       allOf:
         - if: {required: [corsOrigin], properties: {corsOrigin: {minLength: 1}}}
           then: {properties: {corsOrigins: {maxItems: 0}}}
@@ -1008,14 +1049,18 @@ components:
             firstByteMs: {type: [number, 'null'], minimum: 0, description: 平均首个非空响应数据帧耗时，单位毫秒，无样本时为 null}
     AiTargetStats:
       type: object
-      required: [id, requests, errors, active, limited, cooldownSeconds, inputTokens, outputTokens, usageSamples]
+      required: [id, requests, errors, active, limited, quotaLimited, windowRequests, windowTokens, windowRemainingSeconds, cooldownSeconds, inputTokens, outputTokens, usageSamples]
       properties:
         id: {$ref: '#/components/schemas/Id', description: 与 aiTargets 中的部署 ID 关联}
         requests: {$ref: '#/components/schemas/UInt'}
         errors: {$ref: '#/components/schemas/UInt'}
         active: {$ref: '#/components/schemas/UInt', description: 占用部署并发名额的请求数}
         limited: {$ref: '#/components/schemas/UInt', description: 本地部署限制触发次数}
-        cooldownSeconds: {$ref: '#/components/schemas/UInt', description: 部署剩余冷却秒数}
+        quotaLimited: {$ref: '#/components/schemas/UInt', description: 因 RPM 或 TPM 达限拒绝的累计次数，包含在 limited 中}
+        windowRequests: {$ref: '#/components/schemas/UInt', description: 当前固定窗口内准入的尝试次数}
+        windowTokens: {$ref: '#/components/schemas/UInt', description: 当前窗口内准入并已上报的输入和输出 Token 合计}
+        windowRemainingSeconds: {type: integer, minimum: 0, maximum: 60, description: 当前窗口剩余秒数}
+        cooldownSeconds: {type: integer, minimum: 0, maximum: 300, description: 部署剩余冷却秒数。上游 429 或 503 的 Retry-After 接受单值十进制秒，限制为 1 至 300，默认 10}
         inputTokens: {$ref: '#/components/schemas/UInt'}
         outputTokens: {$ref: '#/components/schemas/UInt'}
         usageSamples: {$ref: '#/components/schemas/UInt', description: 读到输入和输出用量的成功样本数}
@@ -1131,10 +1176,12 @@ components:
               maxItems: 100
               items:
                 type: object
-                required: [time, route, method, status, durationMs, upstream]
+                required: [time, route, service, revision, method, status, durationMs, upstream]
                 properties:
                   time: {$ref: '#/components/schemas/Time'}
                   route: {type: string}
+                  service: {type: string, description: 实际选择的服务 ID。来源受限时记录拒绝请求的服务，无服务时为空}
+                  revision: {$ref: '#/components/schemas/UInt', description: HTTP 请求选路时的配置版本，未知时为 0}
                   method: {type: string}
                   status: {type: integer}
                   durationMs: {type: number}

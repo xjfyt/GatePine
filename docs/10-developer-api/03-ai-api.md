@@ -5,11 +5,12 @@
 > - `src/ai.rs`、`src/ai/request.rs` — 模型列表、部署选择、输入校验与错误码
 > - `src/ai/adapters.rs`、`src/ai/adapters/openai.rs` — 协议转换、响应格式和用量
 > - `src/ai/adapters/sse.rs` — 事件边界、结束标记和中断
+> - `src/ai/responses.rs`、`src/ai/responses/events.rs` — 无状态文本请求、响应字段和具名事件
 > - `src/ai/stats.rs` — 并发、请求额度与冷却
-> - `tests/test_ai_gateway.py` — 回环供应商和隔离网关验证
+> - `tests/test_ai_gateway.py`、`tests/test_ai_governance.py` — 回环供应商、部署调度和隔离网关验证
 >
 > **维护提示** — 修改客户端凭据、端点、流式协议、参数支持和错误码时同步更新业务 OpenAPI
-> **最后验证** — 2026-12-31（macOS 下用调试构建和回环上游核对三种协议的 JSON、SSE 分块、模型列表、向量及错误响应。未接入商业模型供应商）
+> **最后验证** — 2026-12-31（macOS 下核对实现、业务 OpenAPI 和示例，使用隔离调试实例与回环上游验证 Responses 的 JSON 和 SSE。未接入商业模型供应商）
 
 ## 一、确定业务地址与凭据
 
@@ -30,9 +31,17 @@
 
 进程内 AI POST 默认最多同时处理 32 个，启动时可用 `GATEPINE_AI_MAX_INFLIGHT` 设为 1 至 1024。单部署 `maxConcurrency` 另行生效。名额从读取请求体前一直保留到响应完成或取消，长时间未读完的流也会占用名额。
 
+同一路由和模型别名可以绑定多个任务。网关先根据接口筛选支持该任务且允许当前来源的部署，再按优先级和权重选取。客户端通过请求路径选择任务，无需在正文里添加 `task`。
+
+| 接口 | 部署的 `task` | 上游协议 |
+|---|---|---|
+| `POST /v1/chat/completions` | 空或 `chat` | `openai`、`anthropic`、`gemini` |
+| `POST /v1/embeddings` | 空或 `embeddings` | `openai` |
+| `POST /v1/responses` | `responses` | `openai` |
+
 ### 1、查询可见模型
 
-`GET /v1/models` 按路由和服务来源规则过滤、去重并排序。返回的 `data[].id` 可直接用作推理请求的 `model`。此调用不连接供应商，也不检查模型是否支持向量化、是否在冷却或是否仍有剩余额度。
+`GET /v1/models` 按路由和服务来源规则过滤、去重并排序。返回的 `data[].id` 可直接用作推理请求的 `model`。此调用不连接供应商，也不列出各别名可用的任务、冷却状态或剩余额度。
 
 ```json
 {"object":"list","data":[{"id":"chat","object":"model","created":0,"owned_by":"gatepine"}]}
@@ -52,7 +61,7 @@
 
 使用函数工具时，`tools[].function.parameters` 传 JSON Schema。模型生成的函数调用可从 `message.tool_calls` 读取，`function.arguments` 是 JSON 字符串。由应用校验并执行工具，随后用 `role=tool` 和匹配的 `tool_call_id` 回传结果。使用结构化输出时，`response_format` 的取值须与协议和实际模型匹配。将 Anthropic 与 Gemini 部署放在同一别名下时，建议使用单个候选结果，并省略两者语义不同的 `json_schema.strict`。
 
-### 3、读取流式响应
+### 3、读取对话的流式响应
 
 将 `stream` 设为布尔值 `true`，使用支持 SSE 的 HTTP 客户端逐事件读取 `text/event-stream`。必须先检查响应状态，传输过程中一次读取可能包含多个事件，也可能只有半个 UTF-8 字符。
 
@@ -69,6 +78,31 @@
 ```json
 {"model":"embedding","input":["反向代理","静态网站"]}
 ```
+
+### 5、通过 Responses 提交无状态文本请求
+
+`POST /v1/responses` 支持文本子集。先将一个支持该接口的模型用 `task=responses` 部署，示例别名为 `text`。每次请求携带本次回答所需的上下文。
+
+```json
+{
+  "model": "text",
+  "input": [{"role": "user", "content": "灰度路由有什么用途？"}],
+  "instructions": "用一句中文回答",
+  "max_output_tokens": 128,
+  "stream": false,
+  "store": false
+}
+```
+
+- `model` 和 `input` 必填。`input` 可以是非空文本或非空消息数组。消息可带 `type=message`，`role` 取 `system`、`developer`、`user`、`assistant`。每项的 `content` 是非空文本，或由 `{"type":"input_text","text":"文本"}` 构成的非空数组。
+- 可选参数有字符串 `instructions`、整数 `max_output_tokens`（1 至 4,294,967,295）、`temperature`（0 至 2）、`top_p`（0 至 1）及布尔值 `stream`。上游模型可施加更严格的限制。
+- `store` 和 `background` 仅接受 `false`。网关固定向上游发送 `store=false`。其他字段均拒绝，包括 `previous_response_id`、`conversation` 和 `tools`。文件、图像、后台执行与按 ID 读取历史响应不在此接口范围。
+
+默认返回 JSON。检查 `status` 是否为 `completed`，遇到 `incomplete` 时可读取 `incomplete_details.reason`。遍历 `output` 中的 `message` 项，从 `content` 里分别取 `output_text` 的 `text` 或 `refusal` 的 `refusal`。返回的 `model` 是公开别名，响应和输出项 ID 由网关生成，只供本次调用关联。若 `usage` 非空，可从 `input_tokens` 和 `output_tokens` 读取用量。
+
+设为 `stream=true` 后按 SSE 边界读取具名事件。`event` 对应 `data` 内的 `type`。按 `output_index` 与 `content_index` 分组拼接 `response.output_text.delta` 或 `response.refusal.delta` 的 `delta`，避免重复追加 `.done` 事件中的完整文本。以 `response.completed` 或 `response.incomplete` 中的 `response` 取得终态与用量。该接口不发送 `[DONE]`。
+
+非流式上游 JSON 的读取上限为 8 MiB，流式单个上游事件上限为 256 KiB。读取 JSON 和等待下一个事件的时限分别为 120 秒。上游失败、未知事件、超限或提前断流时，客户端可能已经收到 `200`，缺少终止事件应按中断处理。
 
 ## 三、区分错误与重试边界
 
@@ -88,4 +122,6 @@
 | `502`、`504` | 核对连接、超时、响应媒体类型和返回格式。`invalid_provider_response` 表示网关无法接受或转换上游响应 |
 | `503` | 检查客户端密钥环境是否就绪、服务是否可用。`provider_unavailable` 时优先核对供应商密钥及其绑定的源地址 |
 
-一次请求最多向三个部署发起尝试。只有上游明确返回 `429` 或 `503`、还有候选且尚未开始向客户端输出时，网关才会切换部署。连接失败、超时和响应解析失败不自动重放。调用方在连接中断后也不能假设上游尚未执行，应先核对请求结果和[部署统计](./01-management-api.md)。
+冷却、并发已满、每分钟请求数或已上报 Token 用量达限的部署会被跳过。参数无法转换时可继续尝试其他候选协议。以上筛选不消耗部署的请求额度，已开始的流不会因用量达限而被中断。
+
+一次请求最多向三个部署发起尝试。发往上游后，只有上游明确返回 `429` 或 `503`、还有候选且尚未开始向客户端输出时，网关才会切换部署。网关用供应商返回的单个 `Retry-After` 十进制秒值控制部署冷却，范围为 1 至 300 秒，无效或缺失时按 10 秒处理。连接失败、超时和响应解析失败不自动重放。调用方在连接中断后也不能假设上游尚未执行，应先核对请求结果和[部署统计](./01-management-api.md)。

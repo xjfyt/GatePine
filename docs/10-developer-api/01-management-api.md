@@ -6,7 +6,7 @@
 > - `src/auth/keys.rs`、`src/auth/usage.rs` — 访问密钥、授权范围和使用统计
 > - `src/oidc.rs`、`src/oidc/provider.rs`、`src/oidc/state.rs`、`src/auth/federation.rs` — OIDC 回调、短期凭据与本地账号绑定
 > - `src/model.rs`、`src/routing/simulation.rs` — 配置模型与路由试算
-> - `src/acl.rs`、`src/policy/validate.rs`、`src/policy/cors.rs`、`src/web.rs` — 服务访问限制、CORS 和代理动作
+> - `src/acl.rs`、`src/policy/validate.rs`、`src/policy/compiled.rs`、`src/policy/cors.rs`、`src/web.rs` — 服务访问限制、请求头与响应头、CORS 和灰度选路
 > - `src/runtime.rs`、`src/history.rs` — 预览、发布、版本与审计
 > - `src/tls.rs`、`src/metrics.rs`、`src/metrics/dashboard.rs`、`src/metrics/targets.rs` — 证书和统计
 > - `src/llm.rs`、`src/llm/usage.rs` — 推理服务的响应与用量统计
@@ -14,7 +14,7 @@
 > - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
 >
 > **维护提示** — 调整路径、权限、字段、默认值或错误处理时，连同同目录的 OpenAPI 定义和控制台调用方一起核对
-> **最后验证** — 2026-12-31（macOS 下核对两份 OpenAPI 及示例，使用隔离网关验证含 AI 部署的配置、试算和指标响应。未接入生产身份提供方或商业模型供应商）
+> **最后验证** — 2026-12-31（macOS 下核对两份 OpenAPI 及示例，在隔离调试实例验证灰度试算、配置读取、日志和部署统计。未接入生产身份提供方或商业模型供应商）
 
 ## 一、确认管理入口
 
@@ -110,7 +110,7 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 
 ### 1、配置访问限制与跨域规则
 
-以下字段放在 `config` 内的资源对象上。服务与路由可各自填写 `note`，最多 512 个字符，支持中文单行文字，禁止控制字符、行分隔符和段落分隔符。
+以下字段放在 `config` 内的资源对象上。服务、路由和策略可各自填写 `note`，最多 512 个字符，支持中文单行文字，禁止控制字符、行分隔符和段落分隔符。
 
 - `services[].allowIps` 和 `services[].denyIps` 各接受最多 256 个 IPv4、IPv6 地址或 CIDR。以实际连接对端为准，拒绝名单优先，允许名单为空时放行其余来源。前置代理或容器网络可能改变网关看到的来源地址。HTTP 拒绝返回 `403`，四层规则在建立新会话时检查，TCP 和 TLS 拒绝时关闭连接，UDP 拒绝时丢弃数据。
 - `policies[].denyIps` 与原有 `allowIps` 用于 HTTP 路由策略，单个名单最多 256 项，同样优先拒绝。代理请求先检查服务来源，再检查路由策略，两层限制都需通过。
@@ -118,11 +118,31 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 - `corsMaxAge` 以秒为单位，范围 0 至 86400。0 表示不发送预检缓存时间。`corsHeaders` 至多列出 64 个预检允许的请求头名称，每项最长 128 字节，忽略大小写去重，禁止 `*`，空列表沿用默认处理。
 - 未设置来源时不能启用凭据、填写正数缓存时间或设置非空预检头列表。同一路由绑定多个启用跨域的策略时，来源集合、允许的请求头集合、凭据和预检缓存时间都须一致。
 
-### 2、核对路径改写与重定向
+要清除客户端或上游携带的字段，可将下列策略加入 `policies`，再将 `strip-debug` 加入对应路由的 `policyIds`。
+
+```json
+{"id":"strip-debug","note":"清除内部调试标记","removeRequestHeaders":["X-Debug-Mode"],"removeResponseHeaders":["X-Powered-By"]}
+```
+
+每个删除列表最多 32 个 HTTP 字段名，每个名称最多 128 字节。名称忽略大小写，删除会清除全部同名值。禁止重复，也不能在同一策略同一方向同时设置和删除同名字段。多个策略依照路由绑定顺序生效。受保护字段包括认证、Cookie、来源转发、逐跳头、跨域字段和 `Vary`。删除时额外保护 `Content-Encoding`、`Content-Range`、`Content-Type`、`Grpc-Status`、`Grpc-Message`、`Grpc-Status-Details-Bin`、`Location`、`Cache-Control`、`WWW-Authenticate` 及 `Retry-After`。
+
+### 2、核对路径匹配、改写与灰度分流
+
+HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `pathPrefix` 匹配整个规范化路径。默认仍按分段前缀匹配。精确路径 `/api` 能匹配 `/api?page=2`，不能匹配 `/api/items`。查询条件由 `query` 单独判断。同一站点、相同预检优先级与路径长度下，精确匹配优先于前缀匹配。
 
 `routes[].rewritePrefix` 用于 HTTP(S) 代理路由。启用时 `stripPrefix` 须为 `false`。替换前缀必须是规范绝对路径，最长 16384 字节，根路径以外不能以 `/` 结尾。例如将示例路由的 `stripPrefix` 改为 `false`，设置 `rewritePrefix` 为 `/internal`，`/api/items?page=2` 将转发到 `/internal/items?page=2`。试算的 `path` 只返回 `/internal/items`。
 
 仅 `action=redirect` 可指定非零 `redirectCode`。支持 `301`、`302`、`303`、`307`、`308`，省略或设置 `0` 时实际返回 `307`。`POST /simulate` 命中重定向时，管理接口仍返回 `200`，响应体额外包含实际生效的 `redirectCode`。其余动作和未命中时省略该字段。试算的 `target` 隐去重定向地址中的查询串与片段。将接口定义中的试算请求路径改为 `/old`，可验证 `legacy` 路由返回 `redirectCode=308`、`target=/api/items`。
+
+灰度只适用于 HTTP(S) 的 `proxy` 动作。假设 `web` 已监听 HTTP，`app` 和 `trial` 是两个已存在的 HTTP 类服务，下面的路由让每个匹配请求有 10% 概率选择 `trial`。
+
+```json
+{"id":"trial-items","listenerId":"web","host":"app.example.org","pathPrefix":"/api/items","exactPath":true,"action":"proxy","serviceId":"app","canaryServiceId":"trial","canaryPercent":10}
+```
+
+- `canaryServiceId` 必须与主服务不同，`canaryPercent` 为 1 至 100 的整数。关闭时同时省略两项，或分别设为空字符串和 0。
+- 主服务来源限制始终生效，即使比例为 100%。选中灰度时还要通过灰度服务的来源限制。拒绝时返回 `403`，不会改投另一服务。重试仅限本次选定服务内部的节点。
+- `POST /simulate` 不进行随机抽样。命中该路由时，`target` 固定为 `app`，另返回 `canaryServiceId=trial` 和 `canaryPercent=10`。未启用灰度时省略这两项。用近期日志核对每次请求选中的服务，不能用短时间内的样本数推断配置比例。
 
 ### 3、随完整配置发布 AI 部署
 
@@ -131,6 +151,10 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 1. 在同一份候选快照中加入 HTTP(S) 服务、含 `apiKeyEnv` 的策略、绑定该策略的 `action=ai` 路由和至少一个通过 `routeId` 引用它的部署。部署的 `serviceId` 负责选择服务，路由上的 `serviceId` 留空。预览、试算和读取配置使用 `config:read`，发布与回滚使用 `config:write`。
 2. 以[回环示例](../../examples/ai-loopback.json)为 `config`，试算时传入 `listenerId=demo-web`、`host=127.0.0.1`、`method=POST`、`path=/ai/v1/chat/completions`。命中后 `action` 为 `ai`，`routeId` 和 `target` 均为 `demo-ai`，`path` 为 `/v1/chat/completions`。试算不接收推理请求体，也不决定具体部署。
 3. 发布后用业务密钥调用模型列表，再发起实际推理。预览会核对引用和配置约束，运行时才检查环境变量中的凭据和供应商地址。管理快照只应包含环境变量名。
+
+`aiTargets[].task` 可限制部署接受的任务。空字符串或省略时支持聊天，`openai` 协议还可处理向量。填入 `chat`、`embeddings` 或 `responses` 后只调度指定任务，后两项仅供 `openai` 使用。`POST /v1/responses` 必须显式指定 `task=responses`。业务请求格式见[模型调用 API](./03-ai-api.md)。
+
+`aiTargets[].tpm` 范围为 0 至 1,000,000,000，默认 0，独立于 `rpm`。两者共用从首个准入请求起算的 60 秒窗口。设置为 0 会关闭对应限制，仍累计窗口数据。成功响应结束并取得完整用量后，网关将输入与输出 Token 之和记入准入窗口。达到或超过上限后，该部署暂停接收新请求。在途请求可继续，跨窗口返回的用量只计入累计值。并发、缺失用量和长流都会影响实际消耗，不能据此保证硬性计费上限。
 
 ## 四、查询历史和恢复配置
 
@@ -174,6 +198,8 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 
 `GET /metrics` 总是返回 `services` 和 `apis` 数组。两者均按累计事件数降序排列，每项带 `requests`、`errors`、`bytesIn`、`bytesOut` 和 `p95Ms`，分位值按合并后的耗时分布估算。聚合维度不保存请求路径或查询参数。
 
+`logs[].revision` 记录 HTTP 请求选路时的配置版本。响应跨越一次发布时，仍归入请求使用的原版本。四层记录及未进入选路的请求使用 0。`logs[].service` 给出实际选择的服务 ID，普通代理因服务来源规则被拒绝时记录拒绝它的服务，未选服务时为空字符串。读取旧版响应时兼容这两个字段缺省的情况。
+
 | 字段 | 分组与边界 |
 |---|---|
 | `services` | 按事件发生时选定的服务 `id` 分组，覆盖各协议。路由改指其他服务后，旧计数仍归原服务。最多保留 1024 个服务 ID，后续新 ID 合并为 `<other>` |
@@ -193,7 +219,7 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 
 被动观察仅解析未压缩的 `application/json`、`application/*+json` 和 SSE 响应。单个 JSON 或 SSE 事件的观察上限为 64 KiB，整个 SSE 流的观察上限为 8 MiB，最多同时观察 128 个响应。压缩、超限或没有空余观察名额时，仍可累计请求数、字节数等基础统计。只有状态为 2xx 且具备完整用量时才纳入样本，同一响应采用最后一次有效累计值。
 
-AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出用量，大向量响应也能纳入样本。观察上限与业务接口实际允许的响应大小不同。
+AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出用量，大向量响应也能纳入样本。AI 路由的流式适配器在成功结束时提交最后一对完整数字，不需要再次解析或占用被动观察名额。中断、错误或缺少用量时不补算。
 
 ### 3、核对 AI 部署统计
 
@@ -201,10 +227,13 @@ AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出�
 
 | 字段 | 含义 |
 |---|---|
-| `requests`、`errors` | 获准使用部署时计一次尝试，含后续参数转换失败。以非 2xx 结束的尝试计入错误。一次业务请求可能从主部署切换到备用部署，跨部署求和会重复计入同一业务请求 |
+| `requests`、`errors` | 请求通过参数转换并获准使用部署时计一次尝试。以非 2xx 结束的尝试计入错误。一次业务请求可能从主部署切换到备用部署，跨部署求和会重复计入同一业务请求 |
 | `active` | 当前占用的部署并发名额，含流式传输 |
 | `limited` | 当前部署因并发上限、每分钟额度或冷却拒绝尝试的次数。触发全局 AI 限制时尚未选部署，不计入此项 |
-| `cooldownSeconds` | 剩余冷却秒数，向上取整。部署尝试以 `429` 或 `503` 结束后冷却 10 秒 |
+| `quotaLimited` | 因 RPM 或 TPM 达限拒绝的累计次数，包含在 `limited` 中 |
+| `windowRequests`、`windowTokens` | 当前固定窗口内准入的请求数及同窗口成功上报的输入与输出 Token 总数 |
+| `windowRemainingSeconds` | 当前窗口剩余秒数，向上取整。窗口未开始或已过期时，三个窗口字段均为 0 |
+| `cooldownSeconds` | 剩余冷却秒数，向上取整。上游返回 `429` 或 `503` 时采用单个 `Retry-After` 十进制秒值，最少 1 秒、最多 300 秒。缺失、重复、日期或无效值按 10 秒处理。已有更长冷却时保留原截止时间 |
 | `inputTokens`、`outputTokens`、`usageSamples` | 按部署累计的输入、输出用量及有效样本数，与 `llm.services` 是同一批响应的不同汇总维度，不能累加作为账单 |
 
 相同部署 ID 下，调整权重、优先级、别名或限额时保留当前计数和冷却状态。变更 `provider`、`serviceId`、`model`、`basePath` 或 `keyEnv` 时重新累计。移除部署后当前统计中不再返回该行。
