@@ -28,7 +28,7 @@ fn protected(key: &str) -> bool {
         || key.starts_with("access-control-")
 }
 
-fn headers_ok(fields: &BTreeMap<String, String>) -> bool {
+fn headers_ok(fields: &BTreeMap<String, String>, remove: &[String]) -> bool {
     let mut names = HashSet::new();
     fields.len() <= 32
         && fields.iter().all(|(key, val)| {
@@ -38,10 +38,37 @@ fn headers_ok(fields: &BTreeMap<String, String>) -> bool {
                     .is_ok_and(|name| !protected(name.as_str()) && names.insert(name))
                 && HeaderValue::from_str(val).is_ok()
         })
+        && remove.len() <= 32
+        && remove.iter().all(|raw| {
+            raw.len() <= 128
+                && HeaderName::from_bytes(raw.as_bytes()).is_ok_and(|name| {
+                    !protected(name.as_str())
+                        && !matches!(
+                            name.as_str(),
+                            "content-encoding"
+                                | "content-range"
+                                | "content-type"
+                                | "grpc-status"
+                                | "grpc-message"
+                                | "grpc-status-details-bin"
+                                | "location"
+                                | "cache-control"
+                                | "www-authenticate"
+                                | "retry-after"
+                        )
+                        && names.insert(name)
+                })
+        })
 }
 
 fn check(policy: &Policy) -> Result<()> {
     let id = &policy.id;
+    ensure!(
+        policy.note.chars().count() <= 512
+            && !policy.note.contains(char::is_control)
+            && !policy.note.contains(['\u{2028}', '\u{2029}']),
+        "策略 {id} 备注须为单行且不超过 512 个字符"
+    );
     ensure!(
         policy.rate_per_second <= 1_000_000,
         "策略 {id} 每秒上限过大"
@@ -69,7 +96,8 @@ fn check(policy: &Policy) -> Result<()> {
         "策略 {id} 的密钥环境变量须以 GATEPINE_KEY_ 开头，只允许大写字母、数字和下划线"
     );
     ensure!(
-        headers_ok(&policy.request_headers) && headers_ok(&policy.response_headers),
+        headers_ok(&policy.request_headers, &policy.remove_request_headers)
+            && headers_ok(&policy.response_headers, &policy.remove_response_headers),
         "策略 {id} 请求头或响应头格式无效、重复、受保护或超出限额"
     );
     Ok(())

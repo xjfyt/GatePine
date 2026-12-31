@@ -103,6 +103,12 @@ pub struct Certificate {
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Policy {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remove_request_headers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remove_response_headers: Vec<String>,
     pub deny_ips: Vec<String>,
     pub cors_origins: Vec<String>,
     pub cors_credentials: bool,

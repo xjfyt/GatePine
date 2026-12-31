@@ -79,6 +79,20 @@ pub struct Acl {
 }
 
 impl Acl {
+    pub(crate) fn from_rules(allow: &[String], deny: &[String]) -> Option<Self> {
+        let compile = |rules: &[String]| {
+            rules
+                .iter()
+                .map(|rule| parse(rule))
+                .collect::<Option<Vec<_>>>()
+                .map(Networks::new)
+        };
+        Some(Self {
+            allow: compile(allow)?,
+            deny: compile(deny)?,
+        })
+    }
+
     pub fn compile(svc: &Service) -> Result<Self> {
         Ok(Self {
             allow: Networks::new(entries(svc, true)?),

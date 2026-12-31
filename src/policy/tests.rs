@@ -25,10 +25,24 @@ fn fixture(policies: Vec<Policy>) -> Config {
     }
 }
 
+fn allows(p: &Policy, peer: std::net::IpAddr) -> bool {
+    crate::acl::Acl::from_rules(&p.allow_ips, &p.deny_ips)
+        .unwrap()
+        .allows(peer)
+}
+fn after(cfg: &Config, route: &Route, origin: Option<&HeaderValue>, res: &mut Response) {
+    super::after(Table::new(cfg).chain(cfg, route).unwrap(), origin, res)
+}
 fn dispatch(c: &Config, req: &mut Request) -> Response {
     let route = &c.routes[0];
     let incoming = origin(req.headers());
-    let mut res = match Policies::new().apply(c, route, "127.0.0.1:4100".parse().unwrap(), req) {
+    let table = Table::new(c);
+    let mut res = match Policies::new().apply(
+        table.chain(c, route).unwrap(),
+        route,
+        "127.0.0.1:4100".parse().unwrap(),
+        req,
+    ) {
         Ok(()) => StatusCode::OK.into_response(),
         Err(res) => res,
     };
@@ -65,11 +79,11 @@ fn quota_admission_is_shared_atomic_and_expires() {
         start,
         counts: HashMap::new(),
     };
-    assert!(window.admit(&[&p, &q], start));
-    assert!(!window.admit(&[&q, &p], start));
-    assert!(window.admit(&[&q], start));
-    assert!(!window.admit(&[&q], start));
-    assert!(window.admit(&[&q, &p], start + Duration::from_secs(1)));
+    assert!(window.admit([&p, &q].into_iter(), start));
+    assert!(!window.admit([&q, &p].into_iter(), start));
+    assert!(window.admit([&q].into_iter(), start));
+    assert!(!window.admit([&q].into_iter(), start));
+    assert!(window.admit([&q, &p].into_iter(), start + Duration::from_secs(1)));
 }
 
 #[test]
@@ -451,4 +465,100 @@ fn ai_consumer_uses_exactly_one_credential_and_consumes_it() {
     ai_credential(&mut headers).unwrap();
     check_key(&mut headers, Some("sample")).unwrap();
     assert!(headers.is_empty());
+}
+
+#[test]
+fn compiled_chain_removes_repeated_values_and_obeys_policy_order() {
+    let mut strip = policy("strip");
+    strip.remove_request_headers = vec!["X-Local".into(), "X-Mixed".into()];
+    strip.remove_response_headers = vec!["X-Internal".into()];
+    let mut set = policy("set");
+    set.request_headers
+        .insert("x-MIXED".into(), "assigned".into());
+    set.response_headers
+        .insert("x-internal".into(), "hidden".into());
+    let mut c = fixture(vec![strip, set]);
+    validate(&c).unwrap();
+    let mut req = Request::default();
+    for value in ["one", "two"] {
+        req.headers_mut()
+            .append("X-LoCal", HeaderValue::from_static(value));
+    }
+    let response = dispatch(&c, &mut req);
+    assert!(!req.headers().contains_key("x-local"));
+    assert_eq!(req.headers()["x-mixed"], "assigned");
+    assert_eq!(response.headers()["x-internal"], "hidden");
+    c.routes[0].policy_ids.reverse();
+    let response = dispatch(&c, &mut req);
+    assert!(!req.headers().contains_key("x-mixed"));
+    assert!(!response.headers().contains_key("x-internal"));
+}
+
+#[test]
+fn invalid_edits_do_not_publish_or_silently_skip_failed_bindings() {
+    for name in [
+        "Host",
+        "X-forwarded-For",
+        "content-encoding",
+        "LOCATION",
+        "Content-Range",
+        "Vary",
+        "grpc-status",
+        "wwW-Authenticate",
+        "Cache-Control",
+        "Retry-After",
+        "x-bad name",
+        "",
+    ] {
+        let mut p = policy("bad");
+        p.remove_response_headers.push(name.into());
+        assert!(validate(&fixture(vec![p])).is_err(), "{name}");
+    }
+    let mut p = policy("bad");
+    p.remove_request_headers = vec!["X-tag".into()];
+    p.request_headers.insert("x-TAG".into(), "1".into());
+    assert!(validate(&fixture(vec![p.clone()])).is_err());
+    p.request_headers.clear();
+    p.remove_request_headers.push("X-Tag".into());
+    assert!(validate(&fixture(vec![p.clone()])).is_err());
+    p.remove_request_headers = (0..33).map(|i| format!("x-{i}")).collect();
+    assert!(validate(&fixture(vec![p.clone()])).is_err());
+    p.remove_request_headers.clear();
+    p.note = "\u{2029}".into();
+    assert!(validate(&fixture(vec![p.clone()])).is_err());
+    p.note = "春".repeat(512);
+    validate(&fixture(vec![p.clone()])).unwrap();
+    p.note.push('雨');
+    assert!(validate(&fixture(vec![p])).is_err());
+    let mut c = fixture(vec![policy("p")]);
+    c.routes[0].policy_ids.push("missing".into());
+    assert!(Table::new(&c).chain(&c, &c.routes[0]).is_none());
+}
+
+#[test]
+fn reload_reorders_storage_but_retains_rate_identity_and_minimum_limit() {
+    let mut p = policy("one");
+    p.max_body_bytes = 40;
+    p.rate_per_second = 1;
+    let mut q = policy("two");
+    q.max_body_bytes = 20;
+    let cfg = fixture(vec![p, q]);
+    let table = Table::new(&cfg);
+    let chain = table.chain(&cfg, &cfg.routes[0]).unwrap();
+    assert_eq!(chain.limit(), Some(20));
+    let start = Instant::now();
+    let mut window = Window {
+        start,
+        counts: HashMap::new(),
+    };
+    assert!(window.admit(chain.rates(), start));
+    let mut newer = cfg.clone();
+    newer.policies.reverse();
+    newer.policies[1].deny_ips = vec!["127.0.0.0/8".into()];
+    let other = Table::new(&newer);
+    let chain2 = other.chain(&newer, &newer.routes[0]).unwrap();
+    assert!(!window.admit(chain2.rates(), start));
+    let peer = "::ffff:127.0.0.1".parse().unwrap();
+    assert!(chain.allows(peer));
+    assert!(!chain2.allows(peer));
 }

@@ -7,6 +7,7 @@ use std::{borrow::Cow, collections::HashMap, net::IpAddr};
 
 #[derive(Default)]
 pub struct Index {
+    pub policies: crate::policy::Table,
     by_listener: HashMap<String, Domains>,
     services: HashMap<String, (usize, Acl)>,
 }
@@ -44,7 +45,10 @@ impl Paths {
 }
 impl Index {
     pub fn new(cfg: &Config) -> Self {
-        let mut index = Self::default();
+        let mut index = Self {
+            policies: crate::policy::Table::new(cfg),
+            ..Self::default()
+        };
         for (idx, svc) in cfg.services.iter().enumerate() {
             // Publication validates every ACL first. If a caller constructs an
             // index without validation, omit invalid services rather than opening them.

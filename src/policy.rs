@@ -10,12 +10,14 @@ use http_body_util::Limited;
 
 use std::{
     collections::{BTreeMap, HashMap},
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::Mutex,
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
 
+mod compiled;
+pub(crate) use compiled::{Chain, Table};
 mod cors;
 mod validate;
 pub use validate::validate;
@@ -36,12 +38,15 @@ struct Window {
 }
 
 impl Window {
-    fn admit(&mut self, policies: &[&Policy], now: Instant) -> bool {
+    fn admit<'a>(
+        &mut self,
+        limited: impl Iterator<Item = &'a Policy> + Clone,
+        now: Instant,
+    ) -> bool {
         if now.saturating_duration_since(self.start) >= Duration::from_secs(1) {
             self.start = now;
             self.counts.clear();
         }
-        let limited = policies.iter().filter(|p| p.rate_per_second > 0);
         let mut entries = self.counts.len();
         for p in limited.clone() {
             match self.counts.get(&p.id) {
@@ -63,20 +68,6 @@ impl Window {
         }
         true
     }
-}
-
-fn selected<'a>(config: &'a Config, route: &Route) -> Option<Vec<&'a Policy>> {
-    route
-        .policy_ids
-        .iter()
-        .map(|id| config.policies.iter().find(|p| p.id == *id))
-        .collect()
-}
-
-fn allows(p: &Policy, addr: IpAddr) -> bool {
-    let peer = addr.to_canonical();
-    let matches = |rule: &String| crate::acl::parse(rule).is_some_and(|net| net.contains(&peer));
-    !p.deny_ips.iter().any(matches) && (p.allow_ips.is_empty() || p.allow_ips.iter().any(matches))
 }
 
 /// Capture the actual browser origin before request-header rewrites or forwarding.
@@ -151,28 +142,6 @@ fn limit_body(req: &mut Request, limit: usize) -> Result<(), StatusCode> {
     Ok(())
 }
 
-fn inject(headers: &mut HeaderMap, fields: &BTreeMap<String, String>) -> Result<(), StatusCode> {
-    for (name, value) in fields {
-        let key = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let val = HeaderValue::from_str(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        // A downstream Connection nomination must not erase a mandatory injected header.
-        for entry in headers.get_all(header::CONNECTION) {
-            let tokens = entry.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
-            if tokens
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case(key.as_str()))
-            {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-        }
-        headers
-            .try_insert(key, val)
-            .map_err(|_| StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)?;
-    }
-    Ok(())
-}
-
 impl Default for Policies {
     fn default() -> Self {
         Self::new()
@@ -193,73 +162,57 @@ impl Policies {
     #[allow(clippy::result_large_err)]
     pub fn apply(
         &self,
-        config: &Config,
+        chain: Chain<'_>,
         route: &Route,
         peer: SocketAddr,
         req: &mut Request,
     ) -> Result<(), Response> {
-        if route.policy_ids.is_empty() {
+        if chain.empty() {
             return Ok(());
         }
-        let chain = selected(config, route)
-            .ok_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
-        if chain.iter().any(|p| !allows(p, peer.ip())) {
+        if !chain.allows(peer.ip()) {
             return Err(StatusCode::FORBIDDEN.into_response());
         }
-        if chain.iter().any(|p| p.rate_per_second > 0)
+        if chain.limited()
             && !self
                 .window
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
-                .admit(&chain, Instant::now())
+                .admit(chain.rates(), Instant::now())
         {
             return Err(
                 (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")]).into_response(),
             );
         }
-        if let Some(limit) = chain
-            .iter()
-            .map(|p| p.max_body_bytes)
-            .filter(|n| *n != 0)
-            .min()
-        {
+        if let Some(limit) = chain.limit() {
             limit_body(req, limit).map_err(IntoResponse::into_response)?;
         }
-        if let Some(p) = chain.iter().find(|p| cors::enabled(p))
+        if let Some(p) = chain.cors()
             && let Some(response) = cors::preflight(req, route, p)
         {
             return Err(response);
         }
-        if let Some(p) = chain.iter().find(|p| !p.api_key_env.is_empty()) {
+        if let Some(key) = chain.key() {
             if route.action == "ai" {
                 ai_credential(req.headers_mut()).map_err(IntoResponse::into_response)?;
             }
-            let value = std::env::var(&p.api_key_env).ok();
+            let value = std::env::var(key).ok();
             check_key(req.headers_mut(), value.as_deref()).map_err(IntoResponse::into_response)?;
         }
-        for p in chain {
-            inject(req.headers_mut(), &p.request_headers).map_err(IntoResponse::into_response)?;
-        }
-        Ok(())
+        chain
+            .request(req.headers_mut())
+            .map_err(IntoResponse::into_response)
     }
 }
 
-pub fn after(config: &Config, route: &Route, origin: Option<&HeaderValue>, res: &mut Response) {
-    if route.policy_ids.is_empty() {
+pub fn after(chain: Chain<'_>, origin: Option<&HeaderValue>, res: &mut Response) {
+    if chain.empty() {
         return;
     }
-    let Some(chain) = selected(config, route) else {
-        *res = StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        return;
-    };
-    for p in &chain {
-        if inject(res.headers_mut(), &p.response_headers).is_err() {
-            *res = StatusCode::BAD_GATEWAY.into_response();
-            return;
-        }
-    }
-    if let Some(p) = chain.iter().find(|p| cors::enabled(p))
-        && cors::respond(res, p, origin).is_err()
+    if chain.response(res.headers_mut()).is_err()
+        || chain
+            .cors()
+            .is_some_and(|p| cors::respond(res, p, origin).is_err())
     {
         *res = StatusCode::BAD_GATEWAY.into_response();
     }

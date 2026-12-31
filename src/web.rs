@@ -345,10 +345,15 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
         };
         Some(uri)
     };
-    let origin = (!route.policy_ids.is_empty())
+    let Some(chain) = snap.index.policies.chain(cfg, route) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let origin = chain
+        .cors()
+        .is_some()
         .then(|| policy::origin(req.headers()))
         .flatten();
-    let mut response = match rt.policies.apply(cfg, route, peer, &mut req) {
+    let mut response = match rt.policies.apply(chain, route, peer, &mut req) {
         Err(res) => res,
         Ok(()) => {
             if !req.headers().contains_key(HOST)
@@ -417,7 +422,7 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
             }
         }
     };
-    policy::after(cfg, route, origin.as_ref(), &mut response);
+    policy::after(chain, origin.as_ref(), &mut response);
     response
 }
 #[cfg(test)]
