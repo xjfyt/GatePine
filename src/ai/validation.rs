@@ -34,9 +34,10 @@ fn service_for(target: &AiTarget, svc: &Service) -> Result<()> {
     ensure!(
         matches!(svc.protocol.as_str(), "https" | "http")
             && !svc.preserve_host
+            && svc.host_header.is_none()
             && svc.server_name.is_empty()
             && !svc.endpoints.is_empty(),
-        "AI 目标 {id} 需要 HTTP(S) 服务，不能保留 Host 或重写服务名"
+        "AI 目标 {id} 需要 HTTP(S) 服务，不能启用 preserveHost、设置 hostHeader 或重写服务名"
     );
     let local = svc.endpoints.iter().all(|ep| {
         ep.host

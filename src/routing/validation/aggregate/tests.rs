@@ -257,6 +257,8 @@ fn service_opt_in_constrains_all_nodes_even_before_binding() {
         ("protocol", json!("https")),
         ("llm", json!(true)),
         ("preserveHost", json!(true)),
+        ("hostHeader", json!({"mode":"requestName"})),
+        ("hostHeader", json!({"mode":"fixed","value":"origin.test"})),
         ("retries", json!(1)),
     ] {
         let mut cfg = base.clone();

@@ -263,6 +263,7 @@ impl Group {
                     && p.spec.health_host == spec.health_host
                     && p.spec.server_name == spec.server_name
                     && p.spec.preserve_host == spec.preserve_host
+                    && p.spec.host_header == spec.host_header
             })
             .map(|p| p.states().clone());
         for (i, ep) in spec.endpoints.iter().enumerate() {
@@ -304,6 +305,7 @@ impl Group {
             && self.spec.health_host == service.health_host
             && self.spec.server_name == service.server_name
             && self.spec.preserve_host == service.preserve_host
+            && self.spec.host_header == service.host_header
             && self.spec.timeout_ms == service.timeout_ms
             && self.spec.attempt_timeout_ms == service.attempt_timeout_ms
             && self.spec.retries == service.retries

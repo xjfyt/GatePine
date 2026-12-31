@@ -34,7 +34,7 @@
 | 业务 HTTP Host 或 HTTP/2 `:authority` | 由入站请求提供，例如 `shop.example.org` |
 | 探活 HTTP Host 或 HTTP/2 `:authority` | `status.example.org`。无需单独解析这个名称 |
 
-`healthHost` 默认留空，探活会选用 HTTPS 的 `serverName` 和节点端口，未配置时使用节点主机与端口。探活没有入站请求，`preserveHost` 不影响探活。指定 `healthHost` 只改变 HTTP 主机，避免对同一 IP 上的默认站点做出错误判断。若虚拟主机要求特定端口，填入完整主机与端口，例如 `status.example.org:8443`。HTTP/1.1 可省略协议的默认端口。
+`healthHost` 默认留空，探活会选用 HTTPS 的 `serverName` 和节点端口，未配置时使用节点主机与端口。探活没有入站请求，业务服务的 [`preserveHost` 和 `hostHeader`](../03-config/01-configuration.md) 均不影响探活。指定 `healthHost` 只改变 HTTP 主机，避免对同一 IP 上的默认站点做出错误判断。若虚拟主机要求特定端口，填入完整主机与端口，例如 `status.example.org:8443`。HTTP/1.1 可省略协议的默认端口。
 
 只在 `http`、`https`、`h2c` 服务已开启路径探活时配置该字段。TCP 建连和 UDP 转发不使用 HTTP 主机。探活状态码、恢复次数和调度周期见[流量处理](./01-data-plane.md)。
 

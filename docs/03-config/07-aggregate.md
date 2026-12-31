@@ -71,7 +71,7 @@ python3 -B scripts/check-aggregate.py --binary target/debug/gatepine
 
 配置中的入口路径和源路径均以单个 `/` 开始，最长 256 字节。允许根路径 `/`。各段只能使用 ASCII 字母、数字及 `-._~`，禁止空段、单独的 `.` 或 `..`、尾斜杠、百分号编码、查询串和片段。不可使用模板或完整 URL。
 
-1. 服务只能使用 `http` 或 `https`，保持 `llm=false`、`preserveHost=false`、`retries=0`。节点填写固定单播 IP，IPv6 节点地址不带方括号。HTTPS 还需设置与证书匹配的 `serverName` 并确保信任链有效。
+1. 服务只能使用 `http` 或 `https`，保持 `llm=false`、`preserveHost=false`、`retries=0` 并省略 `hostHeader`，使用[目标节点模式](./01-configuration.md)。节点填写固定单播 IP，IPv6 节点地址不带方括号。HTTPS 还需设置与证书匹配的 `serverName` 并确保信任链有效。
 2. 源端口必须避开管理端口及所有 HTTP、HTTPS、TCP 和 TLS 透传监听端口，即使地址不同。UDP 监听不占用此限制。另行检查外部转发、容器端口映射和出口规则，避免子请求绕回网关。
 3. 父路由不得设置非空 `headers`、`query`、单一 `serviceId`、路径改写、剥离前缀、灰度、节点保持、静态目录、SPA、重定向或 AI 部署。`idleSeconds` 保持 0。
 4. 通过 `policyIds` 绑定非空 `apiKeyEnv` 或 `consumers`，可叠加来源、限速、跨域和[本机授权插件](../04-modules/04-extensions.md)。插件有效超时必须小于父时限。插件超时省略或为 0 时按 500 毫秒检查。插件不能单独承担业务认证。

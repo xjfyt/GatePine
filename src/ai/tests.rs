@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::Config;
+use crate::model::{Config, HostHeader};
 use axum::body::{Body, to_bytes};
 use std::sync::Arc;
 
@@ -42,6 +42,12 @@ fn validates_only_explicit_authenticated_collections() {
         |c| c.ai_targets[0].rpm = 1_000_001,
         |c| c.ai_targets[0].max_concurrency = 1025,
         |c| c.services[0].preserve_host = true,
+        |c| c.services[0].host_header = Some(Box::new(HostHeader::RequestName {})),
+        |c| {
+            c.services[0].host_header = Some(Box::new(HostHeader::Fixed {
+                value: "origin.test".into(),
+            }))
+        },
         |c| c.services[0].protocol = "tcp".into(),
         |c| c.services[0].server_name = "provider.example".into(),
         |c| c.services[0].endpoints[0].host = "localhost".into(),

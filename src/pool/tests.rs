@@ -476,6 +476,37 @@ fn changed_probe_authority_requires_fresh_health_but_keeps_live_count() {
 }
 
 #[test]
+fn changing_business_host_resets_passive_health_while_inflight_requests_stay_counted() {
+    let pool = Pool::new();
+    let mut service = spec();
+    service.endpoints.truncate(1);
+    let publish = |name: &str| {
+        let mut site = service.clone();
+        site.host_header = Some(Box::new(crate::model::HostHeader::Fixed {
+            value: name.into(),
+        }));
+        pool.reconcile(&Config {
+            services: vec![site.clone()],
+            ..Default::default()
+        });
+        pool.existing(&site).unwrap()
+    };
+    let old = publish("one.example");
+    let (_, pending) = pool.select(&old.spec).unwrap().start().unwrap();
+    for _ in 0..3 {
+        old.record_node(0, false, false);
+    }
+    assert!(pool.select(&old.spec).is_none());
+    assert!(Arc::ptr_eq(&old, &publish("one.example")));
+    let new = publish("two.example");
+    assert!(pool.existing(&old.spec).is_none());
+    assert!(pool.select(&new.spec).is_some());
+    assert_eq!(new.activity[0].count(), 1);
+    drop(pending);
+    assert_eq!(new.activity[0].count(), 0);
+}
+
+#[test]
 fn attempt_budget_caps_every_retry_and_never_refreshes_total() {
     let mut service = spec();
     let mut default = AttemptBudget::new(&service);

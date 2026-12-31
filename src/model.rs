@@ -75,6 +75,27 @@ pub struct Service {
     pub server_name: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aggregate_paths: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "read_host_header",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub host_header: Option<Box<HostHeader>>,
+}
+
+/// Business traffic only. Probe authority and TLS server name are independent.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "camelCase", deny_unknown_fields)]
+pub enum HostHeader {
+    RequestName {},
+    Fixed { value: String },
+}
+
+// Allow omission, never null or the positional form of a tagged enum.
+fn read_host_header<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<HostHeader>>, D::Error> {
+    object(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]

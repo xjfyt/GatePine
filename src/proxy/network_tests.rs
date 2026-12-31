@@ -1,5 +1,6 @@
 //! One-shot loopback peers. Use real TCP rather than intercepting the HTTP client.
 use super::*;
+use crate::model::HostHeader;
 use axum::http::{HeaderMap, HeaderValue};
 use http_body_util::{BodyExt, Full};
 use hyper::{
@@ -337,21 +338,36 @@ async fn health_host_selects_the_http_site_without_changing_business_traffic() {
             match (req.uri().path(), host) {
                 ("/ready", "status.example:8443") => StatusCode::OK.into_response(),
                 ("/ready", _) => StatusCode::NOT_FOUND.into_response(),
-                _ => host.to_owned().into_response(),
+                _ => {
+                    assert_eq!(req.headers()["x-forwarded-host"], "Shop.Example.:80");
+                    host.to_owned().into_response()
+                }
             }
         });
         let task = tokio::spawn(async move { axum::serve(origin, app).await.unwrap() });
         let client = Client::new().unwrap();
         let mut spec = service("http");
         spec.health_path = "/ready".into();
-        for preserve in [false, true] {
+        let fixed = HostHeader::Fixed {
+            value: "Shop.Example.:80".into(),
+        };
+        for (preserve, rule, want) in [
+            (false, None, default_host.as_str()),
+            (true, None, "Shop.Example."),
+            (false, Some(fixed), "Shop.Example.:80"),
+            (false, Some(HostHeader::RequestName {}), "shop.example"),
+            (true, None, "Shop.Example."),
+        ] {
             spec.preserve_host = preserve;
+            spec.host_header = rule.map(Box::new);
             spec.health_host.clear();
             assert!(!client.probe(&spec, &endpoint).await);
             spec.health_host = "status.example:8443".into();
             assert!(client.probe(&spec, &endpoint).await);
             let request = Request::get("/orders")
-                .header(HOST, "shop.example")
+                .header(HOST, "Shop.Example.:80")
+                .header("x-forwarded-host", "untrusted.example")
+                .header("connection", "host, x-forwarded-host")
                 .body(Body::empty())
                 .unwrap();
             let reply = exchange(
@@ -366,11 +382,6 @@ async fn health_host_selects_the_http_site_without_changing_business_traffic() {
             )
             .await
             .unwrap();
-            let want = if preserve {
-                "shop.example"
-            } else {
-                &default_host
-            };
             assert_eq!(reply.into_body().collect().await.unwrap().to_bytes(), want);
             spec.health_host = "other.example".into();
             assert!(!client.probe(&spec, &endpoint).await);
@@ -417,6 +428,9 @@ async fn health_host_controls_h2_authority_but_never_tls_sni_or_the_dial_address
             }
             spec.health_path = "/ready".into();
             spec.health_host = "status.example:9443".into();
+            spec.host_header = Some(Box::new(HostHeader::Fixed {
+                value: "business.example:443".into(),
+            }));
             assert!(client.probe(&spec, &endpoint).await);
             drop(client);
             peer.await.unwrap();
@@ -685,6 +699,110 @@ async fn stale_idle_origin_is_discarded_before_a_write() {
     })
     .await
     .expect("closed idle socket was retained");
+}
+
+#[tokio::test]
+async fn replay_keeps_the_fixed_host_and_logs_the_actual_second_endpoint() {
+    timeout(BUDGET, async {
+        let (first, primary) = listen().await;
+        let (second, secondary) = listen().await;
+        let expected = second.local_addr().unwrap().to_string();
+        let origin = tokio::spawn(async move {
+            for (listener, success) in [(first, false), (second, true)] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let head = read_head(&mut stream).await;
+                assert!(head.starts_with("get /retry?x=1 http/1.1"));
+                assert!(head.contains("\r\nhost: site.internal:80\r\n"));
+                assert!(head.contains("\r\nx-forwarded-host: public.example:8181\r\n"));
+                if success {
+                    stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let upstream = Service {
+            id: "orders".into(),
+            retries: 1,
+            endpoints: vec![primary, secondary],
+            host_header: Some(Box::new(HostHeader::Fixed {
+                value: "site.internal:80".into(),
+            })),
+            ..service("http")
+        };
+        let request = Request::get("/retry?x=1")
+            .header(HOST, "public.example:8181")
+            .body(Body::empty())
+            .unwrap();
+        let (response, target) = forward(
+            &Client::new().unwrap(),
+            &Pool::new(),
+            &CancellationToken::new(),
+            crate::pool::Backend {
+                service: &upstream,
+                group: None,
+            },
+            request,
+            "127.0.0.1:5555".parse().unwrap(),
+            false,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(target, expected);
+        origin.await.unwrap();
+    })
+    .await
+    .expect("second origin never received the replay");
+}
+
+#[tokio::test]
+async fn internal_requests_reject_business_host_rules_before_acquiring_any_pool() {
+    let client = Client::new().unwrap();
+    let shutdown = CancellationToken::new();
+    let (origin, endpoint) = listen().await;
+    drop(origin);
+    let upstream = Service {
+        aggregate_paths: vec!["/data".into()],
+        endpoints: vec![endpoint.clone()],
+        host_header: Some(Box::new(HostHeader::Fixed {
+            value: "site.internal".into(),
+        })),
+        ..service("http")
+    };
+    let request = Request::post("/v1/messages")
+        .extension(OriginOnly)
+        .body(Body::empty())
+        .unwrap();
+    assert!(
+        exchange(
+            &client,
+            &shutdown,
+            &upstream,
+            &endpoint,
+            request,
+            "127.0.0.1:5500".parse().unwrap(),
+            false,
+            &mut None,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        read_json(
+            &client,
+            &Pool::new(),
+            &shutdown,
+            crate::pool::Backend {
+                service: &upstream,
+                group: None
+            },
+            "/data",
+        )
+        .await
+        .is_none()
+    );
+    assert_eq!(client.pool_stats()["created"], 0);
 }
 
 #[tokio::test]

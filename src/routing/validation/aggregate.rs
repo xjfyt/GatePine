@@ -60,8 +60,9 @@ fn check_service(service: &Service, tcp_ports: &HashSet<u16>) -> Result<()> {
                 && ServerName::try_from(service.server_name.as_str()).is_ok()))
             && !service.llm
             && !service.preserve_host
+            && service.host_header.is_none()
             && service.retries == 0,
-        "服务 {id} 配置 aggregatePaths 时仅支持 HTTP 或已指定有效 serverName 的 HTTPS，须关闭 llm、preserveHost 和重试"
+        "服务 {id} 配置 aggregatePaths 时仅支持 HTTP 或已指定有效 serverName 的 HTTPS，须关闭 llm、preserveHost 和重试，不能指定 hostHeader"
     );
     let paths = &service.aggregate_paths;
     ensure!(

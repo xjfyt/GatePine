@@ -10,7 +10,7 @@
 > - `examples/mixed-site.json` — 本机 HTTP、TCP、UDP 组合示例
 >
 > **维护提示** — 修改配置字段、匹配优先级、默认值、资源校验或示例端口时同步核对
-> **最后验证** — 2027-01-01（macOS ARM64 独立实例实测混合站点、四层回包和配置恢复。另用回环请求核对可信代理、服务限额、业务密钥与调用方额度。稳定灰度与节点保持按配置模型静态核对）
+> **最后验证** — 2027-01-01（macOS ARM64 独立实例实测混合站点、四层回包和配置恢复。另用回环请求核对可信代理、服务限额、业务密钥与调用方额度。稳定灰度、节点保持和回源 Host 按配置模型静态核对）
 
 ## 一、配置的提交单位
 
@@ -54,7 +54,8 @@
 | `timeoutMs`、`retries` | 30,000 毫秒，额外重试 0 次 | 超时上限 3,600,000 毫秒，最多重试 5 次。HTTP 各次尝试共用等待响应头的预算，仅允许符合条件的无正文请求重试。四层只在连接建立阶段尝试其他节点 |
 | `maxInFlight` | 0，关闭并发限制 | HTTP、HTTPS、h2c 服务可设为 1 至 1,000,000。所有引用同一服务的路由共享名额，用尽即返回 503，不排队 |
 | `responseIdleMs` | 0，关闭正文空闲超时 | HTTP、HTTPS、h2c 服务可设为 1 至 86,400,000 毫秒。限制读取上游响应体时等待下一帧的时间。WebSocket 升级后不适用 |
-| `preserveHost`、`serverName` | 默认使用目标节点的主机信息 | HTTPS 可用 `serverName` 指定证书校验名与 SNI。开启 `preserveHost` 时保留客户端 Host，实际连接地址仍由节点决定 |
+| `serverName` | HTTPS 使用节点主机校验证书 | 仅 HTTPS 可指定 TLS 校验名，同时影响默认回源和探活主机 |
+| `preserveHost`、`hostHeader` | `false` 且省略 `hostHeader`，使用目标节点模式 | 仅 HTTP、HTTPS、h2c 的普通代理可选择其他模式。详见本节第 5 项 |
 | `allowIps`、`denyIps` | 空列表，无服务级来源限制 | 各最多 256 项，填写 IPv4、IPv6 或 CIDR。先拒绝黑名单，非空白名单只放行其中的地址 |
 | `llm` | `false` | 仅 `http`、`https`、`h2c` 允许设为 `true`。启用后对该服务的代理响应观察推理用量，普通服务不解析用量 |
 
@@ -109,6 +110,36 @@ SSH、数据库和缓存使用 `tcp` 服务。为每个独立入口建立监听�
 例如，为一个持续下载服务设置 `"maxInFlight": 16`、`"timeoutMs": 5000`、`"responseIdleMs": 30000`。第 17 个并发回源在名额仍满时被拒绝。已获准的请求须在 5 秒内收到响应头，此后每次等待上游正文的时限为 30 秒，下载总时长可以超过 30 秒。SSE 和 gRPC 的正常静默期可能较长，设置前先核对心跳周期。需要让普通查询不受下载占用时，可把两类流量分到不同服务并分别设置上限，同时核对后端能承受的总并发。
 
 可在 `GET /admin/v1/metrics` 的 `serviceLimits` 中检查在途数、拒绝数和正文超时数。两个开关均设为 0 可停用服务级保护。旧请求、升级连接和计数器如何随版本切换，见[业务流量处理](../04-modules/01-data-plane.md)。
+
+### 5、选择回源 Host
+
+当一个上游承载多个虚拟站点时，先确认它根据哪个名称选站。以下模式作用于该服务的普通代理请求，控制 HTTP/1.1 的 `Host` 或 HTTP/2 的 `:authority`。假设入站主机为 `Shop.Example.org.:8080`，HTTPS 节点为 `192.0.2.40:9443`，`serverName` 为 `origin.example.org`。
+
+| 模式 | 在服务对象中填写 | 该请求的回源主机 |
+|---|---|---|
+| 目标节点 | 省略两个字段，或仅填 `"preserveHost": false` | `origin.example.org:9443`。没有 `serverName` 时使用节点主机与端口 |
+| 客户端原始 Host | 只填 `"preserveHost": true` | `Shop.Example.org.:8080`。沿用旧行为，HTTP/1.1 可能省略回源协议的默认端口 |
+| 客户端主机名 | `"hostHeader": {"mode":"requestName"}` | `shop.example.org`。去端口和末尾点号，ASCII 字母转小写，IPv6 保留方括号 |
+| 指定 Host | `"hostHeader": {"mode":"fixed","value":"catalog.example.org:443"}` | `catalog.example.org:443`。保留字母大小写和显式端口，省略端口时不会附加节点端口 |
+
+例如，下面这项 `services[]` 配置用固定主机访问商品站点，另向状态站点探活。两类请求都连接 `192.0.2.40:9443`，握手时使用 `origin.example.org` 校验证书。请将示例地址和名称替换为实际值。
+
+```json
+{
+  "id": "catalog",
+  "protocol": "https",
+  "endpoints": [{"host": "192.0.2.40", "port": 9443}],
+  "serverName": "origin.example.org",
+  "hostHeader": {"mode": "fixed", "value": "catalog.example.org:443"},
+  "healthPath": "/ready",
+  "healthHost": "status.example.org"
+}
+```
+
+- 设置 `hostHeader` 时将 `preserveHost` 置为 `false` 或省略。恢复默认时移除 `hostHeader`，不要写 `null`。只有 `fixed` 需要且允许 `value`。
+- 固定值只填 ASCII 主机名、IPv4 或带方括号的 IPv6，可附加 1 至 65535 的十进制端口，整个值最长 259 字节。主机名总长最多 253 字节，每段 1 至 63 字节，可用字母、数字、下划线和非首尾短横线。省略末尾点号、协议、用户信息和路径。禁止通配符和变量。
+- 普通代理开启 `llm` 用量观察后仍可选择四种模式。[模型部署](./03-ai-gateway.md)引用的服务及 [`aggregatePaths` 非空的服务](./07-aggregate.md)只允许目标节点模式。若同一后端需要不同主机规则，分别建服务。
+- 变更前检查引用该服务的所有路由和灰度分组。通过[控制台](../11-hosts/05-service.md)预览并发布后，从上游分别核对业务请求与探活，确认实际选中的站点。选站异常时恢复原配置并重新发布。
 
 ## 三、路由与策略
 

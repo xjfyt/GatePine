@@ -58,6 +58,7 @@ pub(crate) async fn read_json(
         .iter()
         .any(|allowed| allowed == path)
         || service.preserve_host
+        || service.host_header.is_some()
         || service.retries != 0
     {
         return None;
@@ -132,13 +133,16 @@ async fn exchange(
             .map(|v| HeaderValue::from_str(v.as_str()))
             .transpose()?,
     };
+    let provider = req.method() == Method::POST && req.extensions().get::<OriginOnly>().is_some();
+    ensure!(
+        !provider || (service.host_header.is_none() && !service.preserve_host),
+        "AI 目标不能覆盖回源主机"
+    );
     let upstream = client
         .upstream(service, endpoint, host.as_ref(), ws)
         .await?;
     let internal_get = host.is_none() && req.extensions().get::<JsonRead>().is_some();
-    if !internal_get
-        && (req.method() != Method::POST || req.extensions().get::<OriginOnly>().is_none())
-    {
+    if !internal_get && !provider {
         headers::prepare(req.headers_mut(), host, peer, secure, ws)?;
         // Apply after hop-by-hop filtering, including Connection nominations.
         if let Some(id) = req.extensions().get::<crate::web::RequestId>().copied() {

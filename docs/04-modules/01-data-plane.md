@@ -9,7 +9,7 @@
 > - `src/routing.rs` — 域名、完整路径段和请求条件匹配
 > - `src/policy.rs` — IP、速率、请求体、跨域、凭据与头处理
 > - `src/tls.rs` — 证书索引与 HTTPS 终止
-> - `src/proxy.rs` — 上游协议、转发与重试
+> - `src/proxy.rs`、`src/proxy/client.rs`、`src/proxy/headers.rs` — 上游协议、主机选择、转发与重试
 > - `src/pool.rs` — 节点选择、解析与健康状态
 > - `src/files.rs` — 站点文件、导航回退与条件请求
 > - `src/stream.rs`、`src/metrics/writer.rs`、`src/proxy/websocket.rs` — TCP、TLS 透传、UDP 会话与升级后的隧道写入
@@ -17,7 +17,7 @@
 > - `src/metrics.rs`、`src/metrics/targets.rs`、`src/web/grpc.rs`、`src/llm.rs` — 分钟、会话、RPC、接口与可选推理统计
 >
 > **维护提示** — 修改选路顺序、协议适配、策略、回源、缓冲或超时后复核
-> **最后验证** — 2027-01-01（macOS ARM64 源码核对及本地回环验证，涵盖来源热更新、调用方授权、并发隔离、上游空闲超时、四层与 WebSocket 计量和原生 gRPC 终态。本文未做跨平台实流验收）
+> **最后验证** — 2027-01-01（macOS ARM64 源码核对及本地回环验证，涵盖来源热更新、调用方授权、并发隔离、上游空闲超时、四层与 WebSocket 计量和原生 gRPC 终态。回源 Host 模式按接口设计静态核对。本文未做跨平台实流验收）
 
 ## 一、先确定协议边界
 
@@ -120,9 +120,11 @@ curl --noproxy '*' --resolve demo.example.com:8080:127.0.0.1 -i -X OPTIONS \
 
 ### 1、网络目标与请求头
 
-连接目标来自服务节点。启用 `preserveHost` 时，原请求的主机名用于 HTTP Host 或 HTTP/2 authority。其他情况下优先用 HTTPS 的 `serverName` 和节点端口，未指定时使用节点地址。HTTPS 校验名由 `serverName` 或节点主机名决定。回源信任根可以通过进程启动时读取的 `GATEPINE_UPSTREAM_CA` 附加 PEM CA 文件。入站站点证书和回源信任根独立管理。
+普通代理在入站主机检查、选路及服务选择之后，按该服务的[回源 Host 模式](../03-config/01-configuration.md)构造 HTTP/1.1 的 `Host` 或 HTTP/2 的 `:authority`。默认使用 HTTPS 的 `serverName` 或节点主机，配合节点端口。`preserveHost` 沿用客户端主机，`hostHeader` 可改用去端口的客户端主机名或指定字面量。重试换节点时仍遵循同一服务的规则。
 
-普通代理转发前清理逐跳头和客户端提供的转发来源，包括 `Forwarded`、`X-Real-IP` 和 `X-Forwarded-*`。用解析出的单个客户端 IP 重建 `X-Forwarded-For` 与 `X-Real-IP`。原始主机和协议取自网关收到的实际请求。例如前置代理终止 TLS 后用 HTTP 访问网关，`X-Forwarded-Proto` 为 `http`。AI 动作另行构造供应商请求头。
+连接目标只来自选中的服务节点。自定义业务主机不会触发对该名称的额外解析，也不改变[探活主机](./03-dns.md)。HTTPS 校验名由 `serverName` 或节点主机名决定。回源信任根可以通过进程启动时读取的 `GATEPINE_UPSTREAM_CA` 附加 PEM CA 文件。入站站点证书和回源信任根独立管理。
+
+普通代理转发前清理逐跳头和客户端提供的转发来源，包括 `Forwarded`、`X-Real-IP` 和 `X-Forwarded-*`。用解析出的单个客户端 IP 重建 `X-Forwarded-For` 与 `X-Real-IP`。`X-Forwarded-Host` 使用入站主机，仍保留客户端显式发送的端口。修改回源 Host 不会覆盖该字段。转发协议取自网关收到的实际请求。例如前置代理终止 TLS 后用 HTTP 访问网关，`X-Forwarded-Proto` 为 `http`。AI 动作另行构造供应商请求头。
 
 上游池键区分事件循环、网络目标、校验名称、HTTP 主机、明文 HTTP/2 和 WebSocket。每个线程保留最近四个池的弱引用，命中时仍检查完整键，至多一秒后重新查表。弱引用不会延长空闲连接的寿命。所有工作线程合计默认最多缓存 256 个池，`GATEPINE_POOL_KEYS` 可设置为 1 至 1024。每个普通池默认保留至多 32 个基础空闲连接，明文 HTTP/1.1 在繁忙时还可从全实例共享的 256 个额外名额中借用至多 32 个，可用环境变量 `GATEPINE_POOL_IDLE` 设置为 1 到 256。h2c 和 WebSocket 的池只保留 1 个空闲连接，空闲回收时间为 30 秒。
 

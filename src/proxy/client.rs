@@ -2,14 +2,14 @@
 //! The pool's key must include all three, even when many routes share an address.
 use super::http1;
 use crate::{
-    model::{Endpoint, Service},
+    model::{Endpoint, HostHeader, Service},
     pool::{AddressLease, Resolver},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
     body::Body,
     extract::Request,
-    http::{HeaderValue, Uri, uri::Authority},
+    http::{HeaderValue, Uri, header::HOST, uri::Authority},
     response::Response,
 };
 use hyper_rustls::{FixedServerNameResolver, HttpsConnector};
@@ -84,6 +84,9 @@ struct Key {
     port: u16,
     server_name: Option<String>,
     authority: Option<HeaderValue>,
+    // A fixed literal retains even an explicit default port. A legacy
+    // preserveHost request with the same bytes can use a different Host.
+    literal: bool,
     secure: bool,
     h2c: bool,
     websocket: bool,
@@ -134,6 +137,7 @@ pub(super) enum Upstream {
 pub(super) struct Negotiated {
     client: Hyper<Dial, Body>,
     uri: Uri,
+    explicit_host: Option<HeaderValue>,
 }
 
 impl Upstream {
@@ -146,6 +150,9 @@ impl Upstream {
                     parts.path_and_query = Some(path.clone());
                 }
                 *request.uri_mut() = Uri::from_parts(parts)?;
+                if let Some(host) = &upstream.explicit_host {
+                    request.headers_mut().insert(HOST, host.clone());
+                }
                 Ok(upstream.client.request(request).await?.map(Body::new))
             }
         }
@@ -196,6 +203,13 @@ fn authority(host: &str) -> Result<Authority> {
         "非法回源主机"
     );
     Ok(value)
+}
+
+fn request_name(original: Option<&HeaderValue>) -> Result<String> {
+    let value = authority(original.context("缺少客户端主机")?.to_str()?)?;
+    let name = value.host().trim_end_matches('.');
+    ensure!(!name.is_empty(), "缺少客户端主机");
+    Ok(name.to_ascii_lowercase())
 }
 
 impl Client {
@@ -272,14 +286,9 @@ impl Client {
         };
         // The health checker has no inbound Host. Override only its HTTP
         // authority, leaving the endpoint, TLS identity and normal traffic alone.
-        let Ok(authority) = (!service.health_host.is_empty())
-            .then(|| HeaderValue::from_str(&service.health_host))
-            .transpose()
-        else {
-            return false;
-        };
+        let host = (!service.health_host.is_empty()).then_some(service.health_host.as_bytes());
         let Ok(client) = self
-            .for_authority(service, endpoint, authority.as_ref(), false)
+            .for_authority(service, endpoint, host, false, false)
             .await
         else {
             return false;
@@ -333,20 +342,32 @@ impl Client {
         original: Option<&HeaderValue>,
         ws: bool,
     ) -> Result<Arc<Upstream>> {
-        self.for_authority(
-            service,
-            endpoint,
-            original.filter(|_| service.preserve_host),
-            ws,
-        )
-        .await
+        // Borrow static overrides and the existing Host until a cache miss.
+        // Only requestName needs a normalized value on the hot path.
+        let normalized;
+        let (host, literal) = match service.host_header.as_deref() {
+            None => (
+                original
+                    .filter(|_| service.preserve_host)
+                    .map(HeaderValue::as_bytes),
+                false,
+            ),
+            Some(HostHeader::Fixed { value }) => (Some(value.as_bytes()), true),
+            Some(HostHeader::RequestName {}) => {
+                normalized = request_name(original)?;
+                (Some(normalized.as_bytes()), false)
+            }
+        };
+        self.for_authority(service, endpoint, host, literal, ws)
+            .await
     }
 
     async fn for_authority(
         &self,
         service: &Service,
         endpoint: &Endpoint,
-        authority: Option<&HeaderValue>,
+        authority: Option<&[u8]>,
+        literal: bool,
         ws: bool,
     ) -> Result<Arc<Upstream>> {
         let secure = service.protocol == "https";
@@ -368,7 +389,8 @@ impl Client {
                     && key.reactor == reactor
                     && key.port == endpoint.port
                     && key.host == endpoint.host
-                    && key.authority.as_ref() == authority
+                    && key.authority.as_ref().map(HeaderValue::as_bytes) == authority
+                    && key.literal == literal
                     && key.server_name.as_deref() == server_name
                     && key.secure == secure
                     && key.h2c == h2c
@@ -390,9 +412,8 @@ impl Client {
             port: endpoint.port,
             server_name: server_name.map(str::to_owned),
             // Avoid retaining any inbound buffer in the registry.
-            authority: authority
-                .map(|h| HeaderValue::from_bytes(h.as_bytes()))
-                .transpose()?,
+            authority: authority.map(HeaderValue::from_bytes).transpose()?,
+            literal,
             secure,
             h2c,
             websocket: ws,
@@ -507,10 +528,11 @@ impl Client {
         tcp.set_connect_timeout(Some(Duration::from_secs(10)));
         if !key.secure && !key.h2c && !key.websocket {
             self.start_sweeper();
-            // Match Hyper's generated Host header, including default-port elision.
-            let host = match host.port_u16() {
-                None | Some(80) => HeaderValue::from_str(host.host())?,
-                Some(_) => HeaderValue::from_str(host.as_str())?,
+            // Keep Hyper's default-port elision for legacy modes only.
+            let host = if !key.literal && matches!(host.port_u16(), None | Some(80)) {
+                HeaderValue::from_str(host.host())?
+            } else {
+                HeaderValue::from_str(host.as_str())?
             };
             return Ok(Upstream::Http(Arc::new(http1::Pool::new(
                 tcp,
@@ -520,6 +542,14 @@ impl Client {
                 self.burst.clone(),
             ))));
         }
+        // Hyper generates HTTP/1 Host without default ports and normalizes
+        // leading zeros. Supply the configured literal for these transports.
+        // For TLS + ALPN the same bytes also populate HTTP/2 :authority.
+        let explicit_host = if key.literal && !key.h2c && host.port().is_some() {
+            key.authority.clone()
+        } else {
+            None
+        };
         let uri = Uri::builder()
             .scheme(scheme)
             .authority(host)
@@ -547,13 +577,69 @@ impl Client {
             .http2_only(key.h2c)
             .retry_canceled_requests(false)
             .build(Dial { target, connector });
-        Ok(Upstream::Other(Box::new(Negotiated { client, uri })))
+        Ok(Upstream::Other(Box::new(Negotiated {
+            client,
+            uri,
+            explicit_host,
+        })))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_name_strips_ports_and_trailing_dots_but_keeps_ipv6_brackets() {
+        for (input, expected) in [
+            ("Shop.Example.:8080", "shop.example"),
+            ("LOCALHOST.", "localhost"),
+            ("192.0.2.1:443", "192.0.2.1"),
+            ("[2001:DB8::1]:80", "[2001:db8::1]"),
+        ] {
+            assert_eq!(
+                request_name(Some(&HeaderValue::from_static(input))).unwrap(),
+                expected
+            );
+        }
+        assert!(request_name(None).is_err());
+        for invalid in [".", "user@shop.example", "shop.example/path"] {
+            assert!(request_name(Some(&HeaderValue::from_static(invalid))).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn normalized_hosts_share_one_bounded_registry_without_retaining_raw_values() {
+        let mut client = Client::new().unwrap();
+        client.key_limit = 2;
+        let service = Service {
+            protocol: "http".into(),
+            host_header: Some(Box::new(HostHeader::RequestName {})),
+            ..Default::default()
+        };
+        let endpoint = Endpoint {
+            host: "127.0.0.1".into(),
+            port: 80,
+            ..Default::default()
+        };
+        let resolve = async |text: &'static str| {
+            let host = HeaderValue::from_static(text);
+            client
+                .upstream(&service, &endpoint, Some(&host), false)
+                .await
+                .unwrap()
+        };
+        let first = resolve("Tenant.example.:8443").await;
+        assert!(Arc::ptr_eq(&first, &resolve("tenant.example:80").await));
+        assert_eq!(client.pool_stats()["created"], 1);
+        assert!(!Arc::ptr_eq(&first, &resolve("second.example").await));
+        resolve("third.example").await;
+        let stats = client.pool_stats();
+        assert_eq!(stats["created"], 3);
+        assert!(stats["registered"].as_u64().unwrap() <= 2);
+        assert!(stats["evicted"].as_u64().unwrap() >= 1);
+        assert!(!stats.to_string().contains("example"));
+    }
 
     #[test]
     fn registry_capacity_has_a_default_and_rejects_invalid_values() {

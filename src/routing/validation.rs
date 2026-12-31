@@ -1,6 +1,6 @@
 //! Validate a whole candidate together, including cross-resource conflicts.
 use super::{bare, normalize_path, specificity};
-use crate::model::{AffinitySource, Config, Route, Service};
+use crate::model::{AffinitySource, Config, HostHeader, Route, Service};
 use anyhow::{Context, Result, bail, ensure};
 use axum::http::{HeaderName, HeaderValue, Method, uri::PathAndQuery};
 use std::{
@@ -9,6 +9,8 @@ use std::{
 };
 
 mod aggregate;
+#[cfg(test)]
+mod host_tests;
 pub(crate) use aggregate::check_admin_port;
 
 fn identifier(id: &str, max: usize) -> bool {
@@ -58,22 +60,34 @@ fn valid_note(note: &str) -> bool {
         && !note.contains(['\u{2028}', '\u{2029}'])
 }
 
-fn valid_health_host(value: &str) -> bool {
+fn parse_health_host(value: &str) -> Option<http::uri::Authority> {
     // Authority also accepts userinfo and empty ports. For probes we accept
     // only a host, optionally followed by an explicit non-zero TCP port.
     if value.len() > 259 || value.contains('@') {
-        return false;
+        return None;
     }
-    let Ok(authority) = value.parse::<http::uri::Authority>() else {
-        return false;
-    };
+    let authority = value.parse::<http::uri::Authority>().ok()?;
     let host = authority.host();
     let valid = if host.starts_with('[') {
         host.ends_with(']') && bare(host).parse::<std::net::Ipv6Addr>().is_ok()
     } else {
         hostname(host, true)
     };
-    valid && (host.len() == value.len() || authority.port_u16().is_some_and(|port| port > 0))
+    (valid && (host.len() == value.len() || authority.port_u16().is_some_and(|port| port > 0)))
+        .then_some(authority)
+}
+
+fn valid_fixed_host(value: &str) -> bool {
+    let Some(authority) = parse_health_host(value) else {
+        return false;
+    };
+    // The new field requires a complete decimal port suffix. Keep existing
+    // healthHost parsing compatible with stored snapshots.
+    let suffix = &value[authority.host().len()..];
+    suffix.is_empty()
+        || suffix
+            .strip_prefix(':')
+            .is_some_and(|port| port.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn check_service(service: &Service) -> Result<()> {
@@ -112,7 +126,7 @@ fn check_service(service: &Service) -> Result<()> {
         service.health_host.is_empty()
             || (!health.is_empty()
                 && matches!(service.protocol.as_str(), "http" | "https" | "h2c")
-                && valid_health_host(&service.health_host)),
+                && parse_health_host(&service.health_host).is_some()),
         "服务 {id} 的 healthHost 需同时设置 HTTP 探活路径，主机名或 IP 可附带有效端口"
     );
     let budget = if service.timeout_ms == 0 {
@@ -133,6 +147,22 @@ fn check_service(service: &Service) -> Result<()> {
         !service.preserve_host || matches!(service.protocol.as_str(), "http" | "https" | "h2c"),
         "服务 {id} 的 preserveHost 仅适用于 HTTP 服务"
     );
+    if let Some(header) = service.host_header.as_deref() {
+        ensure!(
+            matches!(service.protocol.as_str(), "http" | "https" | "h2c"),
+            "服务 {id} 的 hostHeader 仅适用于 HTTP、HTTPS 或 h2c"
+        );
+        ensure!(
+            !service.preserve_host,
+            "服务 {id} 的 hostHeader 不能与 preserveHost=true 同时使用"
+        );
+        if let HostHeader::Fixed { value } = header {
+            ensure!(
+                valid_fixed_host(value),
+                "服务 {id} 的 hostHeader.value 须为主机名、IPv4 或方括号 IPv6，可附加 1 至 65535 的十进制端口"
+            );
+        }
+    }
     ensure!(
         service.timeout_ms <= 3_600_000 && service.retries <= 5,
         "服务 {id} 超时上限为 3600000 毫秒，重试次数上限为 5"
