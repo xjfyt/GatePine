@@ -1,0 +1,158 @@
+"""Conservative import of plain HTTP and stream blocks. Source data is synthetic."""
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.migrate import nginx  # noqa: E402
+
+
+def site(body):
+    return "server { listen 8081; server_name portal.example; " + body + " }"
+
+
+def stream_server(body):
+    return "stream { server { " + body + " } }"
+
+
+class NginxContexts(unittest.TestCase):
+    def test_expansion_bounded_before_attaching_any_of_the_site(self):
+        multi = " ".join(f"shop{n}.example" for n in range(600))
+        path = "/" + "x" * 16000
+        huge = "server {server_name " + multi + ";location " + path + " {proxy_pass http://app;}}"
+        cfg = nginx(huge + site("location / {proxy_pass http://other;}"))
+        self.assertIn("8 MiB", str(cfg["skipped"]))
+        self.assertEqual(len(cfg["config"]["routes"]), 1)
+        self.assertEqual(len(cfg["config"]["listeners"]), 1)
+        self.assertEqual(len(cfg["config"]["services"]), 1)
+        self.assertEqual(cfg["config"]["services"][0]["id"], "svc-1")
+        self.assertEqual(cfg["config"]["services"][0]["endpoints"][0]["host"], "other")
+
+    def test_namespaces_and_stream_defaults(self):
+        report = nginx("""
+          http {
+            upstream app { server origin.example; }
+            server { listen 8090; server_name portal.example; location / { proxy_pass http://app; } }
+          }
+          stream {
+            upstream app { server 192.0.2.1:5440 weight=2; server [2001:db8::1]:5441 backup; }
+            server {
+              listen 0.0.0.0:8100;
+              proxy_pass app;
+              proxy_half_close on;
+              proxy_connect_timeout 1500ms;
+              proxy_timeout 15m;
+              deny 192.0.2.1;
+              allow 192.0.2.0/24;
+              allow 2001:db8::/32;
+              deny all;
+            }
+            server { listen [::]:8100 udp reuseport; proxy_pass 192.0.2.99:53; }
+          }""")
+        self.assertFalse(report["skipped"])
+        config = report["config"]
+        self.assertEqual([l["protocol"] for l in config["listeners"]], ["http", "tcp", "udp"])
+        self.assertTrue(all(l["bind"] == "127.0.0.1" for l in config["listeners"]))
+        http, tcp, udp = config["services"]
+        self.assertEqual(http["endpoints"][0]["port"], 80)
+        self.assertEqual([e["port"] for e in tcp["endpoints"]], [5440, 5441])
+        self.assertEqual(tcp["endpoints"][0]["weight"], 2)
+        self.assertTrue(tcp["endpoints"][1]["backup"])
+        self.assertEqual(tcp["denyIps"], ["192.0.2.1"])
+        self.assertEqual(tcp["allowIps"], ["192.0.2.0/24", "2001:db8::/32"])
+        self.assertEqual((tcp["timeoutMs"], udp["timeoutMs"]), (1500, 60000))
+        first, second = config["routes"][1:]
+        self.assertEqual((first["idleSeconds"], second["idleSeconds"]), (900, 600))
+
+    def test_isolate_contexts_and_deny_unsupported_inheritance(self):
+        good = site("location / { proxy_pass http://app; }")
+        stream = stream_server("listen 8082; proxy_pass example.org:22;")
+        result = nginx("http { " + good + " include secret-file; } " + stream)
+        self.assertEqual([l["protocol"] for l in result["config"]["listeners"]], ["tcp"])
+        self.assertNotIn("secret-file", str(result))
+        self.assertTrue(result["skipped"])
+        for config in [
+            "include extra; " + good, "http { " + good + " } " + good,
+            stream + stream, "stream { deny all; server {listen 20; proxy_pass app:21;} }",
+            "stream { upstream app { server db; } server { listen 20; proxy_pass app; } }",
+        ]:
+            with self.subTest(config=config):
+                result = nginx(config)
+                self.assertTrue(result["skipped"])
+                self.assertFalse(any(result["config"].values()))
+
+    def test_tcp_collisions_reported_before_adding_any_services(self):
+        http = "http { " + site("location / {proxy_pass http://origin;}") + " }"
+        stream = stream_server("listen 8081; proxy_pass origin:22;")
+        for config in [http + stream, stream + http]:
+            result = nginx(config)
+            self.assertTrue(result["skipped"])
+            for kind in ("routes", "services", "listeners"):
+                self.assertEqual(len(result["config"][kind]), 1)
+
+    def test_no_silent_access_timeout_or_protocol_changes(self):
+        extra = "listen 1234; proxy_pass db:5432;"
+        for config in [
+            "listen 443 ssl; proxy_pass origin:443;", "listen 80; proxy_pass $name;",
+            "listen 53 udp; proxy_pass dns:53; proxy_responses 1;",
+            "listen 80 proxy_protocol; proxy_pass 127.0.0.1:8080;",
+            "listen 80; proxy_pass origin;", "listen 80; proxy_pass unix:/hidden-value;",
+            *(extra + suffix for suffix in [
+                "proxy_timeout 1500ms;", "proxy_timeout 0;", "proxy_timeout 2d;",
+                "proxy_connect_timeout 2h;", "proxy_ssl on;", "proxy_half_close off;",
+                "deny all;", "deny unix:;", "allow 192.0.2.2;", "allow 192.0.2.0/24; deny 192.0.2.10; deny all;",
+                "allow 192.0.2.1; deny all; allow 198.51.100.1;", "deny 192.0.2.12/30x;",
+            ]),
+        ]:
+            with self.subTest(config=config):
+                result = nginx(stream_server(config))
+                self.assertTrue(result["skipped"])
+                self.assertNotIn("hidden-value", str(result))
+                self.assertFalse(any(result["config"].values()))
+
+    def test_proxy_rewrite_inherited_acl_and_origin_headers(self):
+        result = nginx(site("""
+          allow 192.0.2.0/24;
+          deny all;
+          proxy_http_version 1.1;
+          proxy_set_header Host $http_host;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto $scheme;
+          location /api/ {proxy_pass http://app/current/;}
+          location /old {deny 198.51.100.1; proxy_pass http://app/new;}
+        """))
+        self.assertFalse(result["skipped"])
+        self.assertIn("直连 IP", str(result["warnings"]))
+        cfg = result["config"]
+        self.assertEqual([r["rewritePrefix"] for r in cfg["routes"]], ["/current", "/new"])
+        self.assertEqual(cfg["services"][0]["allowIps"], ["192.0.2.0/24"])
+        self.assertTrue(cfg["services"][0]["preserveHost"])
+        self.assertEqual(cfg["services"][1]["denyIps"], ["198.51.100.1"])
+        self.assertEqual(cfg["services"][1]["allowIps"], [])
+
+    def test_reject_complex_actions_without_fallback_or_leaking_values(self):
+        for args in [
+            "proxy_pass http://app/new;", "proxy_pass http://app/new/?key=hidden-value;",
+            "proxy_pass http://app/$uri;", "proxy_pass http://app/../admin/;",
+            "proxy_pass http://app; proxy_set_header Authorization hidden-value;",
+            "proxy_pass http://app; proxy_set_header Host $host; proxy_set_header host $host;",
+            "proxy_pass http://app; proxy_set_header X-Real-IP hidden-value;",
+            "proxy_pass http://app; return 308 https://portal.example/app;",
+            "return 302 https://hidden-value@new.example/;", "return 301 https://app/$request_uri;",
+            "return 308 https://app/path?token=hidden-value;", "return 302 /local;",
+        ]:
+            with self.subTest(args=args):
+                result = nginx(site("location / {proxy_pass http://app;} location /api/ {" + args + "}"))
+                self.assertTrue(result["skipped"])
+                self.assertFalse(any(result["config"].values()))
+                self.assertNotIn("hidden-value", str(result))
+
+    def test_server_redirect(self):
+        result = nginx(site("return 301 https://portal.example:443/new;"))
+        self.assertFalse(result["skipped"])
+        route = result["config"]["routes"][0]
+        self.assertEqual(route["pathPrefix"], "/")
+        self.assertEqual(route["redirectCode"], 301)
+        self.assertEqual(route["redirect"], "https://portal.example:443/new")
+        self.assertEqual(result["config"]["services"], [])

@@ -51,67 +51,117 @@ def endpoint(address, default=None, weight=1, backup=False):
     return dict(host=host, port=number(port or default), weight=number(weight, 1000), backup=backup)
 
 
+def checked_path(value):
+    require(isinstance(value, str) and len(value) <= 16384
+            and re.fullmatch(r"/[a-zA-Z0-9._~/\-]*", value)
+            and "//" not in value and not {".", ".."}.intersection(value.split("/")),
+            "仅支持普通路径前缀")
+    return value
+
+
+def fixed_redirect(code, url):
+    require(type(code) is int and code in (301, 302, 303, 307, 308)
+            and isinstance(url, str) and len(url) <= 8192, "重定向状态或地址无效")
+    match = re.fullmatch(r"https?://([^/]+)(/.*)?", url)
+    require(match, "重定向仅支持固定 HTTP(S) 地址")
+    destination = endpoint(match[1], 80)["host"]
+    if re.fullmatch(r"(?:[0-9]+|0x[a-f0-9]*)", destination.split(".")[-1]):
+        try:
+            ipaddress.IPv4Address(destination)
+        except ValueError:
+            raise Unsupported("重定向目标中的数字地址需要手工核对") from None
+    checked_path(match[2] or "/")
+    return dict(action="redirect", redirectCode=code, redirect=url)
+
+
 class Draft:
     def __init__(self):
         self.config = dict(listeners=[], services=[], routes=[], certificates=[], policies=[])
         self.warnings = []
         self.skipped = []
-        self.keys = set()
+        self._warnings = set()
+        self.keys = {}
         self.services = {}
+        # Bound expansion from an upstream group or a many-domain server. Leave
+        # room for the envelope when sending a compact candidate to /preview.
+        self.remaining = 8 * 1024 * 1024 - 4096
 
     def warn(self, where, reason):
-        self.warnings.append(dict(at=where, reason=reason))
+        if (where, reason) not in self._warnings:
+            self._warnings.add((where, reason))
+            self.warnings.append(dict(at=where, reason=reason))
 
     def skip(self, where, reason):
         self.skipped.append(dict(at=where, reason=reason))
 
-    def add(self, where, port, domains, targets):
-        """Validate every branch before adding a site to avoid partial fallback."""
+    def add(self, where, port, domains, targets, protocol="http"):
+        """Stage all resources before adding a site to avoid partial fallback."""
         require(domains and targets, "缺少明确的域名或目标")
-        require(len(self.keys) + len(domains) * len(targets) <= 32768, "路由数量超过 32768")
-        new_signatures = set()
-        for _, _, _, service in targets:
+        routes = self.config["routes"]
+        require(len(routes) + len(domains) * len(targets) <= 32768, "路由数量超过 32768")
+        listener_id = f"{protocol}-{port}"
+        listener = dict(id=listener_id, protocol=protocol, bind="127.0.0.1", port=port)
+        listeners = self.config["listeners"]
+        fresh = listener not in listeners
+        if fresh:
+            require(len(listeners) < 512, "监听器数量超过 512")
+            require(not any(item["port"] == port and protocol != "udp" and item["protocol"] != "udp"
+                            for item in listeners), "回环地址的 TCP 端口已占用")
+        remaining = self.remaining
+
+        def reserve(item):
+            nonlocal remaining
+            remaining -= len(json.dumps(item, separators=(",", ":"))) + 1
+            require(remaining >= 0, "展开后草案接近管理请求 8 MiB 限额，请拆分迁移")
+
+        if fresh:
+            reserve(listener)
+        pending, service_ids, prepared = [], {}, []
+        for path, methods, action, service in targets:
+            prefix = checked_path(path).rstrip("/") or "/"
+            if prefix != "/":
+                self.warn(where, "按完整路径段匹配，需核对尾斜杠、同名前缀及重定向行为")
             if service:
                 nodes = service["endpoints"]
                 require(1 <= len(nodes) <= 256, "服务节点数量超限")
                 require(len({(e["host"], e["port"]) for e in nodes}) == len(nodes), "服务节点重复")
-                new_signatures.add(json.dumps(service, sort_keys=True))
-        require(len(self.services.keys() | new_signatures) <= 4096, "服务数量超过 4096")
-        rules = []
+                signature = json.dumps(service, sort_keys=True)
+                sid = self.services.get(signature) or service_ids.get(signature)
+                if not sid:
+                    size = len(self.services) + len(service_ids)
+                    require(size < 4096, "服务数量超过 4096")
+                    sid = service_ids[signature] = f"svc-{size + 1}"
+                    pending.append(dict(id=sid, **service))
+                    reserve(pending[-1])
+                action = dict(serviceId=sid, **action)
+            prepared.append((prefix, methods, action))
+
+        additions, keys = [], {}
         for domain in domains:
-            host = hostname(domain, wildcard=True)
+            host = hostname(domain, wildcard=True) if protocol == "http" else "*"
             if host.startswith("*."):
                 self.warn(where, "通配域名只匹配单标签，请核对深层子域名")
-            for path, methods, action, service in targets:
-                require(isinstance(path, str) and len(path) <= 16384
-                        and re.fullmatch(r"/[a-zA-Z0-9._~/\-]*", path)
-                        and "//" not in path and not {".", ".."}.intersection(path.split("/")),
-                        "仅支持普通路径前缀")
-                prefix = path.rstrip("/") or "/"
-                if prefix != "/":
-                    self.warn(where, "按完整路径段匹配，需核对尾斜杠、同名前缀及重定向行为")
-                key = (port, host, prefix)
-                require(key not in self.keys, "同端口、域名、路径已有规则，需手工消歧")
-                rules.append((key, methods, action, service))
-        require(len({rule[0] for rule in rules}) == len(rules), "存在重复路径")
-        listener_id = "http-" + str(port)
-        listener = dict(id=listener_id, protocol="http", bind="127.0.0.1", port=port)
-        if listener not in self.config["listeners"]:
-            require(len(self.config["listeners"]) < 1024, "监听器数量超过 1024")
-            self.config["listeners"].append(listener)
-        for key, methods, action, service in rules:
-            self.keys.add(key)
-            routes = self.config["routes"]
-            route = dict(id=f"route-{len(routes) + 1}", listenerId=listener_id, host=key[1],
-                         pathPrefix=key[2], methods=methods, **action)
-            if service:
-                signature = json.dumps(service, sort_keys=True)
-                if signature not in self.services:
-                    sid = f"svc-{len(self.services) + 1}"
-                    self.services[signature] = sid
-                    self.config["services"].append(dict(id=sid, **service))
-                route["serviceId"] = self.services[signature]
-            routes.append(route)
+            for prefix, methods, action in prepared:
+                key = (listener_id, host, prefix)
+                require(key not in keys, "存在重复路径")
+                previous, count = self.keys.get(key, (set(), 0))
+                require(not count or (previous and methods and previous.isdisjoint(methods)),
+                        "同协议、端口、域名和路径已有重叠规则，需手工消歧")
+                require(count < 256, "同级路由超过 256 条")
+                keys[key] = (previous.union(methods), count + 1)
+                route = dict(id=f"route-{len(routes) + len(additions) + 1}", listenerId=listener_id, **action)
+                if protocol == "http":
+                    route.update(host=host, pathPrefix=prefix, methods=methods)
+                reserve(route)
+                additions.append(route)
+
+        if fresh:
+            listeners.append(listener)
+        self.remaining = remaining
+        self.keys.update(keys)
+        self.services.update(service_ids)
+        self.config["services"].extend(pending)
+        routes.extend(additions)
 
     def report(self):
         if not self.config["routes"] and not self.skipped:
@@ -160,6 +210,25 @@ def group(nodes, allowed, blocks=()):
     for node in nodes:
         require(node.name in allowed and (node.children is not None) == (node.name in blocks),
                 f"第 {node.line} 行指令需手工处理，保留整组配置待复核")
+        if node.name in ("allow", "deny"):
+            result.setdefault("access", []).append(node)
+            continue
+        if node.name == "proxy_set_header":
+            headers = result.setdefault("proxy_set_header", {})
+            require(len(node.args) == 2, "自定义代理头需手工迁移")
+            key, value = node.args[0].lower(), node.args[1]
+            allowed_values = {
+                "host": ("$host", "$http_host"),
+                "x-real-ip": ("$remote_addr",),
+                "x-forwarded-for": ("$remote_addr", "$proxy_add_x_forwarded_for"),
+                "x-forwarded-proto": ("$scheme",),
+            }
+            require(key not in headers and value in allowed_values.get(key, ()),
+                    f"第 {node.line} 行自定义代理头需手工迁移")
+            headers[key] = value
+            continue
+        if node.name == "proxy_http_version":
+            require(node.args == ["1.1"], "仅支持指定 HTTP/1.1 代理")
         require(node.name not in result or node.name in blocks, f"第 {node.line} 行重复配置")
         if node.name in blocks:
             result.setdefault(node.name, []).append(node)
@@ -168,42 +237,81 @@ def group(nodes, allowed, blocks=()):
     return result
 
 
-def upstream(nodes):
+def access_rules(nodes):
+    """Only convert first-match ACLs expressible as deny before allow."""
+    if not nodes:
+        return {}
+    deny, allow = [], []
+    for index, node in enumerate(nodes):
+        require(len(node.args) == 1, "来源规则参数无效")
+        is_deny = node.name == "deny"
+        entry = node.args[0]
+        if entry == "all":
+            require(index == len(nodes) - 1 and bool(allow) == is_deny,
+                    "仅支持先拒绝后允许并以 deny all 结尾的白名单，或独立黑名单")
+            break
+        require(not is_deny or not allow, "来源规则先后顺序无法等价转换")
+        try:
+            require(re.fullmatch(r"[a-fA-F0-9.:]+(?:/[0-9]{1,3})?", entry), "来源 IP 或网段无效")
+            network = ipaddress.ip_network(entry)
+        except ValueError:
+            raise Unsupported("来源 IP 或网段无效") from None
+        require(network.version == 4 or network.network_address.ipv4_mapped is None,
+                "映射 IPv6 来源规则需要手工复核")
+        (deny if is_deny else allow).append(str(network if "/" in entry else network.network_address))
+    else:
+        require(not allow, "白名单必须以 deny all 结尾")
+    require(len(allow) <= 256 and len(deny) <= 256, "来源规则数量超限")
+    return dict(allowIps=allow, denyIps=deny)
+
+
+def upstream(nodes, default=80):
     endpoints = []
     for node in nodes:
         require(node.name == "server" and node.args and node.children is None, "上游包含特殊策略")
-        weight, backup = 1, False
+        weight, backup = None, False
         for option in node.args[1:]:
-            if option == "backup":
+            if option == "backup" and not backup:
                 backup = True
-            elif option.startswith("weight="):
+            elif option.startswith("weight=") and weight is None:
                 weight = number(option[7:])
             else:
                 raise Unsupported("上游节点含未支持的选项")
-        endpoints.append(endpoint(node.args[0], 80, weight, backup))
+        endpoints.append(endpoint(node.args[0], default, weight or 1, backup))
     require(any(not e["backup"] for e in endpoints), "缺少主节点")
     return endpoints
 
 
+def resolve_nodes(target, groups, default=None):
+    name = target.lower()
+    if name in groups:
+        require(groups[name], "引用了无法自动迁移的上游组")
+        return groups[name]
+    return [endpoint(target, default)]
+
+
 def nginx_action(path, options, groups, sites_root):
+    if "return" in options:
+        args = options["return"]
+        require(len(args) == 2 and len(options) == 1, "仅支持独立固定重定向")
+        return fixed_redirect(number(args[0]), args[1]), None
     if "proxy_pass" in options:
         urls = options["proxy_pass"]
-        require(len(urls) == 1 and not options.get("try_files"), "代理目标或 try_files 需复核")
-        match = re.fullmatch(r"(https?)://([^/]+)(/?)", urls[0])
+        require(len(urls) == 1 and "try_files" not in options, "代理目标或 try_files 需复核")
+        match = re.fullmatch(r"(https?)://([^/]+)(/.*)?", urls[0])
         require(match, "代理 URI 替换、变量或动态目标需手动迁移")
-        protocol, target, slash = match.groups()
-        require(not slash or path.endswith("/"), "去前缀可能产生双斜线，需手工改写")
-        name = target.lower()
-        if name in groups:
-            endpoints = groups[name]
-            require(endpoints, "引用了无法自动迁移的上游组")
-        else:
-            endpoints = [endpoint(target, 443 if protocol == "https" else 80)]
-        header = options.get("proxy_set_header")
-        require(header in (None, ["Host", "$host"], ["Host", "$http_host"]),
-                "自定义代理头需手工迁移")
-        return (dict(action="proxy", stripPrefix=bool(slash and path != "/")),
-                dict(protocol=protocol, endpoints=endpoints, preserveHost=bool(header)))
+        protocol, target, uri = match.groups()
+        action = dict(action="proxy", stripPrefix=uri == "/" and path != "/")
+        if uri:
+            require(checked_path(uri).endswith("/") == path.endswith("/"),
+                    "代理路径尾斜杠不一致，需手工改写")
+            if uri != "/":
+                action["rewritePrefix"] = uri.rstrip("/")
+        nodes = resolve_nodes(target, groups, 443 if protocol == "https" else 80)
+        return action, dict(protocol=protocol, endpoints=nodes,
+                            preserveHost="host" in options.get("proxy_set_header", {}),
+                            **access_rules(options.get("access")))
+    require("access" not in options, "静态站点来源限制需手工配置策略")
     root = options.get("root", [])
     require(len(root) == 1 and sites_root, "静态站点需指定 --sites-root 并检查 root")
     directory = PurePosixPath(root[0])
@@ -220,37 +328,90 @@ def nginx_action(path, options, groups, sites_root):
                 spa=bool(fallback and fallback[-1] == "/index.html")), None
 
 
+def listen_port(value):
+    match = re.fullmatch(r"(?:(\*|[0-9.]+|\[[:0-9a-fA-F]+\]):)?([0-9]+)", value)
+    require(match, "仅支持固定 IP 与端口监听")
+    if match[1] and match[1] != "*":
+        try:
+            if match[1].startswith("["):
+                ipaddress.IPv6Address(match[1][1:-1])
+            else:
+                ipaddress.IPv4Address(match[1])
+        except ValueError:
+            raise Unsupported("监听 IP 地址无效") from None
+    return number(match[2])
+
+
 def nginx_server(report, node, groups, sites_root):
     where = f"server:{node.line}"
-    allowed = ("root", "try_files", "index", "proxy_set_header")
+    allowed = ("root", "try_files", "index", "proxy_set_header", "proxy_http_version",
+               "allow", "deny", "return")
     require(not any(x.name.startswith("ssl") or "ssl" in x.args for x in node.children),
             "HTTPS 站点需手动导入证书、绑定域名，未降级为 HTTP")
     options = group(node.children, (*allowed, "listen", "server_name", "location"), ("location",))
     listen = options.pop("listen", ["80"])
-    require(len(listen) == 1 and re.fullmatch(r"(?:(?:[0-9.]+|\*|\[[:0-9a-fA-F]+\]):)?[0-9]+", listen[0]),
-            "仅支持单个普通 HTTP 监听")
-    port = number(listen[0].split(":")[-1])
+    require(len(listen) == 1, "仅支持单个普通 HTTP 监听")
+    port = listen_port(listen[0])
     domains = options.pop("server_name", [])
     locations = options.pop("location", [])
+    if "return" in options:
+        require(not locations, "站点重定向不能与 location 组合")
+        locations.append(Directive("location", ["/"], [], node.line))
     if "root" in options and not any(x.args == ["/"] for x in locations):
         locations.append(Directive("location", ["/"], [], node.line))
+    require(domains and 0 < len(locations) * len(domains) <= 32768, "缺少站点域名或路径，或路由数量超限")
     targets = []
     for location in locations:
         require(len(location.args) == 1 and location.args[0].startswith("/"),
                 "精确、正则和命名 location 需手工迁移")
         path = location.args[0]
         local = group(location.children, (*allowed, "proxy_pass"))
-        action, service = nginx_action(path, {**options, **local}, groups, sites_root)
-        if not service:
+        effective = {**options, **local}
+        action, service = nginx_action(path, effective, groups, sites_root)
+        if action["action"] == "static":
             report.warn(where, "只迁移挂载关系，请另行复制静态文件，复核 SPA 导航、索引及缺失文件")
+        if "rewritePrefix" in action:
+            report.warn(where, "代理 URI 按路径段替换，需对比前缀本身、尾斜杠及查询参数")
+        if "proxy_set_header" in effective:
+            report.warn(where, "Host 透传可能含端口。来源头按直连 IP 重建，不保留原转发链")
         targets.append((path, [], action, service))
     report.add(where, port, domains, targets)
 
 
-def nginx(text, sites_root=None):
-    report = Draft()
-    report.warn("nginx", "草案仅绑定回环。请核对默认站点、Host、回源 TLS、重定向及监听地址")
-    nodes = directives(text)
+def timeout_ms(args, maximum):
+    match = len(args) == 1 and re.fullmatch(r"([0-9]{1,11})(ms|s|m|h)?", args[0])
+    require(match, "超时仅支持单个毫秒、秒、分钟或小时值")
+    ms = int(match[1]) * {"ms": 1, "s": 1000, "m": 60_000, "h": 3_600_000}[match[2] or "s"]
+    require(0 < ms <= maximum, "超时超出可迁移范围")
+    return ms
+
+
+def nginx_stream(report, node, groups):
+    where = f"stream.server:{node.line}"
+    options = group(node.children, ("listen", "proxy_pass", "proxy_connect_timeout",
+                                    "proxy_timeout", "allow", "deny", "proxy_half_close"))
+    listen = options.get("listen", [])
+    require(listen and len(set(listen[1:])) == len(listen) - 1
+            and set(listen[1:]) <= {"udp", "reuseport"}, "仅支持单个普通 TCP 或 UDP 监听")
+    port = listen_port(listen[0])
+    protocol = "udp" if "udp" in listen else "tcp"
+    if "proxy_half_close" in options:
+        require(protocol == "tcp" and options["proxy_half_close"] == ["on"],
+                "仅支持 TCP 双向半关闭")
+    targets = options.get("proxy_pass", [])
+    require(len(targets) == 1, "四层代理需单一固定目标")
+    nodes = resolve_nodes(targets[0], groups)
+    connect = timeout_ms(options.get("proxy_connect_timeout", ["60s"]), 3_600_000)
+    idle = timeout_ms(options.get("proxy_timeout", ["10m"]), 31_536_000_000)
+    require(idle % 1000 == 0, "会话超时仅支持整秒")
+    service = dict(protocol=protocol, endpoints=nodes, timeoutMs=connect,
+                   **access_rules(options.get("access")))
+    action = dict(action="proxy", idleSeconds=idle // 1000)
+    report.add(where, port, ["*"], [("/", [], action, service)], protocol)
+    report.warn(where, "仅迁移四层转发。请核对 TCP 半关闭、UDP 会话、端口复用、建连重试与主备切换")
+
+
+def nginx_context(report, nodes, sites_root, stream=False):
     groups, servers = {}, []
     for node in nodes:
         if node.name == "upstream" and len(node.args) == 1:
@@ -258,19 +419,41 @@ def nginx(text, sites_root=None):
             try:
                 require(name not in groups, "上游组重名")
                 require(re.fullmatch(r"[a-z0-9_.-]+", name), "上游组名称无效")
-                groups[name] = upstream(node.children or [])
+                groups[name] = upstream(node.children or [], None if stream else 80)
             except Unsupported as exc:
                 groups[name] = None
                 report.skip(f"upstream:{node.line}", str(exc))
         elif node.name == "server" and not node.args and node.children is not None:
             servers.append(node)
         else:
-            report.skip(f"line:{node.line}", "只解析顶层独立 server 和 upstream。未读取 include 或继承配置")
+            report.skip(f"line:{node.line}", "未解析 include 或继承指令，跳过整个所属配置块")
+            return
     for node in servers:
         try:
-            nginx_server(report, node, groups, sites_root)
+            if stream:
+                nginx_stream(report, node, groups)
+            else:
+                nginx_server(report, node, groups, sites_root)
         except Unsupported as exc:
-            report.skip(f"server:{node.line}", str(exc))
+            kind = "stream.server" if stream else "server"
+            report.skip(f"{kind}:{node.line}", str(exc))
+
+
+def nginx(text, sites_root=None):
+    report = Draft()
+    report.warn("nginx", "草案仅绑定回环。请核对默认站点、Host、回源 TLS、重定向及监听地址")
+    nodes = directives(text)
+    if not any(node.name in ("http", "stream") for node in nodes):
+        nginx_context(report, nodes, sites_root)
+    else:
+        contexts = {}
+        for node in nodes:
+            if node.name not in ("http", "stream") or node.name in contexts or node.args or node.children is None:
+                report.skip(f"line:{node.line}", "仅支持独立 http、stream 块，其他全局指令与重复块需先核对")
+                return report.report()
+            contexts[node.name] = node.children
+        for kind, children in contexts.items():
+            nginx_context(report, children, sites_root, stream=kind == "stream")
     return report.report()
 
 
@@ -279,32 +462,46 @@ def items(value):
     for _ in range(2):
         if not isinstance(value, dict):
             break
-        if "total" in value and isinstance(value.get("data"), list):
-            require(value["total"] == len(value["data"]), "存在分页，请合并每一页后再迁移")
+        require(value.keys() <= {"data", "total", "pageSize", "pageNum", "code", "message",
+                                 "requestId", "success"} and value.get("success", True) is True,
+                "返回数据失败或含未知分页字段，请确认完整后提供对象数组")
+        if {"total", "pageSize", "pageNum"}.intersection(value):
+            rows = value.get("data")
+            size, page, total = value.get("pageSize", 1), value.get("pageNum", 1), value.get("total")
+            require(isinstance(rows, list) and type(total) is int and total == len(rows)
+                    and type(page) is int and page == 1 and type(size) is int and size > 0
+                    and ("pageSize" not in value or size >= total),
+                    "分页信息无效或不完整，请合并每一页后再迁移")
         value = value.get("data")
     require(isinstance(value, list) and all(isinstance(row, dict) for row in value),
             "需提供对象数组或完整 data 分页")
     return value
 
 
-def simple_fields(obj, allowed):
+def simple_fields(obj, allowed, *, optional=(), disabled=()):
     for key, value in obj.items():
-        if key in allowed or value in (None, {}, [], ""):
+        if key in allowed or (key in optional and value in (None, "")):
             continue
-        if isinstance(value, dict) and value.get("enabled") is False:
+        if key in disabled and (value is None or isinstance(value, dict) and value.get("enabled") is False):
             continue
         raise Unsupported("存在启用的插件、额外条件、代理设置或未知字段，需手工核对")
 
 
 def higress_source(source):
-    simple_fields(source, ("name", "type", "domain", "port", "protocol", "sni", "version", "builtIn"))
+    simple_fields(source, ("name", "type", "domain", "port", "protocol", "sni", "version", "builtIn",
+                           "vport", "properties"))
+    require(all(source.get(k) in (None, {}) for k in ("vport", "properties")),
+            "需复核虚拟端口或服务发现设置")
     kind = source.get("type")
     require(kind in ("dns", "static"), "动态注册中心需手动创建服务")
-    protocol = source.get("protocol") or "http"
+    protocol = source.get("protocol")
+    if protocol in (None, ""):
+        protocol = "http"
     require(isinstance(protocol, str) and protocol.lower() in ("http", "https"), "不支持的回源协议")
     domain = source.get("domain")
     require(isinstance(domain, str) and domain, "服务源缺少地址")
     addresses = [item.strip() for item in domain.split(",")]
+    require(len(addresses) <= 256, "服务节点数量超限")
     if kind == "static":
         for address in addresses:
             entry = endpoint(address)
@@ -316,17 +513,16 @@ def higress_source(source):
         for address in addresses:
             hostname(address)
     sni = source.get("sni")
-    require(not sni or protocol.lower() == "https", "SNI 与回源协议冲突")
+    if sni not in (None, ""):
+        require(isinstance(sni, str) and protocol.lower() == "https", "SNI 与回源协议冲突")
     return kind, addresses, protocol.lower(), hostname(sni) if sni else "", source.get("port")
 
 
-def higress_route(report, where, route, sources, port):
-    simple_fields(route, ("name", "domains", "path", "methods", "services", "version", "readonly"))
-    services = route.get("services")
+def higress_service(report, where, services, sources):
     require(isinstance(services, list) and len(services) == 1 and isinstance(services[0], dict),
             "路由需唯一服务，服务间灰度权重不能直接转换为节点权重")
     ref = services[0]
-    simple_fields(ref, ("name", "weight", "port"))
+    simple_fields(ref, ("name", "weight", "port"), optional=("version",))
     require(ref.get("weight") in (None, 100), "服务权重需要复核")
     name = ref.get("name")
     require(isinstance(name, str) and sources.get(name), "找不到唯一兼容服务源")
@@ -337,10 +533,29 @@ def higress_route(report, where, route, sources, port):
     else:
         destination = number(ref["port"] if ref.get("port") is not None else default)
         endpoints = [endpoint(a, destination) for a in addresses]
+    return dict(protocol=protocol, endpoints=endpoints, serverName=sni)
+
+
+def active_action(obj):
+    if obj is None:
+        return None
+    require(isinstance(obj, dict) and isinstance(obj.get("enabled"), bool), "路由动作缺少有效启用标志")
+    return obj if obj["enabled"] else None
+
+
+def higress_route(report, where, route, sources, port):
+    simple_fields(route, ("name", "domains", "path", "methods", "services", "version", "readonly",
+                          "rewrite", "redirect", "headers", "urlParams"),
+                  optional=("timeout",),
+                  disabled=("authConfig", "mock", "rateLimit", "retries", "cors", "headerModify"))
+    require(all(route.get(k) in (None, []) for k in ("headers", "urlParams")),
+            "请求头与查询参数条件需手工复核")
     match = route.get("path")
     require(isinstance(match, dict) and match.get("matchType") == "PRE", "仅支持 PRE 路径前缀")
     simple_fields(match, ("matchType", "matchValue", "caseSensitive"))
-    path = match.get("matchValue")
+    path = checked_path(match.get("matchValue"))
+    require(match.get("caseSensitive") is None or isinstance(match["caseSensitive"], bool),
+            "路径大小写选项无效")
     if match.get("caseSensitive") is not True and path != "/":
         report.warn(where, "目标路径区分大小写，需复核原规则")
     methods = route.get("methods")
@@ -351,8 +566,26 @@ def higress_route(report, where, route, sources, port):
             and len(methods) == len(set(methods)), "请求方法格式无效或重复")
     domains = route.get("domains")
     require(isinstance(domains, list) and domains, "无域名规则需要人工指定入口")
-    service = dict(protocol=protocol, endpoints=endpoints, serverName=sni)
-    report.add(where, port, domains, [(path, methods, dict(action="proxy"), service)])
+    rewrite, redirect = active_action(route.get("rewrite")), active_action(route.get("redirect"))
+    services = route.get("services")
+    if redirect:
+        simple_fields(redirect, ("enabled", "status", "url"))
+        require(not rewrite and services in (None, []), "重定向与重写或上游混用，需复核动作顺序")
+        action = fixed_redirect(redirect.get("status"), redirect.get("url"))
+        service = None
+        report.warn(where, "固定跳转需核对目标地址、请求方法及查询串处理")
+    else:
+        action = dict(action="proxy")
+        if rewrite:
+            simple_fields(rewrite, ("enabled", "path"), optional=("host",))
+            dest = checked_path(rewrite.get("path"))
+            require(match.get("caseSensitive") is True and not path.endswith("/")
+                    and (dest == "/" or not dest.endswith("/")),
+                    "重写仅支持区分大小写且无尾斜杠的非根前缀，目标可为根")
+            action["rewritePrefix"] = dest
+            report.warn(where, "前缀重写需核对原路径、嵌套路径、尾斜杠和查询串")
+        service = higress_service(report, where, services, sources)
+    report.add(where, port, domains, [(path, methods, action, service)])
 
 
 def higress(routes, sources=None, port=8080):
@@ -360,23 +593,29 @@ def higress(routes, sources=None, port=8080):
     report.warn("higress", "生成回环 HTTP 测试入口。发布前另行配置域名 TLS、访问控制、服务协议及全局插件")
     if sources is None:
         require(isinstance(routes, dict) and "routes" in routes, "请提供服务源及路由")
+        simple_fields(routes, ("routes", "serviceSources"))
         sources = routes.get("serviceSources")
         routes = routes["routes"]
     known = {}
     for index, source in enumerate(items(sources), 1):
+        name, kind = source.get("name"), source.get("type")
+        where = f"source:{index}"
+        if not isinstance(name, str) or not name:
+            report.skip(where, "服务源缺少名称")
+            continue
         try:
-            name = source.get("name")
-            require(isinstance(name, str) and name, "服务源缺少名称")
             service = higress_source(source)
-            # Console route names are normally qualified, e.g. "orders.static".
-            for alias in (name, name + "." + service[0]):
-                if alias in known:
-                    known[alias] = None
-                    report.skip(f"source:{index}", "服务源别名冲突")
-                else:
-                    known[alias] = service
         except Unsupported as exc:
-            report.skip(f"source:{index}", str(exc))
+            report.skip(where, str(exc))
+            service = None
+        # An unusable source still reserves its aliases. Do not redirect it to a namesake.
+        aliases = [name, name + "." + kind] if isinstance(kind, str) and kind else [name]
+        for alias in aliases:
+            if alias in known:
+                known[alias] = None
+                report.skip(where, "服务源别名冲突")
+            else:
+                known[alias] = service
     for index, route in enumerate(items(routes), 1):
         where = f"route:{index}"
         try:
@@ -392,6 +631,18 @@ def read(path):
         data = fh.read(limit + 1)
         require(len(data) <= limit, "单个输入文件不得超过 8 MiB")
         return data.decode("utf-8-sig")
+
+
+def parse_export(text):
+    def unique(pairs):
+        data = dict(pairs)
+        require(len(data) == len(pairs), "导出配置存在重复字段，需核对原始文件")
+        return data
+
+    def invalid_number(_):
+        raise Unsupported("导出配置含无效数值")
+
+    return json.loads(text, object_pairs_hook=unique, parse_constant=invalid_number)
 
 
 def main():
@@ -410,7 +661,7 @@ def main():
         if args.source == "nginx":
             result = nginx(text, args.sites_root)
         else:
-            result = higress(json.loads(text), json.loads(read(args.sources)) if args.sources else None,
+            result = higress(parse_export(text), parse_export(read(args.sources)) if args.sources else None,
                              number(args.port))
     except Unsupported as exc:
         parser.error(str(exc))

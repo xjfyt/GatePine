@@ -1,0 +1,85 @@
+"""Publish offline drafts in a disposable loopback gateway and verify actual traffic."""
+import contextlib
+import http.server
+import os
+from pathlib import Path
+import socket
+import socketserver
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.migrate import higress, nginx  # noqa: E402
+from scripts.smoke import (  # noqa: E402
+    HOST, LOCAL, TIMEOUT, Datagram, HalfClose, HttpOrigin, fetch, fixture_ports,
+    gateway, random_password, running_server,
+)
+
+BINARY = os.environ.get("GATEPINE_TEST_BINARY")
+
+
+@unittest.skipUnless(BINARY, "set GATEPINE_TEST_BINARY to verify generated configurations")
+class MigrationTraffic(unittest.TestCase):
+    def test_preview_publish_serve_and_switch_sources(self):
+        with contextlib.ExitStack() as stack:
+            folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="gatepine-migration-"))
+            http_port = running_server(stack, http.server.ThreadingHTTPServer, HttpOrigin).server_port
+            tcp = running_server(stack, socketserver.ThreadingTCPServer, HalfClose).server_address[1]
+            udp = running_server(stack, socketserver.ThreadingUDPServer, Datagram).server_address[1]
+            ports = fixture_ports()
+            web, stream = ports["web"], ports["stream"]
+            guest = stack.enter_context(gateway(BINARY, folder, ports["admin"], False))
+            admin = guest.session("owner", random_password(), "admin", bootstrap=True)
+            report = nginx(f"""
+              http {{
+                server {{
+                  listen {web};
+                  server_name {HOST};
+                  location /api/ {{
+                    allow 127.0.0.0/8; deny all;
+                    proxy_pass http://{LOCAL}:{http_port}/internal/;
+                  }}
+                  location /legacy {{return 308 https://{HOST}/new;}}
+                  location /private {{deny {LOCAL}; proxy_pass http://{LOCAL}:{http_port};}}
+                }}
+              }}
+              stream {{
+                upstream backend {{server {LOCAL}:{tcp};}}
+                server {{listen {stream}; proxy_pass backend; proxy_half_close on;}}
+                server {{listen {stream} udp reuseport; proxy_pass {LOCAL}:{udp}; proxy_timeout 5s;}}
+              }}""")
+            self.assertFalse(report["skipped"])
+            draft = {"config": report["config"], "baseRevision": 0, "reason": "Loopback Nginx import"}
+            self.assertTrue(admin.call("/preview", draft)["changes"])
+            live = admin.call("/publish", draft)
+            self.assertEqual(fetch(web, "/api/one?page=4")[1], b"origin:/internal/one?page=4")
+            self.assertEqual(fetch(web, "/legacy", 308)[0]["Location"], f"https://{HOST}/new")
+            fetch(web, "/apix", 404)
+            fetch(web, "/private", 403)
+            with socket.create_connection((LOCAL, stream), TIMEOUT) as client:
+                client.sendall(b"hello")
+                client.shutdown(socket.SHUT_WR)
+                with client.makefile("rb") as response:
+                    self.assertEqual(response.read(), b"hello/finished")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+                client.settimeout(TIMEOUT)
+                client.connect((LOCAL, stream))
+                client.send(b"test")
+                self.assertEqual({client.recv(100), client.recv(100)}, {b"A:test", b"B:test"})
+            path = dict(matchType="PRE", matchValue="/orders", caseSensitive=True)
+            report = higress([
+                dict(domains=[HOST], methods=["GET"], path=path, services=[{"name": "api.static"}],
+                     rewrite=dict(enabled=True, path="/catalog")),
+                dict(domains=[HOST], methods=["POST"], path=path,
+                     redirect=dict(enabled=True, status=307, url=f"https://{HOST}/new")),
+            ], [dict(name="api", type="static", domain=f"{LOCAL}:{http_port}")], web)
+            self.assertFalse(report["skipped"])
+            draft = {"config": report["config"], "baseRevision": live["revision"],
+                     "reason": "Loopback Higress import"}
+            self.assertTrue(admin.call("/preview", draft)["changes"])
+            admin.call("/publish", draft)
+            self.assertEqual(fetch(web, "/orders/1")[1], b"origin:/catalog/1")
+            self.assertEqual(fetch(web, "/orders/1", 307, "POST")[0]["Location"], f"https://{HOST}/new")
+            fetch(web, "/orders/1", 404, "DELETE")
+            fetch(web, "/api/one", 404)
