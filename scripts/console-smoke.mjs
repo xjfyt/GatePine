@@ -62,7 +62,13 @@ try {
  page.on('pageerror',err=>problems.push(err.message))
  page.on('response',r=>{if(r.status()>=400)problems.push(r.status()+' '+new URL(r.url()).pathname)})
  const btn=name=>page.getByRole('button',{name,exact:true})
- const navigate=id=>page.locator('nav a[href="#'+id+'"]').click()
+ const navigate=async id=>{
+   await page.locator('nav a[href="#'+id+'"]').click()
+   // hashchange is asynchronous. Wait for the target screen before inspecting it.
+   await page.locator('nav a[href="#'+id+'"][aria-current=page]').waitFor({state:'attached'})
+   await page.locator('main h1').waitFor()
+   await page.mouse.move(1,1)
+ }
  await page.goto(origin)
  await page.locator('input[name=username]').waitFor()
  await capture('setup')
@@ -72,6 +78,19 @@ try {
  await page.locator('nav').waitFor()
  await page.waitForLoadState('networkidle')
  await capture('overview-empty')
+ await btn('收起侧栏').click()
+ await btn('展开侧栏').click()
+ const interval=page.getByLabel('自动刷新间隔')
+ await interval.selectOption('15')
+ await page.reload()
+ await page.locator('nav').waitFor()
+ assert.equal(await interval.inputValue(),'15')
+ await interval.selectOption('5')
+ await btn('快速导航').click()
+ await page.getByRole('combobox',{name:'查找页面'}).fill('llm')
+ await page.getByRole('combobox',{name:'查找页面'}).press('Enter')
+ await page.locator('nav a[href="#ai"][aria-current=page]').waitFor()
+ await page.getByRole('heading',{name:'AI 网关',exact:true}).first().waitFor()
  await navigate('sites')
  await btn('新建站点').first().click()
  await page.getByRole('button',{name:/混合站点/}).click()
@@ -101,6 +120,10 @@ try {
    await page.waitForLoadState('networkidle')
    assert.ok(await page.locator('h1').count(),id)
    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),id+' overflow')
+   if(screenshots){
+     await page.locator('.gp-toast').waitFor({state:'hidden'})
+     await page.evaluate(()=>window.scrollTo(0,0))
+   }
    await capture(id)
    if(id==='users'){
      await btn('角色权限').click()
