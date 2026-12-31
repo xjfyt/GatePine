@@ -41,6 +41,7 @@ fn time_labels_and_recent_log_bounds() {
     assert_eq!(logs[0]["upstream"], "[::1]:8080");
     assert_eq!(snapshot["errors"], 0);
     assert_eq!(snapshot["series"].as_array().unwrap().len(), MINUTES);
+    DateTime::parse_from_rfc3339(snapshot["startedAt"].as_str().unwrap()).unwrap();
     DateTime::parse_from_rfc3339(logs[0]["time"].as_str().unwrap()).unwrap();
 }
 

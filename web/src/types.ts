@@ -22,7 +22,7 @@ export interface LogEntry { time: string; route: string; method: string; status:
 interface Counters { requests: number; errors: number; bytesIn: number; bytesOut: number }
 export interface GatewayMetrics extends Counters {
   ready?: boolean
-  active: number; uptimeSeconds: number; p95Ms: number; p99Ms: number; rssBytes: number
+  active: number; startedAt?: string; uptimeSeconds: number; p95Ms: number; p99Ms: number; rssBytes: number
   p50Ms?: number; p90Ms?: number; avgMs?: number; rps?: number
   statusCodes?: { success:number; redirect:number; clientError:number; serverError:number; other:number }
   protocols?: Array<{name:string;requests:number}>

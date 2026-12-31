@@ -168,6 +168,7 @@ impl Default for Shard {
 
 pub struct Metrics {
     started: Instant,
+    started_at_us: u64,
     cpu: Mutex<dashboard::Cpu>,
     active: AtomicU64,
     admitted: Mutex<HashSet<Arc<str>>>,
@@ -234,6 +235,7 @@ impl Metrics {
     pub fn new() -> Self {
         Self {
             started: Instant::now(),
+            started_at_us: unix_us(),
             cpu: Mutex::default(),
             active: AtomicU64::new(0),
             admitted: Mutex::default(),
@@ -379,6 +381,7 @@ impl Metrics {
         result["active"] = self.active.load(Relaxed).into();
         let now = unix_us();
         let elapsed = self.started.elapsed();
+        result["startedAt"] = timestamp(self.started_at_us).into();
         result["uptimeSeconds"] = elapsed.as_secs().into();
         result["cpuPercent"] = lock(&self.cpu).read().into();
         result["rps"] = dashboard::rate(&data.minutes, data.total.requests, elapsed, now).into();
