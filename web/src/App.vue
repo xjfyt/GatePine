@@ -79,6 +79,8 @@ const fetching = ref(false)
 const publishDialog = ref<InstanceType<typeof Publish>>()
 const message = ref<{text:string;type:'info'|'success'|'error'}>()
 const paused = shallowRef<PausedDraft>()
+const reviewing = shallowRef<{kind:'file'|'edit';draft:PausedDraft}>()
+const merge = computed(()=>reviewing.value ?? (paused.value ? {kind:'restore' as const,draft:paused.value} : undefined))
 const client = createClient(expire)
 let toastTimer: number
 let interval: number
@@ -192,6 +194,27 @@ function applied(current:Revision) {
   ctx.toast('配置已发布，当前版本 v'+current.revision,'success')
   void refresh()
 }
+function openMerge(copy?:PausedDraft) {
+  const draft = copy || pauseDraft(location.origin,ctx,{revision:ctx.revision,config:published.value},ctx.config)
+  if (!draft || !ownsDraft(draft,location.origin,ctx)) return
+  if (copy ? ctx.dirty : !ctx.dirty) return
+  reviewing.value = {kind:copy?'file':'edit',draft}
+}
+function finishMerge(current:Revision,config?:Config) {
+  const state = merge.value
+  if (!state || !ownsDraft(state.draft,location.origin,ctx)) return
+  const unchanged = state.kind==='edit'
+    ? ctx.revision===state.draft.revision && JSON.stringify(ctx.config)===state.draft.content
+    : !ctx.dirty
+  if (config && !unchanged) {
+    ctx.toast('本地草案已变化，请重新比较。','error')
+  } else if (config) {
+    sync(current)
+    ctx.config = config
+    ctx.toast(ctx.dirty ? '合并已保存到草案。请重新预览发布。' : '所选内容与线上配置一致。','success')
+  } else if (state.kind==='restore' && unchanged) sync(current)
+  reviewing.value = paused.value = undefined
+}
 function expire() {
   if (loggingOut) { reset(); return }
   if (signedIn.value && ctx.dirty) {
@@ -203,6 +226,7 @@ function expire() {
 }
 function reset(problem='') {
   sessionEpoch++
+  reviewing.value=undefined
   loggingOut=false
   fetching.value=false
   client.identify()
@@ -317,7 +341,7 @@ watch(refreshSeconds,seconds=>{
   sessionStorage.setItem('gatepine.refresh',String(seconds))
 })
 function beforeLeave(e:BeforeUnloadEvent){
-  if (paused.value || (signedIn.value && ctx.dirty)) {
+  if (merge.value || (signedIn.value && ctx.dirty)) {
     e.preventDefault()
     e.returnValue=true
   }
@@ -456,8 +480,9 @@ onUnmounted(()=>{
         <kbd><CornerDownLeft :size="12"/></kbd>前往<span class="spacer"/><kbd>esc</kbd>关闭
       </footer>
     </dialog>
-    <Publish ref="publishDialog" :ctx="ctx" @published="applied"/>
-    <DraftConflict v-if="paused" :draft="paused" :live="ctx.revision" @discard="paused=undefined"/>
+    <Publish ref="publishDialog" :ctx="ctx" :published="published" @published="applied" @merge="openMerge"/>
+    <DraftConflict v-if="merge" :ctx="ctx" :draft="merge.draft" :kind="merge.kind"
+      :initial="{revision:ctx.revision,config:published,ready:readyAtLoad}" @finish="finishMerge"/>
     <Transition>
       <div v-if="message" role="status" class="gp-toast" :class="message.type">
         <CircleCheck v-if="message.type==='success'" :size="18"/><CircleAlert v-else-if="message.type==='error'" :size="18"/><Info v-else :size="18"/>

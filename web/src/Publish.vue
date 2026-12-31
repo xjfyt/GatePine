@@ -8,11 +8,13 @@ import type { Config, Context, Preview, Revision } from './types'
 import { ApiError } from './client'
 import ComparePanel from './components/simulation/ComparePanel.vue'
 import { clearSamples } from './components/simulation/session'
+import RecoveryCopy from './components/merge/RecoveryCopy.vue'
+import { readCopy, type PausedDraft } from './components/ops/DraftRecovery'
 import OperationNotice from './components/ops/OperationNotice.vue'
 import { checkOperation, reasonLength, submitOperation, type Verification } from './components/ops/Operation'
 
-const props = defineProps<{ctx: Context}>()
-const emit = defineEmits<{published:[revision:Revision]}>()
+const props = defineProps<{ctx: Context;published:Config}>()
+const emit = defineEmits<{published:[revision:Revision];merge:[draft?:PausedDraft]}>()
 const modal = ref<HTMLDialogElement>()
 const result = shallowRef<Preview>()
 const busy = ref(false)
@@ -165,6 +167,18 @@ function clearModal() {
   verification.value = undefined
   result.value = proposal.value = undefined
   raw.value = reason.value = ''
+}
+async function loadRecovery(file:File) {
+  if (busy.value || props.ctx.dirty || props.ctx.role==='viewer') return
+  busy.value = true
+  try {
+    const draft = await readCopy(file,location.origin,props.ctx)
+    if (!modal.value?.open || props.ctx.dirty) return
+    if (!window.confirm('打开这份副本进行比较？窗口内未载入的编辑会被清除。确认合并前不会替换草案。')) return
+    clearModal()
+    emit('merge',draft)
+  } catch (e) { error.value = (e as Error).message }
+  finally { busy.value=false }
 }
 function save() {
   const download = document.createElement('a')
@@ -322,6 +336,7 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
             <textarea aria-label="配置 JSON" class="mono json" :disabled="busy" v-model="raw" :readonly="ctx.role==='viewer'"
               spellcheck="false" autocomplete="off" autocapitalize="off" @input="error='';conflict=false"/>
           </div>
+          <RecoveryCopy v-if="ctx.role!=='viewer' && ctx.draftOwnerId" :ctx="ctx" :published="published" :disabled="busy" @load="loadRecovery"/>
           <div class="muted notes">
             <p v-if="ctx.role!=='viewer'">选择文件或粘贴完整 JSON。校验通过后将替换当前草案，发布后生效。</p>
             <p>仅配置，不含账号、证书与私钥、站点文件、环境密钥和插件状态。完整迁移请按恢复预检操作。</p>
@@ -329,7 +344,11 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
         </template>
         <p v-if="phase==='discard'">所有未发布的修改都会丢失，且无法撤销。需要保留副本时，请先取消并导出草案。</p>
         <p v-if="error" role="alert" class="failure"><CircleAlert :size="15"/>{{ error }}</p>
-        <p v-if="conflict" class="muted">请先导出草案，再放弃草案并基于最新版本编辑。</p>
+        <p v-if="conflict" class="muted">
+          <button v-if="phase==='preview' && ctx.dirty && ctx.draftOwnerId && ctx.role!=='viewer'" type="button" class="btn small"
+            :disabled="busy || comparison?.busy" @click="close();emit('merge')">比较并合并</button>
+          请核对最新版本，保留草案后再继续。
+        </p>
       </section>
       <footer>
         <button v-if="phase==='file'" type="button" class="btn ghost" :disabled="busy||!raw.trim()" @click="save"><Download :size="15"/>导出</button>
