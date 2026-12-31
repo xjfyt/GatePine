@@ -15,6 +15,7 @@ use std::{
 use chrono::{DateTime, SecondsFormat};
 use serde_json::{Value, json};
 
+mod dashboard;
 mod export;
 #[cfg(test)]
 mod tests;
@@ -86,9 +87,10 @@ impl Traffic {
 struct Minute {
     epoch: u64,
     traffic: Traffic,
+    latency: Histogram,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default)]
 struct Histogram {
     buckets: [u64; UPPER_US.len() + 1],
     sum_ns: u128,
@@ -96,9 +98,14 @@ struct Histogram {
 }
 
 impl Histogram {
-    fn observe(&mut self, duration: Duration) {
+    fn observe(&mut self, duration: Duration) -> (usize, u64) {
         let us = duration.as_nanos().div_ceil(1_000).min(u64::MAX as u128) as u64;
         let bucket = UPPER_US.partition_point(|&limit| limit < us);
+        self.increment(duration, bucket, us);
+        (bucket, us)
+    }
+
+    fn increment(&mut self, duration: Duration, bucket: usize, us: u64) {
         self.buckets[bucket] += 1;
         self.sum_ns = self.sum_ns.saturating_add(duration.as_nanos());
         self.max_us = self.max_us.max(us);
@@ -140,7 +147,8 @@ struct Event {
 struct Shard {
     total: Traffic,
     latency: Histogram,
-    minutes: [Minute; MINUTES],
+    breakdown: dashboard::Breakdown,
+    minutes: Box<[Minute; MINUTES]>,
     routes: HashMap<Arc<str>, Traffic>,
     logs: VecDeque<Event>,
 }
@@ -150,7 +158,8 @@ impl Default for Shard {
         Self {
             total: Traffic::default(),
             latency: Histogram::default(),
-            minutes: [Minute::default(); MINUTES],
+            breakdown: dashboard::Breakdown::default(),
+            minutes: Box::new([Minute::default(); MINUTES]),
             routes: HashMap::new(),
             logs: VecDeque::new(),
         }
@@ -159,6 +168,7 @@ impl Default for Shard {
 
 pub struct Metrics {
     started: Instant,
+    cpu: Mutex<dashboard::Cpu>,
     active: AtomicU64,
     admitted: Mutex<HashSet<Arc<str>>>,
     overflow: Arc<str>,
@@ -224,6 +234,7 @@ impl Metrics {
     pub fn new() -> Self {
         Self {
             started: Instant::now(),
+            cpu: Mutex::default(),
             active: AtomicU64::new(0),
             admitted: Mutex::default(),
             overflow: Arc::from(OTHER),
@@ -285,7 +296,8 @@ impl Metrics {
         let mut shard = lock(&self.shards[WORKER.with(|id| *id)]);
         let now = unix_us();
         shard.total.add(delta);
-        shard.latency.observe(duration);
+        shard.breakdown.record(status, method);
+        let (bucket, us) = shard.latency.observe(duration);
         let epoch = now / MINUTE_US;
         let minute = &mut shard.minutes[epoch as usize % MINUTES];
         if minute.epoch != epoch {
@@ -295,6 +307,7 @@ impl Metrics {
             };
         }
         minute.traffic.add(delta);
+        minute.latency.increment(duration, bucket, us);
 
         if let Some(counts) = shard.routes.get_mut(route) {
             counts.add(delta);
@@ -330,8 +343,9 @@ impl Metrics {
                 let guard = lock(worker);
                 Shard {
                     total: guard.total,
-                    latency: guard.latency.clone(),
-                    minutes: guard.minutes,
+                    latency: guard.latency,
+                    breakdown: guard.breakdown,
+                    minutes: guard.minutes.clone(),
                     routes: guard.routes.clone(),
                     logs: if include_logs {
                         guard.logs.clone()
@@ -342,14 +356,16 @@ impl Metrics {
             };
             merged.total.add(local.total);
             merged.latency.merge(local.latency);
+            merged.breakdown.merge(local.breakdown);
             for (id, counters) in local.routes {
                 merged.routes.entry(id).or_default().add(counters);
             }
-            for (slot, sample) in merged.minutes.iter_mut().zip(local.minutes) {
+            for (slot, sample) in merged.minutes.iter_mut().zip(local.minutes.iter()) {
                 if sample.epoch > slot.epoch {
-                    *slot = sample;
+                    *slot = *sample;
                 } else if sample.epoch == slot.epoch {
                     slot.traffic.add(sample.traffic);
+                    slot.latency.merge(sample.latency);
                 }
             }
             merged.logs.extend(local.logs);
@@ -361,11 +377,15 @@ impl Metrics {
         let mut data = self.collect(true);
         let mut result = data.total.json();
         result["active"] = self.active.load(Relaxed).into();
-        result["uptimeSeconds"] = self.started.elapsed().as_secs().into();
-        result["p95Ms"] = data.latency.percentile_ms(95).into();
-        result["p99Ms"] = data.latency.percentile_ms(99).into();
+        let now = unix_us();
+        let elapsed = self.started.elapsed();
+        result["uptimeSeconds"] = elapsed.as_secs().into();
+        result["cpuPercent"] = lock(&self.cpu).read().into();
+        result["rps"] = dashboard::rate(&data.minutes, data.total.requests, elapsed, now).into();
+        data.breakdown.write(&mut result);
+        data.latency.write(&mut result, data.total.requests);
         result["rssBytes"] = export::rss_bytes().into();
-        result["series"] = series(&data.minutes, unix_us() / MINUTE_US);
+        result["series"] = series(&data.minutes, now / MINUTE_US);
         let mut routes = data.routes.into_iter().collect::<Vec<_>>();
         routes
             .sort_unstable_by(|(a, x), (b, y)| y.requests.cmp(&x.requests).then_with(|| a.cmp(b)));
@@ -404,6 +424,12 @@ fn series(slots: &[Minute; MINUTES], current: u64) -> Value {
                 } else {
                     Traffic::default().json()
                 };
+                item["p95Ms"] = if minute.epoch == epoch {
+                    minute.latency.percentile_ms(95)
+                } else {
+                    0.0
+                }
+                .into();
                 item["time"] = timestamp(epoch * MINUTE_US).into();
                 item
             })

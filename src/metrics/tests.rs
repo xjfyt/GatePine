@@ -146,3 +146,109 @@ fn concurrent_workers_share_one_label_budget() {
         .sum::<u64>();
     assert_eq!(sum, requests);
 }
+
+#[test]
+fn dashboard_breakdown_and_non_cumulative_latency_cover_all_events() {
+    let m = Metrics::new();
+    let empty = m.snapshot();
+    assert!(empty["cpuPercent"].is_null());
+    assert_eq!(empty["rps"], 0.0);
+    assert_eq!(empty["avgMs"], 0.0);
+    for (method, status, ms) in [
+        ("GET", 200, 1),
+        ("POST", 308, 1),
+        ("TCP", 408, 2),
+        ("UDP", 502, 3),
+        ("TLS", 101, 125_000),
+    ] {
+        m.record("entry", method, status, Duration::from_millis(ms), "", 0, 0);
+    }
+    let view = m.snapshot();
+    assert_eq!(
+        view["statusCodes"],
+        json!({"success":1,"redirect":1,"clientError":1,"serverError":1,"other":1})
+    );
+    assert_eq!(
+        view["protocols"],
+        json!([
+            {"name":"HTTP","requests":2},{"name":"TCP","requests":1},
+            {"name":"UDP","requests":1},{"name":"TLS","requests":1}
+        ])
+    );
+    assert_eq!(view["p50Ms"], 2.5);
+    assert_eq!(view["p90Ms"], 125000.0);
+    assert_eq!(view["avgMs"], 25001.4);
+    let buckets = view["latencyBuckets"].as_array().unwrap();
+    assert_eq!(buckets[3], json!({"leMs":1.0,"count":2}));
+    assert_eq!(buckets[4], json!({"leMs":2.5,"count":1}));
+    assert_eq!(buckets.last().unwrap(), &json!({"leMs":null,"count":1}));
+    assert_eq!(
+        buckets
+            .iter()
+            .map(|bucket| bucket["count"].as_u64().unwrap())
+            .sum::<u64>(),
+        5
+    );
+}
+
+#[test]
+fn minute_percentiles_merge_bucket_counts_across_workers() {
+    let m = Metrics::new();
+    for (index, samples, ms) in [(0, 95, 1), (1, 5, 800)] {
+        let mut shard = lock(&m.shards[index]);
+        let slot = &mut shard.minutes[1];
+        slot.epoch = 121;
+        for _ in 0..samples {
+            slot.latency.observe(Duration::from_millis(ms));
+        }
+    }
+    let merged = m.collect(true);
+    assert_eq!(series(&merged.minutes, 121)[59]["p95Ms"], 1.0);
+    assert_eq!(series(&merged.minutes, 181)[59]["p95Ms"], 0.0);
+}
+
+#[test]
+fn rate_uses_monotonic_elapsed_during_warmup_then_complete_minutes() {
+    let mut slots = [Minute::default(); MINUTES];
+    slots[0].epoch = 120;
+    slots[0].traffic.requests = 120;
+    let now = MINUTE_US * 121 + 20_000_000;
+    assert_eq!(
+        dashboard::rate(&slots, 20, Duration::from_secs(10), now),
+        2.0
+    );
+    assert_eq!(
+        dashboard::rate(&slots, 150, Duration::from_secs(75), now),
+        2.0
+    );
+    assert_eq!(
+        dashboard::rate(&slots, 300, Duration::from_secs(80), now),
+        2.0
+    );
+    assert_eq!(
+        dashboard::rate(&slots, 300, Duration::from_secs(140), now + MINUTE_US),
+        0.0
+    );
+}
+
+#[test]
+fn cpu_is_one_core_relative_and_reuses_short_samples() {
+    let mut cpu = dashboard::Cpu::default();
+    let now = Instant::now();
+    assert_eq!(cpu.update(now, Duration::ZERO), None);
+    assert_eq!(
+        cpu.update(now + Duration::from_secs(1), Duration::from_millis(1250)),
+        Some(125.0)
+    );
+    assert_eq!(
+        cpu.update(
+            now + Duration::from_millis(1010),
+            Duration::from_millis(1251)
+        ),
+        Some(125.0)
+    );
+    assert_eq!(
+        cpu.update(now + Duration::from_secs(2), Duration::from_millis(1250)),
+        Some(0.0)
+    );
+}

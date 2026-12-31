@@ -147,6 +147,9 @@ impl Runtime {
             cancel: CancellationToken::new(),
         }))
     }
+    pub fn connections(&self) -> (usize, usize) {
+        (self.limit - self.capacity.available_permits(), self.limit)
+    }
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.snapshot.load_full()
     }
