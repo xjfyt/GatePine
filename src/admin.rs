@@ -270,14 +270,26 @@ async fn metrics(State(rt): Shared, Extension(reader): Extension<hourly::Reader>
     view["ready"] = json!(snapshot.ready);
     Json(view)
 }
-async fn prometheus(State(rt): Shared) -> impl IntoResponse {
-    (
+async fn prometheus(State(rt): Shared) -> Result<impl IntoResponse, Error> {
+    // Limit concurrent snapshot construction, including jobs whose clients
+    // disconnect while spawn_blocking is still rendering the text.
+    static RENDERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let permit = RENDERS
+        .acquire()
+        .await
+        .expect("scrape gate is never closed");
+    let body = blocking(move || {
+        let _permit = permit;
+        Ok(rt.prometheus())
+    })
+    .await?;
+    Ok((
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        rt.metrics.prometheus(),
-    )
+        body,
+    ))
 }
 async fn certificates(State(rt): Shared) -> Output {
     blocking(move || {

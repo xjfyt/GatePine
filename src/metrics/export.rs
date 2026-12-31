@@ -4,6 +4,14 @@ use super::{
 };
 use std::fmt::Write;
 
+mod runtime;
+
+// Configuration IDs already have a strict ASCII grammar. A dotted IPv4
+// literal also passes that grammar, but must not become a public label.
+fn exportable_id(id: &str) -> bool {
+    id.parse::<std::net::IpAddr>().is_err()
+}
+
 // Query live resident bytes, not peak RSS (getrusage) or cgroup memory.
 #[cfg(target_os = "macos")]
 pub(super) fn rss_bytes() -> u64 {
@@ -122,6 +130,14 @@ impl Metrics {
         }
 
         let mut routes = data.routes.entries;
+        let count = routes.len();
+        routes.retain(|(id, _)| exportable_id(id));
+        writeln!(
+            text,
+            "# TYPE gatepine_routes_omitted gauge\ngatepine_routes_omitted {}",
+            count - routes.len()
+        )
+        .unwrap();
         routes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for (index, metric) in [
             "requests_total",
