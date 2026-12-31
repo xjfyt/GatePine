@@ -154,6 +154,9 @@ async fn audit(State(rt): Shared, Extension(auth): Extension<Arc<Auth>>) -> Outp
 }
 async fn metrics(State(rt): Shared) -> Json<Value> {
     let mut view = rt.metrics.snapshot();
+    if let Some(llm) = rt.llm.snapshot() {
+        view["llm"] = llm;
+    }
     let (active, limit) = rt.connections();
     view["connections"] = json!({"active":active,"limit":limit});
     view["health"] = rt.pool.health(&rt.config());

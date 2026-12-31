@@ -45,6 +45,8 @@ struct Access {
     start: Instant,
     method: String,
     route: String,
+    service: String,
+    llm: Option<Box<crate::llm::Tracker>>,
     upstream: String,
     status: u16,
     received: Arc<AtomicU64>,
@@ -52,14 +54,19 @@ struct Access {
 }
 impl Drop for Access {
     fn drop(&mut self) {
-        self.metrics.record(
+        let received = self.received.load(Ordering::Relaxed);
+        if let Some(tracker) = self.llm.take() {
+            tracker.finish(self.status, received, self.sent);
+        }
+        self.metrics.record_target(
             &self.route,
             &self.method,
             self.status,
             self.start.elapsed(),
             &self.upstream,
-            self.received.load(Ordering::Relaxed),
+            received,
             self.sent,
+            &self.service,
         );
     }
 }
@@ -91,6 +98,11 @@ impl HttpBody for Measured {
                     }
                     if let Some(log) = &mut self.access {
                         log.sent += bytes.len() as u64;
+                        if !bytes.is_empty()
+                            && let Some(tracker) = &mut log.llm
+                        {
+                            tracker.chunk(bytes, log.start.elapsed());
+                        }
                     }
                 }
             }
@@ -175,6 +187,8 @@ async fn process(
         start: Instant::now(),
         method: req.method().to_string(),
         route: "<unmatched>".into(),
+        service: String::new(),
+        llm: None,
         upstream: String::new(),
         status: 499,
         received: Arc::new(AtomicU64::new(0)),
@@ -242,8 +256,17 @@ async fn dispatch(
         return StatusCode::NOT_FOUND.into_response();
     };
     let service = snap.index.service(&cfg, &route.service_id);
-    drop(snap);
     log.route = route.id.clone();
+    if let Some(service) = service {
+        log.service.clone_from(&service.id);
+        if !snap.index.allows(&service.id, peer.ip()) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
+    drop(snap);
+    let origin = (!route.policy_ids.is_empty())
+        .then(|| policy::origin(req.headers()))
+        .flatten();
     let mut response = match rt.policies.apply(&cfg, route, peer, &mut req) {
         Err(res) => res,
         Ok(()) => {
@@ -266,14 +289,19 @@ async fn dispatch(
                     let Some(service) = service else {
                         return StatusCode::BAD_GATEWAY.into_response();
                     };
+                    let observation = service.llm.then(|| rt.llm.clone());
                     let (res, target) =
                         proxy::forward(rt, service, req, peer, l.protocol == "https").await;
+                    if let Some(registry) = observation {
+                        log.llm = Some(Box::new(registry.start(&service.id, res.headers())));
+                    }
                     log.upstream = target;
                     res
                 }
                 "static" => files::serve(&rt.sites, route, req).await,
                 "redirect" => (
-                    StatusCode::TEMPORARY_REDIRECT,
+                    StatusCode::from_u16(routing::redirect_code(route))
+                        .unwrap_or(StatusCode::TEMPORARY_REDIRECT),
                     [(LOCATION, route.redirect.as_str())],
                 )
                     .into_response(),
@@ -281,7 +309,7 @@ async fn dispatch(
             }
         }
     };
-    policy::after(&cfg, route, &mut response);
+    policy::after(&cfg, route, origin.as_ref(), &mut response);
     response
 }
 #[cfg(test)]

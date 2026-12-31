@@ -35,6 +35,7 @@ pub struct Snapshot {
 }
 pub struct Runtime {
     pub metrics: Arc<Metrics>,
+    pub llm: Arc<crate::llm::Registry>,
     pub pool: Arc<Pool>,
     pub policies: Arc<Policies>,
     pub client: proxy::Client,
@@ -134,6 +135,7 @@ impl Runtime {
             pool,
             policies: Arc::new(Policies::new()),
             metrics: Arc::new(Metrics::new()),
+            llm: Arc::default(),
             snapshot: ArcSwap::from_pointee(Snapshot {
                 ready: false,
                 index: Default::default(),

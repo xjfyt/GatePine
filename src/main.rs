@@ -1,3 +1,4 @@
+mod acl;
 mod admin;
 mod auth;
 mod console;
@@ -5,6 +6,7 @@ mod files;
 mod history;
 mod index;
 mod lease;
+mod llm;
 mod metrics;
 mod model;
 mod oidc;
