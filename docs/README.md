@@ -23,6 +23,7 @@
 | 06 | [容器部署](./06-build/01-docker.md) | 构建镜像、容器网络与数据卷 |
 | 07 | [设计借鉴](./07-inspired/00-overview.md) | 外部资料、技术取舍与适用范围 |
 | 08 | [工程进度](./08-progress/00-overview.md) | 已完成验证与尚待核实的能力 |
+| 09 | [下一阶段任务清单](./09-archive/plans/2026-12-31-next-stage.md) | 问题复现、功能缺口、优先级与验收条件 |
 | 09 | [历史归档](./09-archive/00-overview.md) | 日期计划、设计与核验记录 |
 | 10 | [管理 API](./10-developer-api/01-management-api.md) | 鉴权、请求与响应、配置发布及回滚 |
 | 10 | [访问密钥](./10-developer-api/02-access-keys.md) | 客户端授权范围、有效期、轮换与撤销 |
