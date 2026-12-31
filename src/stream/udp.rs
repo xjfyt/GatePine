@@ -129,7 +129,7 @@ pub async fn udp(
             let start = Instant::now();
             let mut session = Session::default();
             let run = async {
-                let (upstream, idle) = session.connect(&rt, &listener, "", connect).await?;
+                let (upstream, idle) = session.connect(&rt, &listener, "", peer, connect).await?;
                 exchange(&socket, peer, &upstream, rx, idle, &mut session)
                     .await
                     .map_err(|_| 502u16)

@@ -1,13 +1,14 @@
-//! Retain numeric positions only. No duplicated route trees or upstream definitions.
+//! Index routes and upstreams by position. Compile source address rules once per snapshot.
+use crate::acl::Acl;
 use crate::model::{Config, Route, Service};
 use crate::routing;
 use axum::http::HeaderMap;
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, collections::HashMap, net::IpAddr};
 
 #[derive(Default)]
 pub struct Index {
     by_listener: HashMap<String, Domains>,
-    services: HashMap<String, usize>,
+    services: HashMap<String, (usize, Acl)>,
 }
 #[derive(Default)]
 struct Domains {
@@ -45,7 +46,11 @@ impl Index {
     pub fn new(cfg: &Config) -> Self {
         let mut index = Self::default();
         for (idx, svc) in cfg.services.iter().enumerate() {
-            index.services.insert(svc.id.clone(), idx);
+            // Publication validates every ACL first. If a caller constructs an
+            // index without validation, omit invalid services rather than opening them.
+            if let Ok(acl) = Acl::compile(svc) {
+                index.services.insert(svc.id.clone(), (idx, acl));
+            }
         }
         for (idx, route) in cfg.routes.iter().enumerate() {
             let domains = index
@@ -70,7 +75,12 @@ impl Index {
         index
     }
     pub fn service<'a>(&self, cfg: &'a Config, id: &str) -> Option<&'a Service> {
-        self.services.get(id).map(|&n| &cfg.services[n])
+        self.services.get(id).map(|(n, _)| &cfg.services[*n])
+    }
+    pub fn allows(&self, id: &str, peer: IpAddr) -> bool {
+        self.services
+            .get(id)
+            .is_some_and(|(_, acl)| acl.allows(peer))
     }
     pub fn find<'a>(
         &self,
@@ -133,6 +143,23 @@ impl Index {
 mod tests {
     use super::*;
     use axum::{body::Body, extract::Request};
+    #[test]
+    fn unknown_or_invalid_service_is_never_open() {
+        let cfg = Config {
+            services: vec![Service {
+                id: "invalid".into(),
+                deny_ips: vec!["not-an-address".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let idx = Index::new(&cfg);
+        let peer = "127.0.0.1".parse().unwrap();
+        assert!(!idx.allows("missing", peer));
+        assert!(!idx.allows("invalid", peer));
+        assert!(idx.service(&cfg, "invalid").is_none());
+    }
+
     #[test]
     fn compiled_buckets_match_reference_even_with_missing_prefixes() {
         let mut cfg = Config::default();

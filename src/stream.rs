@@ -2,7 +2,8 @@
 //! publishes but never pins a complete configuration while relaying traffic.
 
 use crate::{
-    model::{Config, Listener},
+    index::Index,
+    model::{Config, Listener, Route, Service},
     routing,
     runtime::Runtime,
 };
@@ -20,6 +21,7 @@ pub use udp::udp;
 #[derive(Default)]
 struct Session {
     route: String,
+    service: String,
     upstream: String,
     bytes_in: u64,
     bytes_out: u64,
@@ -27,7 +29,7 @@ struct Session {
 
 impl Session {
     fn record(self, rt: &Runtime, protocol: &str, status: u16, start: Instant) {
-        rt.metrics.record(
+        rt.metrics.record_target(
             &self.route,
             protocol,
             status,
@@ -35,7 +37,32 @@ impl Session {
             &self.upstream,
             self.bytes_in,
             self.bytes_out,
+            &self.service,
         );
+    }
+
+    // Resolve the service and admit the peer against the same snapshot,
+    // before DNS lookup, endpoint selection or data transfer.
+    fn target<'a>(
+        &mut self,
+        config: &'a Config,
+        index: &Index,
+        listener: &Listener,
+        host: &str,
+        peer: SocketAddr,
+    ) -> Result<(&'a Route, &'a Service), u16> {
+        if !current(config, listener) {
+            return Err(404);
+        }
+        let route = routing::select(config, &listener.id, host, "/", "", &HeaderMap::new(), "")
+            .ok_or(404u16)?;
+        self.route.clone_from(&route.id);
+        let service = index.service(config, &route.service_id).ok_or(503u16)?;
+        self.service.clone_from(&service.id);
+        if !index.allows(&service.id, peer.ip()) {
+            return Err(403);
+        }
+        Ok((route, service))
     }
 
     /// Only connection establishment is retried. Replaying bytes or datagrams
@@ -45,20 +72,13 @@ impl Session {
         rt: &Runtime,
         listener: &Listener,
         host: &str,
+        peer: SocketAddr,
         dial: impl Fn(Vec<SocketAddr>) -> F,
     ) -> Result<(T, Duration), u16> {
-        let config = rt.config();
-        if !current(&config, listener) {
-            return Err(404);
-        }
-        let route = routing::select(&config, &listener.id, host, "/", "", &HeaderMap::new(), "")
-            .ok_or(404u16)?;
-        self.route.clone_from(&route.id);
-        let service = config
-            .services
-            .iter()
-            .find(|s| s.id == route.service_id)
-            .ok_or(503u16)?;
+        let snapshot = rt.snapshot();
+        let config = snapshot.config.clone();
+        let (route, service) = self.target(&config, &snapshot.index, listener, host, peer)?;
+        drop(snapshot);
         let idle = match route.idle_seconds {
             0 if listener.protocol == "udp" => 30,
             0 => 300,
@@ -106,4 +126,68 @@ fn current(cfg: &Config, old: &Listener) -> bool {
             && new.bind == old.bind
             && new.protocol == old.protocol
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_streams_use_current_service_permissions_and_keep_attribution() {
+        for protocol in ["tcp", "tls", "udp"] {
+            let listener = Listener {
+                id: "private".into(),
+                protocol: protocol.into(),
+                ..Default::default()
+            };
+            let mut cfg = Config {
+                listeners: vec![listener.clone()],
+                services: vec![Service {
+                    id: "backend".into(),
+                    allow_ips: vec!["192.0.2.0/24".into()],
+                    ..Default::default()
+                }],
+                routes: vec![Route {
+                    id: "forward".into(),
+                    host: if protocol == "tls" {
+                        "db.example.org"
+                    } else {
+                        "*"
+                    }
+                    .into(),
+                    listener_id: listener.id.clone(),
+                    action: "proxy".into(),
+                    service_id: "backend".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let host = if protocol == "tls" {
+                "db.example.org"
+            } else {
+                ""
+            };
+            let peer = "192.0.2.10:8000".parse().unwrap();
+            let mut session = Session::default();
+            let original = Index::new(&cfg);
+            assert!(
+                session
+                    .target(&cfg, &original, &listener, host, peer)
+                    .is_ok()
+            );
+            cfg.services[0].deny_ips.push("192.0.2.10".into());
+            let next = Index::new(&cfg);
+            assert_eq!(
+                session
+                    .target(&cfg, &next, &listener, host, peer)
+                    .unwrap_err(),
+                403
+            );
+            assert_eq!(session.route, "forward");
+            assert_eq!(session.service, "backend");
+            assert!(session.upstream.is_empty());
+            assert!(original.allows("backend", peer.ip()));
+            assert!(!next.allows("backend", peer.ip()));
+        }
+    }
 }

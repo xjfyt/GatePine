@@ -6,14 +6,14 @@ use tokio::{
     time::sleep,
 };
 
-pub async fn tcp(rt: Arc<Runtime>, listener: Listener, mut socket: TcpStream, _peer: SocketAddr) {
+pub async fn tcp(rt: Arc<Runtime>, listener: Listener, mut socket: TcpStream, peer: SocketAddr) {
     let _guard = rt.metrics.enter();
     let start = Instant::now();
     let mut session = Session::default();
     let passthrough = listener.protocol == "tls";
     let status = tokio::select! {
         _ = rt.cancel.cancelled() => 499,
-        result = forward(&rt, &listener, &mut socket, &mut session) => {
+        result = forward(&rt, &listener, &mut socket, peer, &mut session) => {
             result.map_or_else(|status| status, |()| 200)
         }
     };
@@ -24,6 +24,7 @@ async fn forward(
     rt: &Runtime,
     listener: &Listener,
     socket: &mut TcpStream,
+    peer: SocketAddr,
     session: &mut Session,
 ) -> Result<(), u16> {
     let (host, wire) = if listener.protocol == "tls" {
@@ -36,7 +37,7 @@ async fn forward(
         (String::new(), Vec::new())
     };
     let (mut upstream, idle) = session
-        .connect(rt, listener, &host, |addresses| async move {
+        .connect(rt, listener, &host, peer, |addresses| async move {
             TcpStream::connect(addresses.as_slice()).await
         })
         .await?;
