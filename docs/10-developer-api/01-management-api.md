@@ -6,8 +6,10 @@
 > - `src/auth/keys.rs`、`src/auth/usage.rs` — 访问密钥、授权范围和使用统计
 > - `src/oidc.rs`、`src/oidc/provider.rs`、`src/oidc/state.rs`、`src/auth/federation.rs` — OIDC 回调、短期凭据与本地账号绑定
 > - `src/model.rs`、`src/routing/simulation.rs` — 配置模型与路由试算
+> - `src/acl.rs`、`src/policy/validate.rs`、`src/policy/cors.rs`、`src/web.rs` — 服务访问限制、CORS 和代理动作
 > - `src/runtime.rs`、`src/history.rs` — 预览、发布、版本与审计
-> - `src/tls.rs`、`src/metrics.rs`、`src/metrics/dashboard.rs` — 证书和统计
+> - `src/tls.rs`、`src/metrics.rs`、`src/metrics/dashboard.rs`、`src/metrics/targets.rs` — 证书和统计
+> - `src/llm.rs`、`src/llm/usage.rs` — 推理服务的响应与用量统计
 > - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
 >
 > **维护提示** — 调整路径、权限、字段、默认值或错误处理时，连同同目录的 OpenAPI 定义和控制台调用方一起核对
@@ -103,6 +105,22 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 
 [接口定义](./openapi.yaml)中的预览和发布示例假定隔离实例处于版本 0。试算示例将 `app.example.org` 的 `/api/items` 匹配到路由 `api`，目标服务为 `app`，去掉前缀后的路径为 `/items`。可以先单独试算，无需启动示例上游或发布任何配置。
 
+### 1、配置访问限制与跨域规则
+
+以下字段放在 `config` 内的资源对象上。服务与路由可各自填写 `note`，最多 512 个字符，支持中文单行文字，禁止控制字符、行分隔符和段落分隔符。
+
+- `services[].allowIps` 和 `services[].denyIps` 各接受最多 256 个 IPv4、IPv6 地址或 CIDR。以实际连接对端为准，拒绝名单优先，允许名单为空时放行其余来源。前置代理或容器网络可能改变网关看到的来源地址。HTTP 拒绝返回 `403`，四层规则在建立新会话时检查，TCP 和 TLS 拒绝时关闭连接，UDP 拒绝时丢弃数据。
+- `policies[].denyIps` 与原有 `allowIps` 用于 HTTP 路由策略，单个名单最多 256 项，同样优先拒绝。代理请求先检查服务来源，再检查路由策略，两层限制都需通过。
+- `policies[].corsOrigins` 最多列出 64 个不重复的规范 HTTP(S) 来源，每项最长 512 字节，不含路径、尾斜杠或默认端口。兼容旧字段 `corsOrigin`，二者不能同时非空。`*` 只能单独使用，启用 `corsCredentials` 时须列出具体来源。
+- `corsMaxAge` 以秒为单位，范围 0 至 86400。0 表示不发送预检缓存时间。`corsHeaders` 至多列出 64 个预检允许的请求头名称，每项最长 128 字节，忽略大小写去重，禁止 `*`，空列表沿用默认处理。
+- 未设置来源时不能启用凭据、填写正数缓存时间或设置非空预检头列表。同一路由绑定多个启用跨域的策略时，来源集合、允许的请求头集合、凭据和预检缓存时间都须一致。
+
+### 2、核对路径改写与重定向
+
+`routes[].rewritePrefix` 用于 HTTP(S) 代理路由。启用时 `stripPrefix` 须为 `false`。替换前缀必须是规范绝对路径，最长 16384 字节，根路径以外不能以 `/` 结尾。例如将示例路由的 `stripPrefix` 改为 `false`，设置 `rewritePrefix` 为 `/internal`，`/api/items?page=2` 将转发到 `/internal/items?page=2`。试算的 `path` 只返回 `/internal/items`。
+
+仅 `action=redirect` 可指定非零 `redirectCode`。支持 `301`、`302`、`303`、`307`、`308`，省略或设置 `0` 时实际返回 `307`。`POST /simulate` 命中重定向时，管理接口仍返回 `200`，响应体额外包含实际生效的 `redirectCode`。其余动作和未命中时省略该字段。试算的 `target` 隐去重定向地址中的查询串与片段。将接口定义中的试算请求路径改为 `/old`，可验证 `legacy` 路由返回 `redirectCode=308`、`target=/api/items`。
+
 ## 四、查询历史和恢复配置
 
 `GET /revisions` 按版本降序返回最近 100 个发布记录。`GET /revisions/{revision}` 只返回版本号和配置。版本 0 始终表示初始空配置，历史列表中没有该项。请求已超出保留范围的版本返回 `422`。
@@ -140,6 +158,29 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 | `avgMs`、`p50Ms`、`p90Ms`、`p95Ms`、`p99Ms` | 从启动至今全部已记录事件的平均耗时和直方图估算分位值，单位毫秒。`series[].p95Ms` 仅对应该 UTC 分钟 |
 | `latencyBuckets` | `leMs` 为包含在内的区间上界，末桶为 `null`。`count` 是各区间独立计数。Prometheus 的耗时桶改用秒，按上界累计 |
 | `cpuPercent` | 相邻进程采样的 CPU 使用率，100 表示占满一个核心，多核时可超过 100。首次或无法采样时为 `null`，间隔不足 100 毫秒时复用上次结果 |
+
+### 1、按服务和接口统计
+
+`GET /metrics` 总是返回 `services` 和 `apis` 数组。两者均按累计事件数降序排列，每项带 `requests`、`errors`、`bytesIn`、`bytesOut` 和 `p95Ms`，分位值按合并后的耗时分布估算。聚合维度不保存请求路径或查询参数。
+
+| 字段 | 分组与边界 |
+|---|---|
+| `services` | 按事件发生时选定的服务 `id` 分组，覆盖各协议。路由改指其他服务后，旧计数仍归原服务。最多保留 1024 个服务 ID，后续新 ID 合并为 `<other>` |
+| `apis` | 按 HTTP 路由 ID `route` 与方法 `method` 分组。命中的静态路由或被拒绝的请求也可计入，未匹配和四层流量不计入。最多保留 2048 个组合，后续新组合汇入 `route=<other>`、`method=*` |
+
+### 2、读取推理服务统计
+
+仅 `http`、`https`、`h2c` 上游可设置 `services[].llm=true`。默认关闭。显式标记的服务经代理处理后才会产生推理统计，首条记录前 `GET /metrics` 省略 `llm`。有记录时 `llm` 返回进程累计值，`llm.services` 按服务 `id` 拆分，最多保留 256 个服务 ID，其余汇入 `<other>`。
+
+除请求数、错误数和进出字节数外，整体与服务项共用以下字段。
+
+| 字段 | 解释 |
+|---|---|
+| `inputTokens`、`outputTokens`、`usageSamples` | 前两项为上游报告的输入与输出用量总和。仅统计成功响应中能读取到完整用量的样本。`usageSamples=0` 表示缺少可用样本，不能据此判定消耗为零 |
+| `streams` | 响应类型为 `text/event-stream` 的次数 |
+| `firstByteMs` | 有数据帧的请求从开始到首个非空响应数据帧的平均毫秒数，无样本时为 `null`。数据帧可能只含元数据，因此此值不能用作首个模型令牌耗时 |
+
+用量解析仅观察未压缩的 `application/json`、`application/*+json` 和 SSE 响应。单个 JSON 或 SSE 事件上限 64 KiB，整个 SSE 流的观察上限 8 MiB，最多同时观察 128 个响应。压缩、超限或没有空余观察名额时，仍可累计请求数、字节数等基础统计。只有状态为 2xx 且具备完整用量时才纳入样本，同一响应采用最后一次有效累计值。
 
 ## 七、处理错误与验证契约
 

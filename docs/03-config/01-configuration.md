@@ -5,10 +5,11 @@
 > - `src/routing.rs`、`src/web.rs` — 选路、路径处理与请求分发
 > - `src/runtime.rs`、`src/admin.rs` — 预览、资源准备、发布及恢复
 > - `src/stream.rs`、`src/policy.rs` — 四层会话和 HTTP 策略
+> - `src/acl.rs`、`src/routing/validation.rs` — 服务访问名单、备注、重写和重定向校验
 > - `examples/mixed-site.json` — 本机 HTTP、TCP、UDP 组合示例
 >
 > **维护提示** — 修改配置字段、匹配优先级、默认值、资源校验或示例端口时同步核对
-> **最后验证** — 2026-12-31（macOS arm64 调试构建，独立回环实例实测预览、发布、三项 HTTP 请求、TCP 与 UDP 回包、恢复版本 0）
+> **最后验证** — 2026-12-31（macOS arm64 独立实例实测混合站点、四层回包和配置恢复。扩展字段按模型与校验代码复核）
 
 ## 一、配置的提交单位
 
@@ -19,12 +20,14 @@
 | 根字段 | 用途 | 主要引用 |
 |---|---|---|
 | `listeners` | 入口地址、端口、协议和连接上限 | HTTPS 的 `certificateIds` 指向证书 |
-| `services` | 上游协议、节点列表、超时和健康检查 | 每个 `endpoints` 节点提供 `host` 与 `port` |
-| `routes` | 选择入口、匹配请求并指定动作 | `listenerId` 指向入口，代理的 `serviceId` 指向服务，`policyIds` 绑定策略 |
+| `services` | 上游协议、节点、访问名单、超时、探活与可选推理统计 | 每个 `endpoints` 节点提供 `host` 与 `port` |
+| `routes` | 选择入口、匹配请求，执行代理、静态文件或重定向动作 | `listenerId` 指向入口，代理的 `serviceId` 指向服务，`policyIds` 绑定策略 |
 | `certificates` | 已导入的证书及私钥文件引用 | `certFile` 和 `keyFile` 相对数据目录的 `certs/` 解析 |
 | `policies` | 内置访问控制、配额、请求与响应处理 | 多条 HTTP 路由可以复用一个策略 ID |
 
 同类资源的 `id` 需唯一，限 1 至 64 个 ASCII 字母、数字、点、下划线或连字符，不能单独使用 `.` 或 `..`。重命名要在同一份配置内修改所有引用。准备发布时检查字段、重复项、协议兼容性、目录、证书及新增监听端口。即使预览成功，也要分别确认上游可用性与容器端口映射。
+
+服务和路由均可用 `note` 填写中文备注，例如“华东订单 · 只读接口”。默认空串，最多 512 个字符，单行，不得含控制字符或行、段分隔符。备注随配置版本保存，不参与匹配或资源引用，不应填写密码和访问密钥。
 
 ## 二、监听器与上游
 
@@ -45,6 +48,29 @@
 | `healthPath` | 空值关闭主动检查 | HTTP 填以 `/` 开头的健康端点路径，TCP 填 `tcp` 检查建连，UDP 必须留空 |
 | `timeoutMs`、`retries` | 30,000 毫秒，额外重试 0 次 | 超时上限 3,600,000 毫秒，最多重试 5 次。HTTP 各次尝试共用等待响应头的预算，仅允许符合条件的无正文请求重试。四层只在连接建立阶段尝试其他节点 |
 | `preserveHost`、`serverName` | 默认使用目标节点的主机信息 | HTTPS 可用 `serverName` 指定证书校验名与 SNI。开启 `preserveHost` 时保留客户端 Host，实际连接地址仍由节点决定 |
+| `allowIps`、`denyIps` | 空列表，无服务级来源限制 | 各最多 256 项，填写 IPv4、IPv6 或 CIDR。先拒绝黑名单，非空白名单只放行其中的地址 |
+| `llm` | `false` | 仅 `http`、`https`、`h2c` 允许设为 `true`。启用后对该服务的代理响应观察推理用量，普通服务不解析用量 |
+
+### 1、限制上游服务的访问来源
+
+服务级名单作用于所有指向同一个服务的代理路由。下面是 `services` 数组中的单个对象，允许示例网段中的客户端访问数据库，但拒绝其中的 `192.0.2.7`。示例地址需替换为网关实际看到的客户端来源。
+
+```json
+{
+  "id": "inventory-db",
+  "note": "库存库 · 内网只读入口",
+  "protocol": "tcp",
+  "endpoints": [{"host": "db.internal.example", "port": 5432}],
+  "allowIps": ["192.0.2.0/24", "2001:db8:1::/64"],
+  "denyIps": ["192.0.2.7"]
+}
+```
+
+匹配依据是套接字对端地址。经过负载均衡、地址转换或容器网络时，先核实网关所见来源，不能用 `X-Forwarded-For` 改变判定。HTTP 还可在路由绑定的策略上设置名单。两级检查均通过才能继续。静态文件和重定向没有上游服务，应直接在路由上绑定策略。
+
+### 2、选择具体业务的协议
+
+SSH、数据库和缓存使用 `tcp` 服务。为每个独立入口建立监听和代理路由。gRPC 明文回源使用 `h2c`，加密回源选择支持 HTTP/2 的 `https` 服务。具体选型与会话行为见[业务流量处理](../04-modules/01-data-plane.md)。
 
 ## 三、路由与策略
 
@@ -53,17 +79,56 @@
 1. `pathPrefix` 按完整路径段匹配。除 `/` 本身外不能以斜杠结尾。最长的匹配前缀优先。`/api` 匹配自身及 `/api/orders`，不会匹配 `/apix`。
 2. `methods` 是允许的大写方法列表，`headers` 与 `query` 是键值映射，三者各限 32 项。查询参数按表单 URL 编码解码后精确匹配。只要填写了多个条件就须同时满足。同名受检请求头或查询参数出现多次时，相应条件不命中。
 3. 同前缀下先比较条件数量，非空方法列表算一项，每个请求头和查询键各算一项。再比较 `priority`，较大者优先。同级可能同时命中的规则会阻止发布，需明确区分条件或优先级。
-4. `stripPrefix: true` 去掉匹配前缀，结果为空时使用 `/`，查询串保留。请求路径中的重复斜杠、点段和编码分隔符会被拒绝。
+4. 请求路径中的重复斜杠、点段和编码分隔符会被拒绝。路径改写在选定路由后执行，不会重新匹配另一条路由。
 
 | 动作 | 关键字段和响应 |
 |---|---|
 | `proxy` | 使用 `serviceId` 选择服务。后端返回的 404 会传给客户端，不会再转到前端首页 |
 | `static` | `mount` 是数据目录中 `sites/` 下的相对目录。Unix 上只读访问，禁止隐藏目录和符号链接，仅接受 GET 与 HEAD |
-| `redirect` | `redirect` 指定站内绝对路径或 HTTP(S) 网址，响应为 307 |
+| `redirect` | `redirect` 指定站内绝对路径或 HTTP(S) 网址，`redirectCode` 指定状态码。缺省或 0 使用 307 |
 
 开启 `spa` 后，文件缺失、末段不含点号且 `Accept` 显式接受 `text/html` 时可返回挂载根目录的 `index.html`。给资源目录单独配置更长前缀并关闭 `spa`，可以让浏览器正确收到资源缺失错误。
 
-单条 HTTP 路由最多绑定 16 项策略。`allowIps` 支持 IP 与 CIDR，多项策略都必须放行。`ratePerSecond` 按策略 ID 共享窗口。`maxBodyBytes` 取非零上限中的最小值。`apiKeyEnv` 只填以 `GATEPINE_KEY_` 开头的环境变量名，业务请求经 `X-API-Key` 验证，变量缺失时返回 503。`corsOrigin` 接受一个规范来源或 `*`。`requestHeaders` 与 `responseHeaders` 只允许修改非受保护的头。不要将密钥正文写入配置、发布说明或审计详情。
+### 1、改写回源路径或让客户端跳转
+
+以下示例假设 `pathPrefix` 为 `/api`，客户端请求 `/api/orders?page=2`。代理改写保留原查询串，客户端仍然访问原地址。
+
+| 目标 | 配置片段 | 上游实际收到的路径 |
+|---|---|---|
+| 保留原路径 | `{"stripPrefix":false,"rewritePrefix":""}` | `/api/orders?page=2` |
+| 去掉匹配前缀 | `{"stripPrefix":true}` | `/orders?page=2` |
+| 替换为另一前缀 | `{"rewritePrefix":"/internal/v2"}` | `/internal/v2/orders?page=2` |
+
+`rewritePrefix` 仅适用于 HTTP 代理，与 `stripPrefix: true` 互斥。目标前缀需为规范路径，除 `/` 外不以斜杠结尾。请求恰好等于匹配前缀时，去前缀得到 `/`，替换则得到目标前缀本身。静态路由只能选择保留或去除前缀。
+
+若要浏览器改用另一个地址，选择 `redirect` 动作。可用状态码为 301、302、303、307、308。网关把配置的固定地址写入 `Location`，不自动追加原路径尾部或原查询串。地址最多 8192 字节，使用可见 ASCII 字符，中文需按 URL 编码。禁用 `//host` 形式、反斜杠及含用户凭据的绝对网址。
+
+### 2、给 HTTP 路由绑定访问策略
+
+单条 HTTP 路由最多绑定 16 项不同策略。`allowIps` 与 `denyIps` 各支持最多 256 项 IP 或 CIDR。黑名单优先，多项策略都必须放行。`ratePerSecond` 按策略 ID 共享窗口。`maxBodyBytes` 取非零上限中的最小值。`apiKeyEnv` 只填以 `GATEPINE_KEY_` 开头的环境变量名，业务请求经 `X-API-Key` 验证，变量缺失时返回 503。`requestHeaders` 与 `responseHeaders` 只允许修改非受保护的头。不要将密钥正文写入配置、发布说明或审计详情。
+
+### 3、配置跨域访问
+
+下面是 `policies` 数组中的单个对象。在目标 HTTP 路由的 `policyIds` 中加入 `portal-cors` 后才会生效。来源应为浏览器实际发送的协议、主机和可选端口，不包含页面路径。
+
+```json
+{
+  "id": "portal-cors",
+  "corsOrigins": ["https://portal.example.com", "https://ops.example.com"],
+  "corsCredentials": true,
+  "corsHeaders": ["Content-Type", "X-Request-ID"],
+  "corsMaxAge": 600
+}
+```
+
+| 字段 | 约束 |
+|---|---|
+| `corsOrigin`、`corsOrigins` | 单值与数组二选一。最多 64 个不同来源，每个最多 512 字节，使用规范的 HTTP(S) 来源，省略默认端口和尾斜杠。`*` 必须单独使用 |
+| `corsCredentials` | 默认关闭，开启后不得使用 `*` |
+| `corsHeaders` | 最多 64 个请求头名称，大小写不敏感、不得重复，单项最多 128 字节，不接受 `*`。空列表允许预检提出的合法头名称 |
+| `corsMaxAge` | 整数秒，范围 0 至 86400。0 表示不发送 `Access-Control-Max-Age` |
+
+未配置来源时，其他跨域选项需保留默认值。同一路由绑定的多个跨域策略需使用相同的来源集合、头名称集合、凭据开关与预检缓存时长。同一路由也不能指定不同的 `apiKeyEnv`。跨域配置只影响浏览器的跨域访问行为，业务仍需单独配置身份验证。
 
 ## 四、在独立实例复现示例
 

@@ -305,7 +305,10 @@ paths:
                 listeners: [{id: web, bind: 127.0.0.1, port: 18080, protocol: http}]
                 services:
                   - id: app
+                    note: 示例站点后端
                     protocol: http
+                    allowIps: [127.0.0.1]
+                    denyIps: [192.0.2.0/24]
                     endpoints: [{host: 127.0.0.1, port: 19090}]
                 routes:
                   - id: api
@@ -315,6 +318,20 @@ paths:
                     action: proxy
                     serviceId: app
                     stripPrefix: true
+                    policyIds: [portal]
+                  - id: legacy
+                    listenerId: web
+                    host: app.example.org
+                    pathPrefix: /old
+                    action: redirect
+                    redirect: /api/items
+                    redirectCode: 308
+                policies:
+                  - id: portal
+                    corsOrigins: [https://portal.example.org]
+                    corsCredentials: true
+                    corsMaxAge: 600
+                    corsHeaders: [Content-Type]
       responses:
         '200':
           description: 差异与警告，未写入版本库
@@ -351,7 +368,7 @@ paths:
               method: GET
       responses:
         '200':
-          description: 匹配结果与说明
+          description: 路由试算结果，命中重定向时 redirectCode 表示业务端状态码
           headers: *headers
           content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}
         '422': {$ref: '#/components/responses/Error'}
@@ -722,6 +739,10 @@ components:
         target: {type: string, description: 服务 ID、挂载目录或去掉查询与片段的重定向地址}
         path: {type: string, description: 改写后的路径，四层路由或未命中时为空}
         reasons: {$ref: '#/components/schemas/Strings'}
+        redirectCode: {type: integer, enum: [301, 302, 303, 307, 308], description: 仅命中重定向时返回实际生效的状态码}
+      if: {properties: {action: {const: redirect}}}
+      then: {required: [redirectCode]}
+      else: {not: {required: [redirectCode]}}
     Config:
       type: object
       additionalProperties: false
@@ -746,12 +767,28 @@ components:
       if: {properties: {protocol: {const: https}}}
       then: {required: [certificateIds], properties: {certificateIds: {minItems: 1}}}
       else: {properties: {certificateIds: {maxItems: 0}}}
+    Note:
+      type: string
+      maxLength: 512
+      not: {pattern: '[\x00-\x1f\x7f-\x9f\u2028\u2029]'}
+      default: ''
+      description: 单行备注，允许中文，禁止控制字符
+    IpList:
+      type: array
+      maxItems: 256
+      default: []
+      items: {type: string, minLength: 1}
+      description: IPv4、IPv6 或 CIDR，按实际连接对端地址判断，拒绝优先
     Service:
       type: object
       additionalProperties: false
       required: [id, protocol, endpoints]
       properties:
         id: {$ref: '#/components/schemas/Id'}
+        note: {$ref: '#/components/schemas/Note'}
+        allowIps: {$ref: '#/components/schemas/IpList', description: 空列表允许所有未被拒绝的对端}
+        denyIps: {$ref: '#/components/schemas/IpList'}
+        llm: {type: boolean, default: false, description: 对指定 HTTP 类上游启用推理流量统计}
         protocol: {type: string, enum: [http, https, h2c, tcp, udp]}
         endpoints: {type: array, minItems: 1, maxItems: 256, items: {$ref: '#/components/schemas/Endpoint'}}
         healthPath: {type: string, description: HTTP 使用规范路径，TCP 使用 tcp，UDP 留空}
@@ -759,6 +796,8 @@ components:
         retries: {type: integer, minimum: 0, maximum: 5, default: 0}
         preserveHost: {type: boolean, default: false}
         serverName: {type: string, description: 仅 HTTPS 上游可指定}
+      if: {properties: {protocol: {enum: [tcp, udp]}}}
+      then: {properties: {llm: {const: false}}}
     Endpoint:
       type: object
       additionalProperties: false
@@ -775,6 +814,7 @@ components:
       description: HTTP(S) 要求 host 和 pathPrefix。四层仅支持 proxy，不能绑定 HTTP 匹配条件或策略。
       properties:
         id: {$ref: '#/components/schemas/Id'}
+        note: {$ref: '#/components/schemas/Note'}
         listenerId: {$ref: '#/components/schemas/Id'}
         host: {type: string}
         pathPrefix: {type: string}
@@ -785,16 +825,25 @@ components:
         action: {type: string, enum: [proxy, static, redirect]}
         serviceId: {type: string}
         stripPrefix: {type: boolean, default: false}
+        rewritePrefix:
+          type: string
+          default: ''
+          maxLength: 16384
+          pattern: '^(?:|/|/[^/?#\\\s]+(?:/[^/?#\\\s]+)*)$'
+          description: HTTP(S) 代理替换匹配前缀，空值关闭。要求规范路径，除根外不能以斜杠结尾，与 stripPrefix 互斥
         mount: {type: string, description: sites 根目录下的相对目录}
         spa: {type: boolean, default: false}
         redirect: {type: string, description: HTTP(S) URL 或站内绝对路径}
+        redirectCode: {type: integer, enum: [0, 301, 302, 303, 307, 308], default: 0, description: 重定向时 0 代表 307，其他动作只允许 0}
         policyIds: {type: array, maxItems: 16, uniqueItems: true, items: {$ref: '#/components/schemas/Id'}}
         idleSeconds: {type: integer, minimum: 0, maximum: 31536000}
+      if: {required: [rewritePrefix], properties: {rewritePrefix: {minLength: 1}}}
+      then: {properties: {action: {const: proxy}, stripPrefix: {const: false}}}
       oneOf:
         - required: [serviceId]
-          properties: {action: {const: proxy}, serviceId: {$ref: '#/components/schemas/Id'}, mount: {const: ''}, redirect: {const: ''}, spa: {const: false}}
+          properties: {action: {const: proxy}, redirectCode: {const: 0}, serviceId: {$ref: '#/components/schemas/Id'}, mount: {const: ''}, redirect: {const: ''}, spa: {const: false}}
         - required: [mount]
-          properties: {action: {const: static}, mount: {minLength: 1}, serviceId: {const: ''}, redirect: {const: ''}}
+          properties: {action: {const: static}, redirectCode: {const: 0}, mount: {minLength: 1}, serviceId: {const: ''}, redirect: {const: ''}}
         - required: [redirect]
           properties: {action: {const: redirect}, redirect: {minLength: 1}, serviceId: {const: ''}, mount: {const: ''}, spa: {const: false}, stripPrefix: {const: false}}
     Policy:
@@ -803,13 +852,42 @@ components:
       required: [id]
       properties:
         id: {$ref: '#/components/schemas/Id'}
-        allowIps: {$ref: '#/components/schemas/Strings', maxItems: 256, description: IP 或 CIDR}
+        allowIps: {$ref: '#/components/schemas/IpList'}
+        denyIps: {$ref: '#/components/schemas/IpList'}
         ratePerSecond: {type: integer, minimum: 0, maximum: 1000000}
         maxBodyBytes: {type: integer, minimum: 0, maximum: 17179869184}
         apiKeyEnv: {type: string, maxLength: 128, pattern: '^(GATEPINE_KEY_[A-Z0-9_]+)?$'}
-        corsOrigin: {type: string, maxLength: 512}
+        corsOrigin: {type: string, maxLength: 512, default: '', description: 兼容单来源写法，与非空 corsOrigins 互斥}
+        corsOrigins:
+          type: array
+          default: []
+          maxItems: 64
+          uniqueItems: true
+          items: {type: string, minLength: 1, maxLength: 512}
+          description: 规范的 HTTP(S) 来源，仅允许单独使用星号，启用凭据时禁止星号
+          if: {contains: {const: '*'}}
+          then: {maxItems: 1}
+        corsCredentials: {type: boolean, default: false}
+        corsMaxAge: {type: integer, minimum: 0, maximum: 86400, default: 0, description: 预检缓存秒数}
+        corsHeaders:
+          type: array
+          default: []
+          maxItems: 64
+          uniqueItems: true
+          items: {type: string, minLength: 1, maxLength: 128, not: {const: '*'}}
+          description: 非空时限定预检允许的请求头名称，按不区分大小写去重
         requestHeaders: {$ref: '#/components/schemas/Fields', maxProperties: 32}
         responseHeaders: {$ref: '#/components/schemas/Fields', maxProperties: 32}
+      allOf:
+        - if: {required: [corsOrigin], properties: {corsOrigin: {minLength: 1}}}
+          then: {properties: {corsOrigins: {maxItems: 0}}}
+        - if: {required: [corsCredentials], properties: {corsCredentials: {const: true}}}
+          then:
+            properties:
+              corsOrigin: {not: {const: '*'}}
+              corsOrigins: {not: {contains: {const: '*'}}}
+        - if: {properties: {corsOrigin: {maxLength: 0}, corsOrigins: {maxItems: 0}}}
+          then: {properties: {corsCredentials: {const: false}, corsMaxAge: {const: 0}, corsHeaders: {maxItems: 0}}}
     Certificate:
       type: object
       additionalProperties: false
@@ -837,12 +915,27 @@ components:
         errors: {$ref: '#/components/schemas/UInt'}
         bytesIn: {$ref: '#/components/schemas/UInt'}
         bytesOut: {$ref: '#/components/schemas/UInt'}
+    TimedTraffic:
+      allOf:
+        - {$ref: '#/components/schemas/Traffic'}
+        - {type: object, required: [p95Ms], properties: {p95Ms: {type: number, minimum: 0}}}
+    InferenceTraffic:
+      allOf:
+        - {$ref: '#/components/schemas/Traffic'}
+        - type: object
+          required: [inputTokens, outputTokens, usageSamples, streams, firstByteMs]
+          properties:
+            inputTokens: {$ref: '#/components/schemas/UInt'}
+            outputTokens: {$ref: '#/components/schemas/UInt'}
+            usageSamples: {$ref: '#/components/schemas/UInt', description: 获得真实用量的样本数，0 表示没有用量样本}
+            streams: {$ref: '#/components/schemas/UInt'}
+            firstByteMs: {type: [number, 'null'], minimum: 0, description: 平均首个非空响应数据帧耗时，单位毫秒，无样本时为 null}
     Metrics:
       allOf:
         - {$ref: '#/components/schemas/Traffic'}
         - type: object
           required: [ready, active, startedAt, uptimeSeconds, p50Ms, p90Ms, p95Ms, p99Ms, avgMs, rssBytes, cpuPercent,
-            connections, rps, statusCodes, protocols, latencyBuckets, series, routes, logs, health]
+            connections, rps, statusCodes, protocols, latencyBuckets, series, routes, services, apis, logs, health]
           properties:
             ready: {type: boolean}
             active: {$ref: '#/components/schemas/UInt', description: 正在处理的 HTTP 请求和四层会话总数}
@@ -905,6 +998,36 @@ components:
                 allOf:
                   - {$ref: '#/components/schemas/Traffic'}
                   - {type: object, required: [id], properties: {id: {type: string}}}
+            services:
+              type: array
+              maxItems: 1025
+              description: 各协议目标服务累计统计，超出 1024 个服务 ID 后合并到 <other>
+              items:
+                allOf:
+                  - {$ref: '#/components/schemas/TimedTraffic'}
+                  - {type: object, required: [id], properties: {id: {type: string}}}
+            apis:
+              type: array
+              maxItems: 2049
+              description: 按命中的 HTTP 路由 ID 和方法累计，超出 2048 个组合后合并到 <other> 和星号方法
+              items:
+                allOf:
+                  - {$ref: '#/components/schemas/TimedTraffic'}
+                  - {type: object, required: [route, method], properties: {route: {type: string}, method: {type: string}}}
+            llm:
+              description: 仅统计显式标记为 llm 的服务，首条记录前省略该字段
+              allOf:
+                - {$ref: '#/components/schemas/InferenceTraffic'}
+                - type: object
+                  required: [services]
+                  properties:
+                    services:
+                      type: array
+                      maxItems: 257
+                      items:
+                        allOf:
+                          - {$ref: '#/components/schemas/InferenceTraffic'}
+                          - {type: object, required: [id], properties: {id: {type: string}}}
             logs:
               type: array
               maxItems: 100
