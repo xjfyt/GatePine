@@ -24,13 +24,14 @@ class Profiles(unittest.TestCase):
         self.assertEqual(bench.parse(["--seconds", "1.25"]).duration, 1.25)
         self.assertIsNone(args.origins)
         self.assertIsNone(args.pool_idle)
+        self.assertIsNone(args.pool_keys)
 
     def test_capacity_options_are_bounded(self):
         for count in (2, 64, bench.SITES):
             args = bench.parse(["--origins", str(count), "--pool-idle", "1"])
             self.assertEqual((args.origins, args.pool_idle), (count, 1))
         for flag, value in (("--origins", 1), ("--origins", bench.SITES + 1),
-                            ("--pool-idle", 0), ("--pool-idle", 257)):
+                            ("--pool-keys", 0), ("--pool-keys", 1025), ("--pool-idle", 0), ("--pool-idle", 257)):
             with self.subTest(flag=flag, value=value), contextlib.redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit):
                 bench.parse([flag, str(value)])
@@ -220,7 +221,7 @@ class LocalRun(unittest.TestCase):
         binary = Path(os.environ["GATEPINE_TEST_BINARY"]).resolve()
         cmd = [sys.executable, "-B", str(ROOT / "scripts/bench.py"), "--binary", str(binary),
                "--baseline-idle", "0", "--duration", "1", "--concurrency", "4", "--rate", "100",
-               "--origins", "4", "--pool-idle", "1", "--publish-every", "0.4", "--idle", "0.1"]
+               "--origins", "4", "--pool-keys", "512", "--pool-idle", "1", "--publish-every", "0.4", "--idle", "0.1"]
         report = subprocess.run(cmd, capture_output=True, timeout=45, text=True,
                                 env=dict(os.environ, TOKIO_WORKER_THREADS="2", GATEPINE_POOL_IDLE="0"))
         self.assertEqual(report.returncode, 0, report.stdout)
@@ -230,6 +231,7 @@ class LocalRun(unittest.TestCase):
         self.assertEqual((first["minOriginsPerClient"], first["originsHit"]), (4, 4))
         self.assertGreaterEqual(first["originConnectionsAdded"], 0)
         for sample in (result["baselineUpstreamPools"], first["upstreamPools"], first["idleUpstreamPools"]):
+            self.assertEqual(sample["capacity"], 512)
             self.assertEqual((sample["idleLimit"], sample["reserveCapacity"], sample["reserveInUse"]), (1, 0, 0))
             self.assertEqual((sample["reactors"], sample["registered"], sample["evicted"]), (2, 8, 0))
         self.assertGreater(first["hotPublishes"], 0)

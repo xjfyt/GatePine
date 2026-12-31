@@ -28,7 +28,20 @@ use std::{
 };
 use tower::Service as Connect;
 
-const MAX_POOLS: usize = 256;
+const DEFAULT_POOL_KEYS: usize = 256;
+const MAX_POOL_KEYS: usize = 1024;
+
+fn key_limit(value: Option<std::ffi::OsString>) -> Result<usize> {
+    let Some(raw) = value else {
+        return Ok(DEFAULT_POOL_KEYS);
+    };
+    let limit = raw
+        .to_str()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| (1..=MAX_POOL_KEYS).contains(n))
+        .context("GATEPINE_POOL_KEYS 应为 1 至 1024 的整数")?;
+    Ok(limit)
+}
 const IDLE_RESERVE: usize = 256;
 type Connector = HttpsConnector<HttpConnector<Resolver>>;
 
@@ -130,6 +143,7 @@ pub struct Client {
     tls: Arc<ClientConfig>,
     tls_h1: Arc<ClientConfig>,
     idle_limit: usize,
+    key_limit: usize,
     burst: Option<Arc<tokio::sync::Semaphore>>,
     pools: Arc<Mutex<Registry>>,
     sweeper: Once,
@@ -195,6 +209,7 @@ impl Client {
             "GATEPINE_POOL_IDLE 超出 1 至 256 的范围"
         );
         Ok(Self {
+            key_limit: key_limit(std::env::var_os("GATEPINE_POOL_KEYS"))?,
             idle_limit,
             // Explicit settings remain hard ceilings. Only plain HTTP/1
             // shares the default reserve across all workers and upstreams.
@@ -223,7 +238,7 @@ impl Client {
             (IDLE_RESERVE, IDLE_RESERVE - budget.available_permits())
         });
         serde_json::json!({
-            "capacity": MAX_POOLS,
+            "capacity": self.key_limit,
             "registered": registered,
             "reactors": reactors,
             "created": created,
@@ -355,7 +370,7 @@ impl Client {
         }
         let pool = Arc::new(self.build(&key)?);
         let size = pools.entries.len();
-        if size >= MAX_POOLS
+        if size >= self.key_limit
             && let Some(oldest) = pools.entries.values().map(|entry| entry.0).min()
         {
             pools.entries.retain(|_, (seen, _)| *seen != oldest);
@@ -467,9 +482,24 @@ impl Client {
 mod tests {
     use super::*;
 
+    #[test]
+    fn registry_capacity_has_a_default_and_rejects_invalid_values() {
+        assert_eq!(key_limit(None).unwrap(), 256);
+        for n in ["1", "512", "1024"] {
+            assert_eq!(
+                key_limit(Some(n.into())).unwrap(),
+                n.parse::<usize>().unwrap()
+            );
+        }
+        for invalid in ["", "0", "1025", "16.5", "-1"] {
+            assert!(key_limit(Some(invalid.into())).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn pool_stats_track_keys_and_evictions_not_requests_or_open_sockets() {
-        let client = Client::new().unwrap();
+        let mut client = Client::new().unwrap();
+        client.key_limit = DEFAULT_POOL_KEYS;
         let service = Service {
             protocol: "http".into(),
             ..Default::default()
@@ -483,25 +513,25 @@ mod tests {
             client.upstream(&service, &node, None, false).unwrap()
         };
         assert_eq!(client.pool_stats()["reactors"], 0);
-        for port in 1..=MAX_POOLS as u16 {
+        for port in 1..=DEFAULT_POOL_KEYS as u16 {
             insert(port);
         }
         // Cover the shared registry and thread-local hit paths.
         insert(1);
         insert(1);
         let full = client.pool_stats();
-        assert_eq!(full["registered"], MAX_POOLS);
-        assert_eq!(full["created"], MAX_POOLS);
+        assert_eq!(full["registered"], DEFAULT_POOL_KEYS);
+        assert_eq!(full["created"], DEFAULT_POOL_KEYS);
         assert_eq!(full["evicted"], 0);
         assert_eq!(full["reactors"], 1);
         assert!(!full.to_string().contains("origin.test"));
-        insert(MAX_POOLS as u16 + 1);
+        insert(DEFAULT_POOL_KEYS as u16 + 1);
         let after = client.pool_stats();
-        assert_eq!(after["capacity"], MAX_POOLS);
-        assert_eq!(after["created"], MAX_POOLS + 1);
+        assert_eq!(after["capacity"], DEFAULT_POOL_KEYS);
+        assert_eq!(after["created"], DEFAULT_POOL_KEYS + 1);
         let removed = after["evicted"].as_u64().unwrap();
         assert!(removed >= 1);
-        assert_eq!(after["registered"], MAX_POOLS as u64 + 1 - removed);
+        assert_eq!(after["registered"], DEFAULT_POOL_KEYS as u64 + 1 - removed);
     }
 
     #[test]

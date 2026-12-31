@@ -255,6 +255,8 @@ def memory(pid):
 def gateway(binary, folder, monitor):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GATEPINE_")}
     env["RUST_LOG"] = "error"
+    if monitor.args.pool_keys is not None:
+        env["GATEPINE_POOL_KEYS"] = str(monitor.args.pool_keys)
     if monitor.args.pool_idle is not None:
         env["GATEPINE_POOL_IDLE"] = str(monitor.args.pool_idle)
     with socket.socket() as reserve:
@@ -531,6 +533,7 @@ def parse(argv=None):
     p.add_argument("--sample-fds", action="store_true", help="also count open descriptors via Linux /proc")
     p.add_argument("--origins", type=int, help="capacity mode with 2..100 distinct loopback targets, "
                    "reporting observed coverage per client, not per gateway worker (default legacy pair)")
+    p.add_argument("--pool-keys", type=int, help="explicit GATEPINE_POOL_KEYS limit (1..1024)")
     p.add_argument("--pool-idle", type=int, help="explicit GATEPINE_POOL_IDLE limit (1..256)")
     p.add_argument("--concurrency", type=int, help="workers (default 8, profiles 2)")
     p.add_argument("--rate", type=int, help="aggregate load RPS ceiling (default unlimited, profiles 100)")
@@ -549,6 +552,8 @@ def parse(argv=None):
         p.error("--sample-fds requires Linux /proc")
     if args.origins is not None and not 2 <= args.origins <= SITES:
         p.error(f"--origins must be 2..{SITES}")
+    if args.pool_keys is not None and not 1 <= args.pool_keys <= 1024:
+        p.error("--pool-keys must be 1..1024")
     if args.pool_idle is not None and not 1 <= args.pool_idle <= 256:
         p.error("--pool-idle must be 1..256")
     for name, default in PROFILES.get(args.profile, DEFAULTS).items():
