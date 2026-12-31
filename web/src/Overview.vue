@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import {
-  Activity, ArrowRight, ChevronRight, CircleAlert, Download, FileBadge, Globe2, Layers3,
+  Activity, ArrowRight, ChevronRight, CircleAlert, Download, FileBadge, Layers3,
   LoaderCircle, Network, Pause, Play, Route, Search, Server, X,
 } from 'lucide-vue-next'
 import Traffic from './Traffic.vue'
 import Summary from './components/overview/Summary.vue'
 import Responses from './components/overview/Responses.vue'
 import Insights from './components/overview/Insights.vue'
-import { bytes, compact, count, precise as delay, visibleSeries } from './components/overview/display'
+import Ranking from './components/overview/Ranking.vue'
+import LlmPanel from './components/overview/LlmPanel.vue'
+import { count, precise as delay, visibleSeries } from './components/overview/display'
 import type { Config, Context, GatewayMetrics, LogEntry } from './types'
 
 const props = defineProps<{
@@ -33,7 +35,6 @@ const resources = computed(() => [
   { name: '证书', icon: FileBadge, page: 'certificates', total: props.published.certificates.length },
   { name: '策略', icon: Layers3, page: 'policies', total: props.published.policies.length },
 ])
-const topRoutes = computed(() => props.metrics?.routes.slice(0, 5) ?? [])
 const unhealthy = computed(() => props.metrics?.health.filter(endpoint => !endpoint.healthy) ?? [])
 const health = computed(() => [
   ...unhealthy.value, ...(props.metrics?.health.filter(endpoint => endpoint.healthy) ?? []),
@@ -133,31 +134,9 @@ function download() {
           <Responses :metrics="metrics" @logs="ctx.navigate('logs')" />
         </div>
         <div class="insights"><Insights :metrics="metrics" /></div>
+        <LlmPanel v-if="metrics.llm && metrics.llm.requests > 0" :llm="metrics.llm" :services="published.services" />
         <div class="split">
-          <section class="panel ranking">
-            <header><h2>路由访问排行</h2><button class="link" @click="ctx.navigate('routes')">查看路由<ArrowRight :size="14"/></button></header>
-            <div v-if="topRoutes.length" class="table-wrap">
-              <table aria-label="按累计访问次数排序的前五条路由">
-                <thead><tr><th>路由</th><th>请求量</th><th>错误</th><th>出站流量</th></tr></thead>
-                <tbody>
-                  <tr v-for="(item, i) in topRoutes" :key="item.id">
-                    <td class="clip" :title="item.id"><span class="order">{{ i + 1 }}</span>{{ item.id }}</td>
-                    <td class="volume" data-label="请求量" :title="count(item.requests)">
-                      <span>{{ item.requests >= 1000000 ? compact(item.requests) : count(item.requests) }}</span>
-                      <div><i :style="{width: 100 * item.requests / (topRoutes[0]?.requests || 1) + '%'}" /></div>
-                    </td>
-                    <td :class="{ danger: item.errors }" data-label="错误" :title="count(item.errors)">{{ item.errors >= 1000000 ? compact(item.errors) : count(item.errors) }}</td>
-                    <td data-label="出站流量">{{ bytes(item.bytesOut) }}</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-            <div v-else class="blank">
-              <Globe2 :size="22" />
-              <span>{{ published.routes.length ? '完成首次访问后，这里会按请求量显示路由。' : '发布站点或转发规则后即可接收流量。' }}</span>
-              <button v-if="!published.routes.length && ctx.role !== 'viewer'" class="btn small" @click="ctx.navigate('sites')">前往网站管理<ArrowRight :size="13" /></button>
-            </div>
-          </section>
+          <Ranking :metrics="metrics" :ctx="ctx" :published="published" />
           <section class="panel endpoints">
             <header>
               <h2 title="按网关调度器的摘除状态统计，未摘除不代表探测成功。">上游节点</h2>
@@ -210,9 +189,8 @@ function download() {
 .dashboard { grid-template-columns:minmax(0,1fr) }
 .split { grid-template-columns:minmax(0,2fr) minmax(320px,1fr) }
 .insights { grid-template-columns:repeat(3,minmax(0,1fr)) }
-.ranking { container:ranking / inline-size }
-.ranking,.endpoints { display:flex; flex-direction:column; overflow:hidden }
-.split :is(.ranking,.endpoints) > header { padding:18px 20px 16px; min-height:61px }
+.endpoints { display:flex; flex-direction:column; overflow:hidden }
+.endpoints > header { padding:18px 20px 16px; min-height:61px }
 .resources { display:grid; align-items:center; grid-template-columns:auto repeat(5,minmax(0,1fr)); gap:8px; padding:12px 14px }
 .resources header { padding-inline:6px 12px }
 .resources button { font-size:13px; gap:8px; padding:10px; border-radius:7px; color:#42567b }
@@ -220,18 +198,11 @@ function download() {
 .resources svg { color:var(--blue) }
 .resources svg:last-child { color:#91a1bb }
 .resources b { color:var(--text); font-size:14px; font-weight:600 }
-.order { display:inline-grid; place-items:center; border-radius:6px; width:21px; height:21px; margin-right:10px; font-size:12px; color:var(--muted); background:var(--bg) }
-tr:nth-child(-n+3) .order { color:var(--blue); background:var(--soft); font-weight:600 }
 .overview td,.overview th { white-space:nowrap }
 .overview .mono { font-size:12px }
 .clip { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100% }
 td.clip { max-width:clamp(156px,21cqw,320px) }
-.ranking td:first-child,.ranking th:first-child { padding-left:20px }
-.ranking td:last-child,.ranking th:last-child { text-align:right; padding-right:20px }
-.volume { min-width:104px; width:28% }
-.volume > div { background:#edf2fa; margin-top:4px; border-radius:8px; overflow:hidden; width:min(100%,140px) }
-.volume i { display:block; height:3px; background:linear-gradient(90deg,#3475f3,#78b3ff); border-radius:8px }
-.nodes { max-height:281px; overflow:auto; padding:0 18px 6px }
+.nodes { contain:size; min-height:220px; flex:1; overflow:auto; padding:0 18px 6px }
 .nodes > div { gap:10px; padding:9px 0; justify-content:space-between; font-size:13px }
 .nodes > div + div { border-top:1px solid var(--subline) }
 .nodes > div > span { flex:none; gap:6px; font-size:12px }
@@ -256,25 +227,11 @@ td.clip { max-width:clamp(156px,21cqw,320px) }
   .lookup { max-width:none }
 }
 @container overview (max-width:699px) {
+  .nodes { contain:none; min-height:0; max-height:318px }
   .insights { grid-template-columns:repeat(2,minmax(0,1fr)) }
   .insights > :first-child { grid-column:1/-1 }
   .split { grid-template-columns:minmax(0,1fr) }
   .resources { grid-template-columns:repeat(3,minmax(0,1fr)) }
-}
-@container ranking (width < 580px) {
-  .ranking td,.ranking th { font-size:12px; padding-inline:8px }
-  .ranking .order { margin-right:5px }
-  .ranking .volume { min-width:72px; width:23% }
-  .ranking td.clip { max-width:33cqw }
-}
-@container ranking (width < 395px) {
-  .ranking table,.ranking tbody { display:block }
-  .ranking thead { position:absolute; clip-path:inset(50%) }
-  .ranking tr { display:grid; grid-template-columns:1fr 1fr 1fr; padding:9px 16px }
-  .ranking td,.ranking td:first-child,.ranking td:last-child { padding:0 }
-  .ranking td.clip { grid-column:1/-1; padding-bottom:7px; max-width:none; font-weight:550 }
-  .ranking .volume { width:86%; min-width:0 }
-  .ranking td::before { content:attr(data-label); display:block; color:var(--muted); font-size:11px }
 }
 @container overview (max-width:550px) {
   .insights { grid-template-columns:minmax(0,1fr) }

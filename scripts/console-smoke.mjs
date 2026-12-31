@@ -23,7 +23,17 @@ const port = async () => {
   return p
 }
 const screenshots=process.env.GATEPINE_SCREENSHOTS
-const up=createServer((req,res)=>res.end('received '+req.url))
+const up=createServer((req,res)=>{
+  if(req.url==='/v1/chat'){
+    res.writeHead(200,{'content-type':'application/json'})
+    return res.end(JSON.stringify({usage:{prompt_tokens:110,completion_tokens:24}}))
+  }
+  if(req.url==='/v1/stream'){
+    res.writeHead(200,{'content-type':'text/event-stream'})
+    return res.end('data: {"usage":{"prompt_tokens":25,"completion_tokens":9}}\n\ndata: [DONE]\n\n')
+  }
+  res.end('received '+req.url)
+})
 let app, browser, page
 const problems=[]
 const capture=async name=>{
@@ -69,6 +79,7 @@ try {
  await page.getByLabel('端口',{exact:true}).fill(String(site))
  await page.getByPlaceholder('portal/dist').fill('portal')
  await page.getByPlaceholder('http://orders:8080').fill('http://127.0.0.1:'+upstream)
+ await page.getByPlaceholder('用于新增路由和新服务').fill('研发环境 · 订单接口')
  await capture('wizard')
  await btn('保存到草案').click()
  await btn('预览发布').click()
@@ -139,12 +150,58 @@ try {
    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),id+' mobile overflow')
  }
  await page.setViewportSize({width:1440,height:940})
+ const llm=page.getByRole('region',{name:'LLM 推理统计'})
+ assert.equal(await llm.count(),0)
+ await navigate('services')
+ await page.getByRole('searchbox',{name:'搜索服务'}).fill('订单接口')
+ await btn('研发环境 · 订单接口').waitFor()
+ await btn('编辑').first().click()
+ await page.getByLabel('标记为推理服务').check()
+ await page.getByPlaceholder(/华东生产环境/).fill('研发环境 · 模型服务')
+ await page.locator('details.acl summary').click()
+ await page.getByLabel('白名单',{exact:true}).fill('127.0.0.0/8')
+ await page.getByLabel('黑名单',{exact:true}).fill('192.0.2.1')
+ await capture('service-options')
+ await btn('保存到草案').click()
+ await navigate('routes')
+ await page.getByRole('searchbox',{name:'搜索路由'}).fill('模型服务')
+ await page.locator('tbody tr').filter({hasText:'模型服务'}).first().waitFor()
+ await btn('编辑').first().click()
+ await page.getByPlaceholder(/记录用途/).fill('模型 API · 流式与普通调用')
+ await btn('保存到草案').click()
+ await btn('预览发布').click()
+ await page.getByText('预检通过',{exact:true}).waitFor()
+ await page.getByLabel('发布说明').fill('启用推理流量统计')
+ const updated=page.waitForResponse(r=>r.url().endsWith('/publish'))
+ await btn('确认发布').click()
+ assert.equal((await updated).status(),200)
+ await navigate('overview')
+ await page.waitForLoadState('networkidle')
+ assert.equal(await llm.count(),0)
+ for(let i=0;i<8;i++){
+   const response=await fetch(data+(i%2?'/api/v1/stream':'/api/v1/chat'))
+   assert.equal(response.status,200)
+   await response.text()
+ }
+ await page.reload()
+ await llm.waitFor()
+ await llm.getByText('672',{exact:true}).waitFor()
+ await page.getByRole('group',{name:'排行维度'}).getByRole('button',{name:'接口'}).click()
+ await page.getByText('模型 API · 流式与普通调用',{exact:true}).first().waitFor()
+ if(screenshots){
+   await page.evaluate(()=>window.scrollTo(0,0))
+   await page.setViewportSize({width:1440,height:await page.evaluate(()=>document.documentElement.scrollHeight)})
+   await capture('llm')
+ }
+ await page.setViewportSize({width:390,height:844})
+ assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),'mobile LLM overflow')
+ await page.setViewportSize({width:1440,height:940})
  await page.evaluate(()=>sessionStorage.clear())
  await page.reload()
  await page.getByText('登录控制台',{exact:true}).waitFor()
  await capture('login')
  assert.deepEqual(problems,[])
- console.log('PASS  embedded console, setup, site wizard, preview, publish, HTTP, permissions, key creation/rotation/revocation, all sections, mobile layout')
+ console.log('PASS  embedded console, setup, site wizard, preview, publish, HTTP, permissions, key creation/rotation/revocation, notes, IP lists, LLM metering, all sections, mobile layout')
 } catch(err) {
  if(page)await capture('failure')
  console.error(problems)
