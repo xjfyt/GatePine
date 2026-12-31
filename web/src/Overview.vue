@@ -9,6 +9,7 @@ import RolloutTraffic from './components/overview/RolloutTraffic.vue'
 import FlowLimits from './components/overview/FlowLimits.vue'
 import PoolPressure from './components/overview/PoolPressure.vue'
 import PluginSummary from './components/overview/PluginSummary.vue'
+import AggregateSummary from './components/overview/AggregateSummary.vue'
 import { nodeSummary } from './components/overview/poolPressure'
 import type { LogScope } from './components/overview/logFilter'
 import AccessLog from './components/overview/AccessLog.vue'
@@ -118,6 +119,7 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
       </template>
       <RolloutTraffic v-if="!firstRoute && matching" :published="published" :revision="ctx.revision" :logs="metrics.logs" @logs="openLogs" />
       <FlowLimits v-if="metrics.serviceLimits?.length || metrics.consumers?.length" :metrics="metrics" @logs="openLogs" />
+      <AggregateSummary v-if="metrics.aggregate" :stats="metrics.aggregate" @logs="openLogs"/>
       <LlmPanel v-if="metrics.llm && (metrics.llm.requests > 0 || (metrics.llm.activeStreams ?? 0) > 0)" :llm="metrics.llm"
                 :services="matching ? published.services : []" :id="panelId+'streams'" tabindex="-1" />
       <div v-if="!firstRoute || health.rows.length" class="split" :class="{solo:activeOnly}">

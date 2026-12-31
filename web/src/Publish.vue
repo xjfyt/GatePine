@@ -12,6 +12,7 @@ import { clearSamples } from './components/simulation/session'
 import RecoveryCopy from './components/merge/RecoveryCopy.vue'
 import { readCopy, type PausedDraft } from './components/ops/DraftRecovery'
 import OperationNotice from './components/ops/OperationNotice.vue'
+import SourceImpact from './components/ops/SourceImpact.vue'
 import { checkOperation, reasonLength, submitOperation, type Verification } from './components/ops/Operation'
 
 const props = defineProps<{ctx: Context;published:Config}>()
@@ -64,8 +65,11 @@ const changes = computed(() => {
     const source = l.trustedProxies?.length ? '可信代理 ' + l.trustedProxies.length + ' 项' : '使用直连 IP'
     hints.set('监听 · ' + l.id, {summary:sourceChanges.has(l.id) ? source : l.protocol.toUpperCase() + ' · ' + l.port})
   }
+  const previouslyPermitted = new Set(props.published.services.filter(s => s.aggregatePaths?.length).map(s => s.id))
   for (const s of config.services) {
-    const limits = [s.maxInFlight && '并发 ' + s.maxInFlight, s.responseIdleMs && '空闲 ' + s.responseIdleMs + ' ms'].filter(Boolean)
+    const paths = s.aggregatePaths?.length ? '聚合许可 ' + s.aggregatePaths.length + ' 项' : previouslyPermitted.has(s.id) && '撤销聚合许可'
+    const limits = [paths,
+      s.maxInFlight && '并发 ' + s.maxInFlight, s.responseIdleMs && '空闲 ' + s.responseIdleMs + ' ms'].filter(Boolean)
     hints.set('服务 · ' + s.id, {summary:limits.join(' · ') || s.note || s.protocol.toUpperCase() + ' · ' + s.endpoints.length + ' 个节点', note:s.note})
   }
   const previouslyGrouped = new Set(props.published.routes.filter(r => r.affinity).map(r => r.id))
@@ -73,7 +77,8 @@ const changes = computed(() => {
     const match = (r.exactPath ? '精确 ' : '') + (r.pathPrefix || r.listenerId)
     const share = r.canaryServiceId ? ' · 灰度 ' + r.canaryPercent + '% → ' + r.canaryServiceId : ''
     const grouping = affinityLabel(r.affinity, !!r.canaryServiceId) || (previouslyGrouped.has(r.id) ? '移除分组设置' : '')
-    hints.set('路由 · ' + r.id, {summary:[match + share, grouping, r.requestId && '请求 ID'].filter(Boolean).join(' · '), note:r.note})
+    const aggregate = r.aggregate && 'JSON 聚合 · ' + r.aggregate.sources.length + ' 个来源'
+    hints.set('路由 · ' + r.id, {summary:[aggregate, match + share, grouping, r.requestId && '请求 ID'].filter(Boolean).join(' · '), note:r.note})
   }
   for (const p of config.policies) {
     const removals = (p.removeRequestHeaders?.length || 0) + (p.removeResponseHeaders?.length || 0)
@@ -303,6 +308,7 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
                 </template>
               </div>
             </div>
+            <SourceImpact v-if="proposal && !stale" :base="published" :next="result.config ?? proposal.config"/>
             <div v-if="result.warnings.length || result.trustedProxyChanges?.length" class="warnings" role="region" aria-label="预检提示" tabindex="0">
               <p v-if="result.trustedProxyChanges?.length">
                 <TriangleAlert :size="15"/>

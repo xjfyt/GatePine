@@ -42,7 +42,7 @@ async function copy() {
   <Dialog class="request-diagnosis" title="请求诊断" :icon="ScanSearch" :subtitle="time + ' · 本地时间'"
           :submit="fields ? '筛选同类记录' : undefined" @close="$emit('close')" @submit="$emit('scope',scope)">
     <div class="diagnosis">
-      <div class="outcome" :class="{failure:row.status >= 500, warn:failed(row) && row.status < 500}">
+      <div class="outcome" :class="{failure:row.status >= 500, warn:row.reason === 'aggregate_partial' || failed(row) && row.status < 500}">
         <h3>
           <strong>{{ row.status }}</strong> {{ reasonLabel(row.reason) || '未记录原因' }}
           <code v-if="row.reason">{{ row.reason }}</code>

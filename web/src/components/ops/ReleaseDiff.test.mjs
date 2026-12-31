@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { compareItems, compareConfigs, fieldLabel } from './ReleaseDiff.ts'
+import { aggregateImpact, compareItems, compareConfigs, fieldLabel } from './ReleaseDiff.ts'
 
 test('consumer rotation is visible as a localized field change without any key reference', () => {
   const policy = key => ({id:'rule',consumers:[{id:'tenant',keyEnvs:[key]}]})
@@ -57,4 +57,53 @@ test('old snapshots omit AI resources and unchanged empty groups', () => {
   assert.equal(row.total,0)
   assert.equal(row.counts.removed,1)
   assert.equal(compareConfigs(old,next)[0].counts.added,1)
+})
+
+test('preview lists every aggregate affected by a shared source once, including optional reads', () => {
+  const service={id:'store',aggregatePaths:['/list','/news'],protocol:'http',endpoints:[{host:'192.0.2.1'}]}
+  const route={id:'home',listenerId:'web',policyIds:['auth'],action:'aggregate',aggregate:{sources:[
+    {name:'list',serviceId:'store',path:'/list'},
+    {name:'news',serviceId:'store',path:'/news',required:false},
+  ]}}
+  const other={...route,id:'other',aggregate:{sources:[{name:'extra',serviceId:'elsewhere',path:'/different'},route.aggregate.sources[1]]}}
+  const empty={routes:[],services:[],listeners:[],policies:[],certificates:[]}
+  const base={...empty,services:[service,{id:'elsewhere'}],listeners:[{id:'web'}],policies:[{id:'auth'}],
+    routes:[route,other,{id:'proxy',serviceId:'store'}]}
+  assert.deepEqual(aggregateImpact(base,structuredClone(base)),[])
+  assert.deepEqual(aggregateImpact(empty,base).map(r=>r.action),['新增聚合','新增聚合'])
+  assert.deepEqual(aggregateImpact(base,empty).map(r=>r.action),['移除聚合','移除聚合'])
+  for (const fields of [
+    {aggregatePaths:[...service.aggregatePaths,'/v2']},{allowIps:['10.0.0.0/8']},{denyIps:['192.0.2.2']},
+    {endpoints:[{host:'192.0.2.2'}]},{protocol:'https'},{maxInFlight:25},{responseIdleMs:200},
+  ]) {
+    const next={...base,services:[{...service,...fields},base.services[1]]}
+    const rows=aggregateImpact(base,next)
+    assert.deepEqual(rows.map(r=>r.id),['home','other'])
+    assert.deepEqual(rows[0].refs,['服务 store（'+fieldLabel(Object.keys(fields)[0])+'）'])
+    assert.equal(rows[1].action,'关联变更')
+  }
+  const changed={...base,listeners:[{id:'web',trustedProxies:['192.0.2.3']}],policies:[{id:'auth',apiKeyEnv:'GATEPINE_KEY_NAME'}]}
+  const preview=aggregateImpact(base,changed)
+  assert.equal(preview[0].refs.length,2)
+  assert.doesNotMatch(JSON.stringify(preview),/GATEPINE_KEY_NAME|192\.0\.2\.3/)
+  assert.equal(fieldLabel('aggregatePaths'),'聚合许可')
+  assert.equal(fieldLabel('aggregate'),'JSON 聚合')
+  const notes={...base,routes:[{...route,note:'edited'},other,base.routes[2]],
+    services:[{...service,note:'edited'},base.services[1]],policies:[{id:'auth',note:'edited'}]}
+  assert.deepEqual(aggregateImpact(base,notes),[])
+  const tls={...base,listeners:[{id:'web',certificateIds:['cert']}],certificates:[{id:'cert',certFile:'before.pem'}]}
+  const renewed={...tls,certificates:[{id:'cert',certFile:'after.pem'}]}
+  assert.deepEqual(aggregateImpact(tls,renewed).map(r=>r.refs),[['监听器 web · 证书 cert'],['监听器 web · 证书 cert']])
+})
+
+test('moving a source in the same draft that revokes its old path includes both sides', () => {
+  const routes=[{id:'home',action:'aggregate',policyIds:[],aggregate:{sources:[{name:'news',serviceId:'old',path:'/news'}]}}]
+  const base={routes,services:[{id:'old',aggregatePaths:['/news']},{id:'new'}],policies:[],listeners:[],certificates:[]}
+  const next={...base,routes:[{...routes[0],aggregate:{sources:[{name:'news',serviceId:'new',path:'/v2'}]}}],
+    services:[{id:'old'},{id:'new',aggregatePaths:['/v2']}]}
+  const [row]=aggregateImpact(base,next)
+  assert.equal(row.action,'修改路由')
+  assert.deepEqual(row.refs,['服务 old（聚合许可）','服务 new（聚合许可）'])
+  assert.equal(row.before.sources[0].serviceId,'old')
+  assert.equal(row.after.sources[0].serviceId,'new')
 })

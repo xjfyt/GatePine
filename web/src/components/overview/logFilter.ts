@@ -17,6 +17,8 @@ const reasons = new Map([
   ['shutdown','网关停机'], ['invalid_request','请求无效'], ['body_limit','请求体超限'],
   ['forbidden','访问被拒绝'], ['unmatched','未匹配路由'], ['policy','策略处理'],
   ['preflight','跨域预检'], ['static','静态资源'], ['redirect','重定向'], ['ai','AI 网关'],
+  ['aggregate','聚合完整'], ['aggregate_partial','聚合部分成功'], ['aggregate_failed','聚合失败'],
+  ['aggregate_busy','聚合名额已满'], ['aggregate_timeout','聚合超时'],
   ['cancelled','请求取消'], ['internal','内部错误'], ['invalid_source','来源信息无效'],
   ['stream_error','响应流异常'],
   ['plugin_denied','插件拒绝'], ['plugin_unavailable','插件不可用'],

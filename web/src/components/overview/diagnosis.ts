@@ -52,7 +52,8 @@ export function advice(row:LogEntry) {
     case 'body_limit':
       return '请求体超出允许大小。核对该路由绑定的请求体上限和实际上传大小。'
     case 'forbidden':
-      return '服务的来源规则拒绝请求。检查可信来源和主服务、灰度服务各自的 IP 规则。'
+      return row.service ? '服务的来源规则拒绝请求。检查可信来源和主服务、灰度服务各自的 IP 规则。'
+        : '服务的来源规则拒绝请求。请核对可信来源和各服务的 IP 规则。聚合路由还需检查所有可选来源。'
     case 'preflight':
       return '网关处理了跨域预检。核对客户端需要的方法、请求头和允许的来源。'
     case 'policy':
@@ -67,6 +68,16 @@ export function advice(row:LogEntry) {
       return '网关按重定向规则处理了请求。核对目标地址及状态码是否符合预期。'
     case 'ai':
       return '请求由 AI 路由处理。结合本次模型调度记录、模型授权和部署状态核对结果。'
+    case 'aggregate':
+      return '所有来源均已返回有效 JSON。此记录仅对应一次聚合请求。'
+    case 'aggregate_partial':
+      return '必需来源均成功，可选来源有缺失。响应中的 errors 列出了失败的来源与原因。'
+    case 'aggregate_failed':
+      return '聚合失败，未交付其他来源的数据。请核对响应中的 errors 和概览中的子请求统计。'
+    case 'aggregate_busy':
+      return '实例共享的聚合名额已满。请核对并发请求量和慢客户端的接收情况。'
+    case 'aggregate_timeout':
+      return '必需来源超时或聚合总时限已到。请核对插件耗时、服务超时设置和子请求统计。'
     case 'internal':
       return '网关内部处理失败。按时间和配置版本核对运行日志。'
     case 'shutdown':

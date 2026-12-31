@@ -290,7 +290,7 @@ function download() {
             <span v-else>—</span>
           </td>
           <td class="status">
-            <button class="badge mono" :class="row.status >= 500 ? 'bad' : failed(row) ? 'warn' : 'ok'"
+            <button class="badge mono" :class="row.status >= 500 ? 'bad' : failed(row) || row.reason==='aggregate_partial' ? 'warn' : 'ok'"
                     title="查看请求诊断" aria-haspopup="dialog" :aria-label="'诊断 '+row.status+' '+(row.requestId || displayTime(row.time))"
                     @click="inspect(row)">{{ row.status }}<ChevronRight :size="12"/></button>
             <button v-if="row.grpcStatus" class="focus cause rpc" :class="{failure:failed(row)}"

@@ -6,6 +6,7 @@ import type { Config, Context } from '../../types'
 import Dialog from './Dialog.vue'
 import Search from './Search.vue'
 import ReleaseSummary from './ReleaseSummary.vue'
+import SourceImpact from './SourceImpact.vue'
 import OperationNotice from './OperationNotice.vue'
 import { checkOperation, reasonLength, submitOperation, type Verification } from './Operation'
 import { usePage, dateTime, matches, message, useList } from './shared'
@@ -151,6 +152,7 @@ const { page, visible } = usePage(query)
     <span v-if="busy" class="ops-tip" role="status">正在处理…</span>
     <ReleaseSummary v-if="snapshot && !confirming" :snapshot="snapshot" :base="ctx.config"
       :dirty="ctx.dirty" :version="target.revision" :current="ctx.revision"/>
+    <SourceImpact v-if="snapshot && !busy" :base="ctx.config" :next="snapshot"/>
     <template v-if="preview">
       <p v-if="blocked" class="ops-failure">{{ blocked }}</p>
       <div v-if="preview.changes.length" class="ops-stack">

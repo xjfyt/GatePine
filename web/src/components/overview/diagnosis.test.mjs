@@ -12,12 +12,22 @@ test('identical status codes receive different advice based on recorded evidence
     ['upstream_error', /通信/], ['upstream_timeout', /响应头/],
     ['stream_error', /流式协议/], ['idle_timeout', /空闲上限/], ['cancelled', /无法确定断开方/],
     ['policy', /策略阶段/], ['forbidden', /来源规则/], ['ai', /AI 路由/],
+    ['aggregate', /所有来源/], ['aggregate_partial', /可选来源/], ['aggregate_failed', /未交付/],
+    ['aggregate_busy', /聚合名额/], ['aggregate_timeout', /总时限/],
   ]) {
     assert.match(advice({...row,reason}), pattern)
     assert.notEqual(reasonLabel(reason), reason)
   }
   assert.match(advice({...row,status:429,reason:'policy'}), /额度/)
   assert.match(advice({...row,status:401,reason:'policy'}), /身份校验/)
+})
+
+test('partial aggregate results stay discoverable as HTTP 200 without invented destinations', () => {
+  const partial={...row,reason:'aggregate_partial',status:200,service:'',upstream:''}
+  const filters={method:'GET',query:'聚合部分成功',status:'all',minimumMs:0,slowestFirst:false}
+  assert.deepEqual(filterLogs([partial,row],new Map(),filters),[partial])
+  assert.deepEqual(filterLogs([partial],new Map(),{...filters,status:'error'}),[])
+  assert.deepEqual(similarScope(partial),{revision:'6',route:'site',reason:'aggregate_partial'})
 })
 
 test('no implied HTTP response or failed node on unclassified and transport events', () => {
