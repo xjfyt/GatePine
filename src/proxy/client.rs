@@ -53,6 +53,7 @@ impl Connect<Uri> for Dial {
 
 #[derive(Clone, Hash, Eq, PartialEq)]
 struct Key {
+    reactor: tokio::runtime::Id,
     host: String,
     port: u16,
     server_name: Option<String>,
@@ -247,10 +248,12 @@ impl Client {
             (secure && !service.server_name.is_empty()).then_some(service.server_name.as_str());
         // Bypass the shared map on a repeat hit; periodically touch the registry
         // so its eviction order remains useful under mixed workloads.
+        let reactor = tokio::runtime::Handle::current().id();
         let cached = RECENT.with_borrow(|recent| {
             let hint = recent.as_ref()?;
             let key = &hint.key;
             if hint.registry.as_ptr() == Arc::as_ptr(&self.pools)
+                && key.reactor == reactor
                 && key.port == endpoint.port
                 && key.host == endpoint.host
                 && key.authority.as_ref() == authority
@@ -269,6 +272,7 @@ impl Client {
             return Ok(client);
         }
         let mut key = Key {
+            reactor,
             host: endpoint.host.clone(),
             port: endpoint.port,
             server_name: (secure && !service.server_name.is_empty())

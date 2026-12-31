@@ -532,3 +532,59 @@ async fn http1_fragmented_downloads_reuse_only_completed_connections() {
     .await
     .expect("fragmented download stalled");
 }
+
+#[tokio::test]
+async fn keepalive_connections_are_reused_on_their_own_worker() {
+    timeout(BUDGET, async {
+        let (_owner, workers) = crate::workers::Workers::start(2).unwrap();
+        let (listener, endpoint) = listen().await;
+        let peer = tokio::spawn(async move {
+            let mut clients = Vec::new();
+            for n in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                clients.push(tokio::spawn(async move {
+                    for _ in 0..2 {
+                        read_head(&mut stream).await;
+                        let wire = format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{n}");
+                        stream.write_all(wire.as_bytes()).await.unwrap();
+                    }
+                }));
+            }
+            for c in clients {
+                c.await.unwrap();
+            }
+        });
+        let client = Arc::new(Client::new().unwrap());
+        for expected in ["0", "1", "0", "1"] {
+            let client = client.clone();
+            let ep = endpoint.clone();
+            let response = workers
+                .next()
+                .spawn(async move {
+                    let req = Request::get("/").body(Body::empty()).unwrap();
+                    exchange(
+                        &client,
+                        &CancellationToken::new(),
+                        &service("http"),
+                        &ep,
+                        req,
+                        "127.0.0.1:5555".parse().unwrap(),
+                        false,
+                    )
+                    .await
+                    .unwrap()
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                })
+                .await
+                .unwrap();
+            assert_eq!(response, expected);
+        }
+        peer.await.unwrap();
+    })
+    .await
+    .expect("worker-local pool stalled");
+}

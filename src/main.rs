@@ -19,6 +19,7 @@ mod runtime;
 mod stream;
 mod tls;
 mod web;
+mod workers;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -64,7 +65,7 @@ async fn stop() {
     }
     let _ = tokio::signal::ctrl_c().await;
 }
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -87,10 +88,12 @@ async fn main() -> Result<()> {
         .context("管理端口绑定失败")?;
     let auth = Arc::new(auth::Auth::open(&path.join("auth.db"))?);
     let history = Arc::new(history::History::open(&path.join("gateway.db"))?);
-    let rt = Runtime::new(&path, history, args.max_connections)?;
+    let count = workers::configured()?;
+    let (_guard, workers) = workers::Workers::start(count)?;
+    let rt = Runtime::new(&path, history, args.max_connections, workers)?;
     rt.restore().await?;
     tokio::spawn(pool::run(rt.clone()));
-    tracing::info!(admin=%socket.local_addr()?,revision=rt.snapshot().revision,ready=rt.snapshot().ready,"GatePine");
+    tracing::info!(workers=count,admin=%socket.local_addr()?,revision=rt.snapshot().revision,ready=rt.snapshot().ready,"GatePine");
     let router = admin::router(rt.clone(), auth);
     let shutdown = rt.clone();
     axum::serve(

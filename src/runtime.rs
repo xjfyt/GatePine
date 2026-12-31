@@ -34,6 +34,7 @@ pub struct Snapshot {
     pub tls: TlsIndex,
 }
 pub struct Runtime {
+    workers: crate::workers::Workers,
     pub metrics: Arc<Metrics>,
     pub llm: Arc<crate::llm::Registry>,
     pub ai_capacity: Arc<Semaphore>,
@@ -123,7 +124,12 @@ fn diff(old: &Config, new: &Config) -> Report {
     Report { changes, warnings }
 }
 impl Runtime {
-    pub fn new(data: &Path, history: Arc<History>, max_connections: usize) -> Result<Arc<Self>> {
+    pub fn new(
+        data: &Path,
+        history: Arc<History>,
+        max_connections: usize,
+        workers: crate::workers::Workers,
+    ) -> Result<Arc<Self>> {
         ensure!((1..=1_000_000).contains(&max_connections), "无效的连接上限");
         let pool = Arc::new(Pool::new());
         let client = proxy::Client::with_resolver(pool.resolver())?;
@@ -131,6 +137,7 @@ impl Runtime {
         let certs = data.join("certs");
         let tls = tls::build(&empty, &certs)?;
         Ok(Arc::new(Self {
+            workers,
             sites: data.join("sites"),
             certs,
             history,
@@ -345,7 +352,17 @@ impl Runtime {
             let rt = self.clone();
             let stop = stop.clone();
             let _ = socket.set_nodelay(true);
-            tokio::spawn(async move {
+            // Deregister on the accepting reactor, then register on the worker.
+            // The owned permits span both steps, including any queued task.
+            let Ok(io) = socket.into_std() else {
+                tracing::warn!("业务连接移交失败");
+                continue;
+            };
+            self.workers.next().spawn(async move {
+                let Ok(socket) = tokio::net::TcpStream::from_std(io) else {
+                    tracing::warn!("业务连接注册失败");
+                    return;
+                };
                 let Ok(global) = global else {
                     return;
                 };

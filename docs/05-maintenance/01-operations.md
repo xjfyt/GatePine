@@ -18,11 +18,12 @@
 | `GATEPINE_ADMIN` / `--admin` | `127.0.0.1:9080`，仅管理与健康检查，使用 HTTP。远程管理通过受控隧道或单独的 HTTPS 管理入口 |
 | `GATEPINE_DATA_DIR` / `--data-dir` | `./data`，包含 `auth.db`、`gateway.db`、`sites/`、`certs/` 和运行锁。不同版本禁止共用活动目录 |
 | `GATEPINE_MAX_CONNECTIONS` / `--max-connections` | 业务 TCP 与 UDP 会话的合计上限，默认 8192。按内存、文件描述符和协议调小或调大 |
-| `GATEPINE_POOL_IDLE` | 每个常规 HTTP 上游连接池的空闲连接数上限 1 到 256，默认 32，按业务并发与后端数量测试 |
+| `GATEPINE_AI_MAX_INFLIGHT` | 所有 AI 部署共享的在途 POST 上限，1 至 1024，默认 32。调整前评估大请求与流式会话的内存峰值，见[模型接入](../03-config/03-ai-gateway.md) |
+| `GATEPINE_POOL_IDLE` | 每个工作线程内单个常规 HTTP 上游连接池的空闲连接数上限 1 到 256，默认 32，按业务并发与后端数量测试 |
 | `GATEPINE_BOOTSTRAP_TOKEN` | 默认不设，只能本地直接初始化。容器首次启动需临时高强度令牌。完成初始化后移除并重启 |
 | `GATEPINE_UPSTREAM_CA` | 启动时读取的附加 PEM 信任根文件，用于内网 HTTPS 回源。默认 WebPKI 根 |
 | `GATEPINE_KEY_*` | 为内建 API Key 策略提供密钥，配置只引用变量名称。通过安全渠道注入，更新后重启 |
-| `TOKIO_WORKER_THREADS` | 调整运行时工作线程数，按可用 CPU 配额验证。站点和服务共用执行资源 |
+| `TOKIO_WORKER_THREADS` | 业务连接工作线程数，默认按系统可用并行度选择且最多 8 个，显式允许 1 到 128。每线程有独立的 I/O 事件循环。按 CPU 配额与回源连接数调节，另保留一个管理和监听线程 |
 | `RUST_LOG` | 默认 `gatepine=info`，通过标准输出观察启动、恢复与配置版本事件 |
 
 管理员可设置[单点登录](../03-config/02-single-sign-on.md)，账号与密钥分开管理。会话有效期 12 小时，账号最多 16 条会话。[访问密钥](../10-developer-api/02-access-keys.md)有效期 1 至 90 天，在创建时保存一次显示的凭据。配置访问者可以查看业务资源和内部端点，只授权给可信管理人员。operator 可更改整个实例的转发目标与策略，未实现多项目隔离。不要在业务路由中直接转发到管理端。

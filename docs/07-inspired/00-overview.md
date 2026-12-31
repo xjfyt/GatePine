@@ -13,7 +13,7 @@
 | 同一条策略如何跨路由使用 | [Higress](./projects/higress.md) | 按标识引用命名策略，应用顺序可追踪 |
 | 前缀差异如何影响回源地址 | [NGINX](./projects/nginx.md) | 显式去除路径段前缀，保留查询串 |
 | 前端页面与后端 API 如何共存 | [Caddy](./projects/caddy.md) | 分开处理 SPA 回退、静态资源与接口 |
-| 动态变更多个端口需要多少运行资源 | [Pingora](./projects/pingora.md) | 单一 Tokio 运行时，检查监听资源后换版 |
+| 动态变更多个端口需要多少运行资源 | [Pingora](./projects/pingora.md) | 进程共享固定工作线程组，检查监听资源后换版 |
 | 如何以别名隔离模型部署与供应商协议 | [LiteLLM 与独立 Rust 项目](./projects/litellm.md) | 复用 GatePine 路由和服务，按部署隔离配额和凭据 |
 
 ## 二、更新原则

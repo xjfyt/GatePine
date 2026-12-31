@@ -101,7 +101,7 @@ docker build -t gatepine:local .
 python3 -B scripts/comparison/run.py --gatepine-image gatepine:local > work/comparison.json
 ```
 
-各容器分别限制为 2 CPU 和 512 MiB。Nginx 配置 2 个工作进程，关闭访问日志和响应缓冲，回源启用 keep-alive。GatePine 配置 2 个工作线程，开启内置管理与指标。上游检查 Host、方法、路径和查询参数。客户端检查 HTTP/1.1、状态码、完整响应字节数和内容。
+各容器分别限制为 2 CPU 和 512 MiB。Nginx 配置 2 个工作进程，关闭访问日志和响应缓冲，回源启用 keep-alive。GatePine 配置 2 个数据面工作线程，另由主线程接受连接和执行管理任务，开启内置指标与访问记录。上游检查 Host、方法、路径和查询参数。客户端检查 HTTP/1.1、状态码、完整响应字节数和内容。
 
 默认用 4 字节响应、16 并发预热后测吞吐，再以每秒 2,000 次请求测固定负载延迟。两种测试分别运行 3 轮，每个窗口 2.25 秒，轮次之间交换两个网关的先后顺序。以下示例对 2 种响应大小和 3 个并发级别分别运行较长窗口，并启用吞吐门槛。
 
