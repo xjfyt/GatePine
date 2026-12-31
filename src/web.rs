@@ -1,10 +1,11 @@
 //! Connection handling is separate from administration. A request sees one revision.
 pub(crate) mod grpc;
 use crate::{
+    affinity::Key,
     files,
     index::Index,
     metrics::{Active, GrpcStatus, Metrics, Trace, Upload, WsContext},
-    model::{Config, Listener, Route},
+    model::{AffinitySource, Config, Listener, Route},
     policy, proxy, routing,
     runtime::Runtime,
 };
@@ -398,7 +399,7 @@ fn proxy_service<'a>(
     peer: IpAddr,
     logged: &mut String,
     draw: impl FnOnce() -> u8,
-) -> Result<crate::pool::Backend<'a>, StatusCode> {
+) -> Result<(crate::pool::Backend<'a>, Option<Key>), StatusCode> {
     let mut check = |id: &str| {
         let (service, acl) = index.upstream(cfg, id).ok_or(StatusCode::BAD_GATEWAY)?;
         logged.clone_from(&service.service.id);
@@ -407,12 +408,24 @@ fn proxy_service<'a>(
             .ok_or(StatusCode::FORBIDDEN)
     };
     let primary = check(&route.service_id)?;
-    match route.canary_percent {
-        0 => Ok(primary),
-        100 => check(&route.canary_service_id),
-        percent if draw() < percent => check(&route.canary_service_id),
-        _ => Ok(primary),
-    }
+    // The peer was resolved for this request. Hash it at most once and never
+    // before the primary ACL. A 100% cutover alone needs no draw or key.
+    let client = route
+        .affinity
+        .filter(|a| a.source == AffinitySource::ClientIp);
+    let key = client
+        .filter(|a| a.sticky || matches!(route.canary_percent, 1..=99))
+        .map(|_| Key::client_ip(&route.id, peer));
+    let backend = match route.canary_percent {
+        0 => primary,
+        100 => check(&route.canary_service_id)?,
+        percent if key.as_ref().map_or_else(draw, Key::bucket) < percent => {
+            check(&route.canary_service_id)?
+        }
+        _ => primary,
+    };
+    let sticky = client.filter(|a| a.sticky).and(key);
+    Ok((backend, sticky))
 }
 
 async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Response {
@@ -453,7 +466,7 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
             return status.into_response();
         }
     };
-    let service = if route.action == "proxy" {
+    let (service, mut sticky) = if route.action == "proxy" {
         log.service = crate::metrics::buffers::label();
         let selected = proxy_service(&snap.index, cfg, route, peer.ip(), &mut log.service, || {
             rand::thread_rng().gen_range(0..100)
@@ -462,7 +475,7 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
             log.trace.canary = Some(log.service == route.canary_service_id);
         }
         match selected {
-            Ok(service) => Some(service),
+            Ok((service, key)) => (Some(service), key),
             Err(status) => {
                 log.trace.reason = if status == StatusCode::FORBIDDEN {
                     "forbidden"
@@ -473,7 +486,7 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
             }
         }
     } else {
-        None
+        (None, None)
     };
     // Ordinary, canonical origin-form URIs can go upstream unchanged.
     // A URI authority must never override the configured destination.
@@ -519,8 +532,24 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
         }
         Ok(consumer) => {
             log.consumer = consumer.map(Box::new);
-            if let Some((policy_id, binding)) = chain.plugin() {
-                let identity = policy::consumer_identity(&req, cfg);
+            let plugin = chain.plugin();
+            let by_consumer = policy::uses_consumer_affinity(route);
+            let identity = if plugin.is_some() || by_consumer {
+                policy::consumer_identity(&req, cfg)
+            } else {
+                None
+            };
+            if by_consumer {
+                // Only the authenticated identity from this snapshot is valid.
+                // Do not fall back to an IP, a request header or round robin.
+                let Some((policy_id, consumer_id)) = identity else {
+                    let mut denied = StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    policy::after(chain, origin.as_ref(), &mut denied);
+                    return denied;
+                };
+                sticky = Some(Key::consumer(&route.id, policy_id, consumer_id));
+            }
+            if let Some((policy_id, binding)) = plugin {
                 let context = crate::plugins::Context {
                     request_id: log.trace.request_id.unwrap_or_else(uuid::Uuid::new_v4),
                     revision: snap.revision,
@@ -600,6 +629,7 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
                         peer,
                         l.protocol == "https",
                         Some(&mut log._node),
+                        sticky,
                     )
                     .await;
                     if let Some(registry) = observation {
@@ -760,9 +790,10 @@ mod tests {
         let mut logged = String::new();
         let open = "192.0.2.3".parse().unwrap();
         for draw in 0..100 {
-            let chosen = proxy_service(&index, &cfg, &route, open, &mut logged, || draw)
-                .unwrap()
-                .service;
+            let (chosen, key) =
+                proxy_service(&index, &cfg, &route, open, &mut logged, || draw).unwrap();
+            assert!(key.is_none());
+            let chosen = chosen.service;
             assert_eq!(chosen.id, if draw < 37 { "trial" } else { "main" });
             assert_eq!(logged, chosen.id);
         }
@@ -777,8 +808,66 @@ mod tests {
             route.canary_percent = percent;
             let selected =
                 proxy_service(&index, &cfg, &route, open, &mut logged, || unreachable!());
-            assert_eq!(selected.unwrap().service.id, expected);
+            assert_eq!(selected.unwrap().0.service.id, expected);
         }
+    }
+
+    #[test]
+    fn client_affinity_draws_once_after_the_primary_acl_and_retains_only_sticky_keys() {
+        let mut cfg = Config::default();
+        for (id, denied) in [("main", "192.0.2.5"), ("trial", "192.0.2.1")] {
+            cfg.services.push(crate::model::Service {
+                id: id.into(),
+                deny_ips: vec![denied.into()],
+                ..Default::default()
+            });
+        }
+        let index = Index::new(&cfg);
+        let mut route = Route {
+            id: "orders".into(),
+            service_id: "main".into(),
+            canary_service_id: "trial".into(),
+            ..Default::default()
+        };
+        let mut logged = String::new();
+        let open = "192.0.2.9".parse().unwrap(); // v1 bucket 11
+        for sticky in [false, true] {
+            route.affinity = Some(crate::model::Affinity {
+                source: AffinitySource::ClientIp,
+                sticky,
+            });
+            for (percent, expected) in [(11, "main"), (12, "trial"), (100, "trial"), (11, "main")] {
+                route.canary_percent = percent;
+                let (service, key) =
+                    proxy_service(&index, &cfg, &route, open, &mut logged, || unreachable!())
+                        .unwrap();
+                assert_eq!(service.service.id, expected);
+                assert_eq!(logged, expected);
+                assert_eq!(key.as_ref().map(Key::bucket), sticky.then_some(11));
+            }
+            route.canary_percent = 80;
+            for (ip, denied) in [("192.0.2.5", "main"), ("192.0.2.1", "trial")] {
+                let selection = proxy_service(
+                    &index,
+                    &cfg,
+                    &route,
+                    ip.parse().unwrap(),
+                    &mut logged,
+                    || unreachable!(),
+                );
+                assert!(matches!(selection, Err(StatusCode::FORBIDDEN)));
+                assert_eq!(logged, denied);
+            }
+        }
+        route.canary_percent = 0;
+        route.canary_service_id.clear();
+        let (_, key) =
+            proxy_service(&index, &cfg, &route, open, &mut logged, || unreachable!()).unwrap();
+        assert_eq!(key.unwrap().bucket(), 11);
+        route.affinity.as_mut().unwrap().source = AffinitySource::Consumer;
+        let (_, key) =
+            proxy_service(&index, &cfg, &route, open, &mut logged, || unreachable!()).unwrap();
+        assert!(key.is_none()); // Authentication has not run yet.
     }
 
     #[test]

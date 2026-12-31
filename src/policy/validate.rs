@@ -329,6 +329,11 @@ pub fn validate(config: &Config) -> Result<()> {
                 cors_rule = Some(rule);
             }
         }
+        ensure!(
+            !uses_consumer_affinity(route) || has_consumers,
+            "路由 {} 按调用方保持节点需要绑定一个含调用方的认证策略",
+            route.id
+        );
     }
     Ok(())
 }

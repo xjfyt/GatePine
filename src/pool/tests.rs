@@ -1,5 +1,7 @@
 use super::*;
 
+mod sticky;
+
 fn spec() -> Service {
     let ep = |port, weight, backup| Endpoint {
         port,
@@ -439,7 +441,7 @@ fn maintenance_does_not_clear_health_or_block_recovery_probes() {
     let paused = publish(&service);
     paused.record(&service.endpoints[0], true, true);
     assert!(pool.select(&service).is_none());
-    assert!(Pool::select_group(restored).is_none());
+    assert!(Pool::select_group(restored, None).is_none());
     assert!(paused.choose_index(Instant::now(), &[]).is_none());
 }
 

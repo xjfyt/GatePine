@@ -564,6 +564,57 @@ fn reload_reorders_storage_but_retains_rate_identity_and_minimum_limit() {
 }
 
 #[test]
+fn consumer_affinity_requires_a_bound_identity_and_preserves_local_preflights() {
+    use crate::model::{Affinity, Consumer, PluginBinding};
+
+    let mut plugin = policy("external");
+    plugin.plugin = Some(PluginBinding {
+        id: "identity-v1".into(),
+        credential: "none".into(),
+        ..Default::default()
+    });
+    let mut cfg = fixture(vec![browser_policy(), plugin, policy("users")]);
+    cfg.routes[0].action = "proxy".into();
+    cfg.routes[0].affinity = Some(Affinity {
+        source: AffinitySource::Consumer,
+        sticky: true,
+    });
+    let needs_consumer = |c: &Config| {
+        let error = validate(c).unwrap_err().to_string();
+        assert!(error.contains("按调用方保持节点"), "{error}");
+    };
+    needs_consumer(&cfg);
+    cfg.policies[2].api_key_env = "GATEPINE_KEY_SHARED".into();
+    needs_consumer(&cfg);
+    cfg.policies[2].api_key_env.clear();
+    cfg.policies[2].consumers.push(Consumer {
+        id: "orchid".into(),
+        key_envs: vec!["GATEPINE_KEY_ORCHID".into()],
+        ..Default::default()
+    });
+    validate(&cfg).unwrap();
+    let mut req = Request::builder()
+        .method("OPTIONS")
+        .header(ORIGIN, "https://two.example")
+        .header(ACCESS_CONTROL_REQUEST_METHOD, "POST")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(dispatch(&cfg, &mut req).status(), StatusCode::NO_CONTENT);
+    assert!(consumer_identity(&req, &cfg).is_none());
+    let mut second = cfg.policies[2].clone();
+    second.id = "second".into();
+    cfg.policies.push(second);
+    cfg.routes[0].policy_ids.push("second".into());
+    assert!(validate(&cfg).is_err());
+    cfg.routes[0].policy_ids.truncate(2);
+    needs_consumer(&cfg);
+    cfg.routes[0].policy_ids.clear();
+    needs_consumer(&cfg);
+    cfg.routes[0].affinity.as_mut().unwrap().source = AffinitySource::ClientIp;
+    validate(&cfg).unwrap();
+}
+
+#[test]
 fn extensions_are_explicit_and_do_not_replace_ai_authentication() {
     let mut p = policy("external");
     p.plugin = Some(crate::model::PluginBinding {

@@ -1,6 +1,6 @@
 //! Validate a whole candidate together, including cross-resource conflicts.
 use super::{bare, normalize_path, specificity};
-use crate::model::{Config, Route, Service};
+use crate::model::{AffinitySource, Config, Route, Service};
 use anyhow::{Context, Result, bail, ensure};
 use axum::http::{HeaderName, HeaderValue, Method, uri::PathAndQuery};
 use std::{
@@ -145,13 +145,8 @@ fn check_service(service: &Service) -> Result<()> {
             "服务 {id} 第 {} 个节点的主机、端口或权重无效",
             n + 1
         );
-        let host = ep
-            .host
-            .parse::<IpAddr>()
-            .map(|ip| ip.to_string())
-            .unwrap_or_else(|_| ep.host.to_ascii_lowercase());
         ensure!(
-            nodes.insert((host, ep.port)),
+            nodes.insert(ep.identity()),
             "服务 {id} 第 {} 个节点重复",
             n + 1
         );
@@ -269,6 +264,30 @@ fn check_route(r: &Route, proto: &str, services: &HashMap<&str, &str>) -> Result
             matches!(*canary, "http" | "https" | "h2c"),
             "路由 {id} 的灰度服务需要 HTTP、HTTPS 或 h2c"
         );
+    }
+    if let Some(affinity) = r.affinity {
+        ensure!(
+            web && r.action == "proxy",
+            "路由 {id} 的 affinity 仅适用于 HTTP 或 HTTPS 监听的代理路由"
+        );
+        match affinity.source {
+            AffinitySource::ClientIp => ensure!(
+                affinity.sticky || r.canary_percent > 0,
+                "路由 {id} 使用 clientIp 时需要启用灰度分流或节点保持"
+            ),
+            AffinitySource::Consumer => {
+                // Service ACLs must run before authentication. Only a fixed
+                // service may be chosen before the consumer is known.
+                ensure!(
+                    affinity.sticky,
+                    "路由 {id} 使用 consumer 时必须启用节点保持"
+                );
+                ensure!(
+                    matches!(r.canary_percent, 0 | 100),
+                    "路由 {id} 使用 consumer 时仅允许关闭灰度或 100% 切换，部分灰度请使用 clientIp"
+                );
+            }
+        }
     }
     if !r.rewrite_prefix.is_empty() {
         ensure!(
@@ -499,6 +518,92 @@ pub fn validate(config: &Config) -> Result<()> {
         peers.push(r);
     }
     crate::ai::validate(config)
+}
+
+#[cfg(test)]
+mod affinity_tests {
+    use super::*;
+    use crate::model::Affinity;
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn affinity_is_optional_and_configured_sources_are_explicit() {
+        for value in [json!({}), json!({"affinity": null})] {
+            let route: Route = from_value(value).unwrap();
+            assert_eq!(route.affinity, None);
+            assert!(to_value(route).unwrap().get("affinity").is_none());
+        }
+        let route: Route = from_value(json!({"affinity": {"source": "clientIp"}})).unwrap();
+        assert_eq!(
+            to_value(&route).unwrap()["affinity"],
+            json!({"source": "clientIp", "sticky": false})
+        );
+        let fields = json!({"source":"consumer","sticky":true});
+        let route: Route = from_value(json!({"affinity":fields})).unwrap();
+        assert_eq!(to_value(route).unwrap()["affinity"], fields);
+        for invalid in [
+            json!({}),
+            json!(["clientIp", true]),
+            json!({"source":{"clientIp":null}}),
+            json!({"sticky":true}),
+            json!({"source":"header"}),
+            json!({"source":"clientIp", "sticky":null}),
+            json!({"source":"clientIp", "sticky":"true"}),
+            json!({"source":"clientIp", "header":"x-user"}),
+        ] {
+            assert!(
+                from_value::<Route>(json!({"affinity":invalid})).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    fn route(source: AffinitySource, sticky: bool, percent: u8) -> Route {
+        Route {
+            id: "orders".into(),
+            host: "*".into(),
+            action: "proxy".into(),
+            path_prefix: "/".into(),
+            service_id: "stable".into(),
+            canary_service_id: if percent == 0 { "" } else { "trial" }.into(),
+            canary_percent: percent,
+            affinity: Some(Affinity { source, sticky }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn affinity_accepts_only_supported_http_proxy_combinations() {
+        let services = HashMap::from([("stable", "h2c"), ("trial", "https")]);
+        for source in [AffinitySource::ClientIp, AffinitySource::Consumer] {
+            for sticky in [false, true] {
+                for percent in [0, 1, 50, 99, 100, 101] {
+                    let r = route(source, sticky, percent);
+                    let expected = match source {
+                        AffinitySource::ClientIp => percent <= 100 && (sticky || percent > 0),
+                        AffinitySource::Consumer => sticky && matches!(percent, 0 | 100),
+                    };
+                    for protocol in ["http", "https"] {
+                        assert_eq!(
+                            check_route(&r, protocol, &services).is_ok(),
+                            expected,
+                            "{protocol} {source:?} {sticky} {percent}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut r = route(AffinitySource::ClientIp, true, 0);
+        for protocol in ["tcp", "udp", "tls"] {
+            let error = check_route(&r, protocol, &services).unwrap_err();
+            assert!(error.to_string().contains("affinity"));
+        }
+        for action in ["ai", "static", "redirect"] {
+            r.action = action.into();
+            let error = check_route(&r, "http", &services).unwrap_err();
+            assert!(error.to_string().contains("affinity"));
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Per-service smooth weighted round robin with bounded passive/active health state.
+//! Smooth weighted round robin and opt-in affinity share each service's health state.
 //! A snapshot change makes reports from an incompatible generation ineffective.
 mod dns;
 mod limits;
@@ -6,6 +6,7 @@ mod limits;
 mod tests;
 
 use crate::{
+    affinity::{self, EndpointTag, Key},
     model::{Config, Endpoint, Service},
     runtime::Runtime,
 };
@@ -18,7 +19,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -129,6 +130,7 @@ pub struct Selection {
     node: u8,
     retries_used: u8,
     tried: [u8; 5],
+    key: Option<Key>,
 }
 impl Selection {
     pub fn endpoint(&self) -> &Endpoint {
@@ -143,11 +145,7 @@ impl Selection {
                 return Some((self, flight));
             }
             let tried = &self.tried[..usize::from(self.retries_used)];
-            self.node = self
-                .group
-                .choose_index(Instant::now(), tried)?
-                .try_into()
-                .ok()?;
+            self.node = self.group.next(tried, self.key.as_ref())?;
         }
         None
     }
@@ -168,11 +166,7 @@ impl Selection {
         self.tried[usize::from(self.retries_used)] = self.node;
         self.retries_used += 1;
         let tried = &self.tried[..usize::from(self.retries_used)];
-        self.node = self
-            .group
-            .choose_index(Instant::now(), tried)?
-            .try_into()
-            .ok()?;
+        self.node = self.group.next(tried, self.key.as_ref())?;
         Some(self)
     }
 }
@@ -186,10 +180,16 @@ pub(crate) struct Backend<'a> {
 
 impl Backend<'_> {
     pub fn select(&self, pool: &Pool) -> Option<Selection> {
-        match self.group {
-            Some(group) => Pool::select_group(group.clone()),
-            None => pool.select(self.service),
-        }
+        self.select_with(pool, None)
+    }
+
+    pub(crate) fn select_with(&self, pool: &Pool, key: Option<Key>) -> Option<Selection> {
+        let group = self
+            .group
+            .cloned()
+            .or_else(|| pool.existing(self.service))
+            .unwrap_or_else(|| Arc::new(Group::new(self.service)));
+        Pool::select_group(group, key)
     }
 }
 
@@ -197,6 +197,8 @@ pub(crate) struct Group {
     spec: Service,
     nodes: Mutex<Vec<State>>,
     activity: Vec<Arc<Activity>>,
+    // Created on first sticky draw and immutable for this service generation.
+    tags: OnceLock<Box<[EndpointTag]>>,
     // With one choice there is no weight cursor. While healthy, successful
     // requests have no effect on the state. All transitions still take the
     // nodes lock, including the first failure and the last recovery probe.
@@ -247,20 +249,12 @@ impl Group {
         let mut nodes = vec![State::default(); spec.endpoints.len()];
         let mut activity = Vec::with_capacity(spec.endpoints.len());
         let previous = previous.filter(|p| p.spec.protocol == spec.protocol);
-        let identity = |node: &Endpoint| {
-            let host = node
-                .host
-                .parse::<std::net::IpAddr>()
-                .map(|addr| addr.to_string())
-                .unwrap_or_else(|_| node.host.to_ascii_lowercase());
-            (host, node.port)
-        };
         let positions = previous.map(|p| {
             p.spec
                 .endpoints
                 .iter()
                 .enumerate()
-                .map(|(i, peer)| (identity(peer), i))
+                .map(|(i, peer)| (peer.identity(), i))
                 .collect::<HashMap<_, _>>()
         });
         let previous_states = previous
@@ -276,7 +270,7 @@ impl Group {
             // rather than index so that reordering never swaps live counts.
             let shared = previous
                 .and_then(|p| {
-                    let old = *positions.as_ref()?.get(&identity(ep))?;
+                    let old = *positions.as_ref()?.get(&ep.identity())?;
                     if let Some(states) = &previous_states {
                         nodes[i] = states[old].clone();
                         nodes[i].score = 0;
@@ -296,6 +290,7 @@ impl Group {
             single_clean: AtomicBool::new(single_clean),
             nodes: Mutex::new(nodes),
             activity,
+            tags: OnceLock::new(),
         }
     }
 
@@ -318,10 +313,40 @@ impl Group {
         self.nodes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn choose_index(&self, now: Instant, tried: &[u8]) -> Option<usize> {
+    fn next(&self, tried: &[u8], key: Option<&Key>) -> Option<u8> {
+        // No clock, lock or endpoint digest for a healthy single node.
         if self.single_clean.load(Ordering::Acquire) {
             return (!self.activity[0].draining()).then_some(0);
         }
+        let index = match key {
+            Some(key) if self.activity.len() > 1 => self.sticky(key, tried),
+            _ => self.choose_index(Instant::now(), tried),
+        };
+        index?.try_into().ok()
+    }
+
+    // Keep the bounded scratch space off the async exchange and default path.
+    // A key never becomes an entry in a service-wide map.
+    #[inline(never)]
+    fn sticky(&self, key: &Key, tried: &[u8]) -> Option<usize> {
+        let mut scratch = [0; 256];
+        let costs = scratch.get_mut(..self.spec.endpoints.len())?;
+        let tags = self.tags.get_or_init(|| {
+            self.spec
+                .endpoints
+                .iter()
+                .map(|ep| EndpointTag::new(&self.spec, ep))
+                .collect()
+        });
+        for (cost, tag) in costs.iter_mut().zip(tags.iter()) {
+            *cost = key.cost(tag);
+        }
+        // Check cooldowns after the potentially expensive scoring and lock wait.
+        let mut nodes = self.states();
+        self.draw(&mut nodes, Instant::now(), tried, Some(costs))
+    }
+
+    fn choose_index(&self, now: Instant, tried: &[u8]) -> Option<usize> {
         let mut nodes = self.states();
         let active = !self.spec.health_path.is_empty();
         if let [only] = nodes.as_mut_slice() {
@@ -336,6 +361,17 @@ impl Group {
             }
             return Some(0);
         }
+        self.draw(&mut nodes, now, tried, None)
+    }
+
+    fn draw(
+        &self,
+        nodes: &mut [State],
+        now: Instant,
+        tried: &[u8],
+        costs: Option<&[u64]>,
+    ) -> Option<usize> {
+        let active = !self.spec.health_path.is_empty();
         for standby in [false, true] {
             let mut best = None;
             let mut oldest = None;
@@ -359,6 +395,15 @@ impl Group {
                     }
                     continue;
                 }
+                if let Some(costs) = costs {
+                    if best.is_none_or(|i| {
+                        affinity::compare(costs[index], ep, costs[i], &self.spec.endpoints[i])
+                            .is_lt()
+                    }) {
+                        best = Some(index);
+                    }
+                    continue;
+                }
                 let weight = i64::from(ep.weight.max(1));
                 total += weight;
                 state.score += weight;
@@ -369,7 +414,10 @@ impl Group {
             }
             if let Some(index) = best.or_else(|| oldest.map(|(_, index)| index)) {
                 let state = &mut nodes[index];
-                state.score -= total;
+                // Sticky and oldest-tried draws leave the round robin cursor alone.
+                if total != 0 {
+                    state.score -= total;
+                }
                 // A passive retry reserves one trial until it reports or times out.
                 if state.down_since.is_some() {
                     state.down_since = Some(now);
@@ -451,28 +499,23 @@ impl Pool {
         }
     }
 
-    pub fn select(&self, service: &Service) -> Option<Selection> {
-        let group = self
-            .existing(service)
-            .unwrap_or_else(|| Arc::new(Group::new(service)));
-        Self::select_group(group)
+    #[cfg(test)]
+    fn select(&self, service: &Service) -> Option<Selection> {
+        Backend {
+            service,
+            group: None,
+        }
+        .select(self)
     }
 
-    fn select_group(group: Arc<Group>) -> Option<Selection> {
-        // No clock read is needed for a healthy single-endpoint service.
-        let node = if group.single_clean.load(Ordering::Acquire) {
-            if group.activity[0].draining() {
-                return None;
-            }
-            0
-        } else {
-            group.choose_index(Instant::now(), &[])?.try_into().ok()?
-        };
+    fn select_group(group: Arc<Group>, key: Option<Key>) -> Option<Selection> {
+        let node = group.next(&[], key.as_ref())?;
         Some(Selection {
             group,
             node,
             retries_used: 0,
             tried: [0; 5],
+            key,
         })
     }
 

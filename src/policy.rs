@@ -1,5 +1,5 @@
 //! Built-in HTTP policies. Only policy IDs consume limiter entries, never IPs or raw paths.
-use crate::model::{Config, Policy, Route};
+use crate::model::{AffinitySource, Config, Policy, Route};
 use axum::{
     body::{Body, HttpBody},
     extract::Request,
@@ -39,6 +39,12 @@ pub struct Policies {
 // HTTP headers cannot supply an extension or influence either position.
 #[derive(Clone, Copy)]
 struct ConsumerRef(usize, usize);
+
+pub(crate) fn uses_consumer_affinity(route: &Route) -> bool {
+    route
+        .affinity
+        .is_some_and(|a| a.source == AffinitySource::Consumer)
+}
 
 pub(crate) fn consumer_models<'a>(req: &Request, cfg: &'a Config) -> &'a [String] {
     match req.extensions().get::<ConsumerRef>() {
@@ -241,7 +247,8 @@ impl Policies {
             return Err(response);
         }
         if let Some((pos, policy, credentials)) = chain.authentication() {
-            if route.action == "ai" {
+            let ai = route.action == "ai";
+            if ai {
                 ai_credential(req.headers_mut()).map_err(IntoResponse::into_response)?;
             }
             if policy.consumers.is_empty() {
@@ -254,10 +261,10 @@ impl Policies {
                     .map_err(IntoResponse::into_response)?;
                 lease = Some(
                     self.consumers
-                        .admit(policy, &policy.consumers[i], route.action == "ai")
+                        .admit(policy, &policy.consumers[i], ai)
                         .map_err(IntoResponse::into_response)?,
                 );
-                if route.action == "ai" || chain.plugin().is_some() {
+                if ai || chain.plugin().is_some() || uses_consumer_affinity(route) {
                     req.extensions_mut().insert(ConsumerRef(pos, i));
                 }
             }

@@ -157,7 +157,10 @@ pub async fn forward(
     peer: SocketAddr,
     secure: bool,
 ) -> (Response, String) {
-    forward_tracked(client, pool, shutdown, backend, req, peer, secure, None).await
+    forward_tracked(
+        client, pool, shutdown, backend, req, peer, secure, None, None,
+    )
+    .await
 }
 
 /// The normal HTTP path can store node ownership in its existing access
@@ -172,6 +175,7 @@ pub(crate) async fn forward_tracked(
     peer: SocketAddr,
     secure: bool,
     active: Option<&mut Option<NodeFlight>>,
+    key: Option<crate::affinity::Key>,
 ) -> (Response, String) {
     let service = backend.service;
     if req.method() == Method::CONNECT {
@@ -191,7 +195,7 @@ pub(crate) async fn forward_tracked(
     };
     let mut budget = AttemptBudget::new(service);
     let mut target = crate::metrics::buffers::label();
-    let mut selected = backend.select(pool);
+    let mut selected = backend.select_with(pool, key);
     loop {
         let Some((selection, node)) = selected.and_then(crate::pool::Selection::start) else {
             crate::web::grpc::on_rejection(&mut req).await;

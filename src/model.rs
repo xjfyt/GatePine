@@ -86,9 +86,70 @@ pub struct Endpoint {
     pub backup: bool,
 }
 
+impl Endpoint {
+    /// One name for validation, health across generations and sticky routing.
+    /// DNS answers, weight and maintenance state never change this identity.
+    pub(crate) fn identity(&self) -> (String, u16) {
+        let host = self
+            .host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|_| self.host.to_ascii_lowercase());
+        (host, self.port)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AffinitySource {
+    ClientIp,
+    Consumer,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+pub struct Affinity {
+    pub source: AffinitySource,
+    pub sticky: bool,
+}
+
+// A derived struct also accepts positional arrays and a derived enum accepts
+// object tags. The route contract requires a named object and a string source.
+impl<'de> Deserialize<'de> for Affinity {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer};
+
+        struct Object;
+        impl<'de> Visitor<'de> for Object {
+            type Value = Affinity;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an affinity object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Affinity, M::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Fields {
+                    source: String,
+                    #[serde(default)]
+                    sticky: bool,
+                }
+                let fields = Fields::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(Affinity {
+                    source: AffinitySource::deserialize(fields.source.into_deserializer())?,
+                    sticky: fields.sticky,
+                })
+            }
+        }
+        deserializer.deserialize_map(Object)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Route {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affinity: Option<Affinity>,
     #[serde(skip_serializing_if = "is_zero")]
     pub request_id: bool,
     #[serde(skip_serializing_if = "is_zero")]
