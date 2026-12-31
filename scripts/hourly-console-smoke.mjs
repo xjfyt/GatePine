@@ -89,6 +89,58 @@ function fixture(hours,mode) {
   }
 }
 
+// Keep real instance identity and permissions. Exercise independent
+// dashboard counters without needing external model calls or plugins.
+async function sampleDashboard(page) {
+  const links=page.getByRole('group',{name:'概览快捷入口'})
+  assert.equal(await links.count(),0)
+  await page.route('**/admin/v1/metrics',async route=>{
+    const response=await route.fetch()
+    const m=await response.json()
+    const log={time:'2027-01-01T06:28:00.000Z',route:'orders',method:'GET',durationMs:18}
+    await route.fulfill({response,json:{
+      ...m,rssBytes:32*1024*1024,requests:3,errors:2,
+      statusCodes:{success:2,redirect:0,clientError:0,serverError:1,other:0},
+      logs:[{...log,status:503,reason:'plugin_unavailable'},{...log,status:200,grpcStatus:'14'},{...log,status:200}],
+      sessions:[{protocol:'TCP',active:2,completed:0,avgMs:0,p95Ms:0}],
+      grpc:{requests:1,errors:1,statuses:[{status:'14',requests:1}]},
+      protocols:[{name:'HTTP',requests:3}],
+      health:[{service:'ledger',endpoint:'localhost:8080',healthy:false},
+        {service:'checkout',endpoint:'localhost:8081',healthy:false,drain:true}],
+      plugins:{concurrencyLimit:64,inFlight:2,reportCapacity:256,reportPending:4,reportFailed:1,reportAcknowledged:2,
+        allowed:11,denied:2,busy:0,unavailable:1,reportRetries:0},
+      llm:{requests:0,errors:0,bytesIn:0,bytesOut:20,inputTokens:0,outputTokens:0,streams:0,
+        activeStreams:3,peakStreams:5,firstByteMs:null,usageSamples:0,services:[]},
+    }})
+  })
+  await button(page,'刷新指标').click()
+  await links.waitFor()
+  assert.equal(await links.getByRole('button').count(),6)
+  for (const viewport of [screen,{width:320,height:740}]) {
+    await page.setViewportSize(viewport)
+    await page.evaluate(()=>window.scrollTo(0,0))
+    assert.ok(await links.evaluate(el=>el.getBoundingClientRect().bottom<=innerHeight &&
+      el.scrollWidth<=el.clientWidth+1 && [...el.querySelectorAll('button')].every(b=>b.scrollWidth<=b.clientWidth+1)))
+    if (process.env.GATEPINE_SCREENSHOTS)
+      await page.screenshot({path:join(process.env.GATEPINE_SCREENSHOTS,'dashboard-'+viewport.width+'.png'),animations:'disabled'})
+  }
+  for (const [prefix,name] of [
+    ['查看当前已摘除的上游节点 1','上游节点'],['查看插件启动以来的报告失败 1','插件运行'],
+    ['按协议查看活跃会话 2','会话时长'],['查看全部 LLM 服务的活动流 3','LLM 推理统计'],
+    ['查看网关进程常驻内存 32 MiB','网关进程'],
+  ]) {
+    await button(links,prefix).click()
+    const target=page.getByRole('region',{name,exact:true})
+    assert.ok(await target.evaluate(el=>el===document.activeElement && el.getBoundingClientRect().top>=55),name)
+  }
+  assert.equal(await page.getByRole('region',{name:'插件运行'}).locator('details[open]').count(),1)
+  await page.setViewportSize(screen)
+  await button(links,'查看最近 100 条访问记录中的错误 2').click()
+  const logs=page.getByRole('region',{name:'访问记录'})
+  assert.equal(await logs.getByLabel('按状态码筛选').inputValue(),'error')
+  assert.equal(await logs.locator('tbody tr').count(),2)
+}
+
 try {
   await start(0)
   const session=await api('bootstrap',owner)
@@ -155,24 +207,47 @@ try {
   })
   await refresh()
   await history.getByText('2027-01-01 06:00 UTC').waitFor()
+  await history.getByText('最后快照 2027-01-01 06:28 UTC').waitFor()
   assert.match(await slider.getAttribute('aria-valuetext'),/观察 26 分钟，完整 24 分钟/)
   assert.equal(await history.locator('.plot svg path[stroke]').count(),6)
+  const maxTick=()=>history.locator('.plot .rule span').first().textContent()
+  assert.equal(await maxTick(),'16,000')
   await width('desktop',screen)
   await width('mobile',{width:375,height:810})
   await width('compact',{width:320,height:740})
+  const beforeSelection=requests
+  await tab('只看错误').click()
+  assert.equal(await tab('只看错误').getAttribute('aria-pressed'),'true')
+  assert.equal(await maxTick(),'1,600')
+  assert.equal(await history.locator('.plot svg path[stroke]').count(),3)
+  assert.doesNotMatch(await slider.getAttribute('aria-valuetext'),/请求/)
+  assert.match(await slider.getAttribute('aria-valuetext'),/错误 24/)
+  await width('compact-errors',{width:320,height:740})
   await tab('上一小时').click()
+  assert.match(await slider.getAttribute('aria-valuetext'),/错误 1,547/)
   await slider.press('ArrowLeft')
-  assert.match(await slider.getAttribute('aria-valuetext'),/缺口/)
+  assert.match(await slider.getAttribute('aria-valuetext'),/缺口.*错误 —/)
+  await tab('对比').click()
+  assert.equal(await maxTick(),'16,000')
+  await tab('只看请求').click()
+  assert.doesNotMatch(await slider.getAttribute('aria-valuetext'),/错误/)
   await slider.press('Home')
   assert.equal(await slider.getAttribute('aria-valuenow'),'1')
   await slider.press('End')
   await tab('流量').click()
+  assert.equal(await tab('对比').getAttribute('aria-pressed'),'true')
+  await tab('只看出站').click()
   assert.match(await slider.getAttribute('aria-valuetext'),/出站.* B/)
+  assert.doesNotMatch(await slider.getAttribute('aria-valuetext'),/入站/)
   await tab('HTTP 延迟').click()
   assert.match(await slider.getAttribute('aria-valuetext'),/P95 8 ms/)
+  await tab('只看P99').click()
+  assert.match(await slider.getAttribute('aria-valuetext'),/P99 18 ms/)
+  assert.equal(requests,beforeSelection)
   mode='degraded'
   await refresh()
   await history.getByText(/失败 5 次/).waitFor()
+  assert.equal(await tab('只看P99').getAttribute('aria-pressed'),'true')
   mode='fail'
   await refresh()
   await history.getByRole('alert').filter({hasText:'仍显示上次查询的快照'}).waitFor()
@@ -223,8 +298,10 @@ try {
   await page.waitForLoadState('networkidle')
   assert.equal(await slider.getAttribute('aria-valuemax'),'24')
   assert.equal(await history.getByRole('alert').count(),0)
+  await tab('实时概览').click()
+  await sampleDashboard(page)
   assert.deepEqual(errors,[])
-  console.log('PASS  hourly opt-in and graceful restart, UTC coverage, gaps, viewer, stale queries, failure and mobile layout')
+  console.log('PASS  hourly opt-in and graceful restart, UTC gaps, single-series scale, stale queries, dashboard links, viewer and mobile layout')
 } finally {
   await browser?.close()
   await stop()

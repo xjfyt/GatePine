@@ -19,7 +19,20 @@ export const kinds = {
   'HTTP 延迟': [['httpP95Ms','P95','#2968e1'],['httpP99Ms','P99','#8262d8']],
 } as const
 export type HourView = keyof typeof kinds
+export type HourField = typeof kinds[HourView][number][0]
 export const utc = (date:string) => new Date(date).toISOString().slice(0,16).replace('T',' ')
+
+// Only visible columns determine the scale. Keep nulls in place so neither
+// a gap nor an hour with no HTTP samples becomes an artificial zero.
+export function hourlyPlot(rows:Hour[], kind:HourView, single?:HourField) {
+  const all = kinds[kind]
+  const chosen = all.find(([field]) => field === single)
+  const fields = chosen ? [chosen] : all
+  const values = fields.map(([key]) => rows.map(row => row.summary?.[key] ?? null))
+  let peak = 0
+  for (const line of values) for (const sample of line) if (sample !== null) peak = Math.max(peak,sample)
+  return { fields, values, peak }
+}
 
 // Reject incomplete responses instead of drawing unknown hours as idle or
 // joining non-adjacent hours. This also catches a retention change during GET.

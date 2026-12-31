@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { checked, kinds, selection, spans, summarize, utc, windows } from './Hourly.ts'
+import { checked, hourlyPlot, kinds, selection, spans, summarize, utc, windows } from './Hourly.ts'
+import { axisStep } from './chart.ts'
 import { curves } from './display.ts'
 
 const zero = {requests:0,errors:0,bytesIn:0,bytesOut:0,httpSamples:0,httpAvgMs:null,httpP95Ms:null,httpP99Ms:null}
@@ -55,6 +56,30 @@ test('refresh follows the highlighted UTC hour rather than the array index',()=>
   assert.equal(selection(series,gap.time),1)
   assert.equal(selection(series.slice(1),gap.time),0)
   assert.equal(selection(series.slice(2),gap.time),1)
+})
+
+test('an isolated error line keeps its color and gaps and scales by the error count alone',()=>{
+  const busy = {...partial,summary:{...partial.summary,requests:15200,errors:24}}
+  const rows = [idle,gap,traffic,busy]
+  const both = hourlyPlot(rows,'请求量')
+  const errors = hourlyPlot(rows,'请求量','errors')
+  assert.equal(axisStep(both.peak,false),4000)
+  assert.equal(axisStep(errors.peak,false),6)
+  assert.deepEqual(errors.fields,[kinds.请求量[1]])
+  assert.deepEqual(errors.values,[[0,null,0,24]])
+  assert.equal(curves(errors.values[0],24).length,2)
+  assert.deepEqual(hourlyPlot(rows,'请求量','requests').values,[[0,null,0,15200]])
+  assert.equal(summarize(rows).requests,15200)
+})
+
+test('zero errors, bytes, missing latency and changing metric groups remain distinct',()=>{
+  const quiet = hourlyPlot([idle,gap,traffic],'请求量','errors')
+  assert.equal(quiet.peak,0)
+  assert.deepEqual(quiet.values,[[0,null,0]])
+  assert.equal(axisStep(quiet.peak,false),1)
+  assert.deepEqual(hourlyPlot(series,'流量','bytesOut').values,[[0,null,4096,4096]])
+  assert.deepEqual(hourlyPlot(series,'HTTP 延迟','httpP99Ms').values,[[null,null,null,0]])
+  assert.deepEqual(hourlyPlot(series,'HTTP 延迟','bytesOut'),hourlyPlot(series,'HTTP 延迟'))
 })
 
 test('degraded snapshots survive with or without any prior successful write',()=>{

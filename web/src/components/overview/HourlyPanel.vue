@@ -54,13 +54,14 @@ onBeforeUnmount(() => { serial++ })
   <section class="history" aria-label="小时历史">
     <div class="controls">
       <h2><CalendarDays :size="17"/>实例历史</h2>
-      <span>整点汇总 · UTC</span>
+      <time v-if="report?.updatedAt" :datetime="report.updatedAt">最后快照 {{ utc(report.updatedAt) }} UTC</time>
+      <span v-else>整点汇总 · UTC</span>
       <div>
         <select v-model="hours" aria-label="历史时间范围">
           <option v-for="n in ranges" :key="n" :value="n">{{ n===status.retentionHours ? '全部 ' : '近 ' }}{{ n }} 小时</option>
         </select>
-        <button class="btn" :disabled="pending" aria-label="刷新历史" title="刷新历史" @click="refresh">
-          <RefreshCw :size="15" :class="{'gp-spin':pending}"/>
+        <button class="btn" :disabled="pending" title="读取最新快照，不触发写入" @click="refresh">
+          <RefreshCw :size="15" :class="{'gp-spin':pending}"/>刷新历史
         </button>
       </div>
     </div>
@@ -88,8 +89,7 @@ onBeforeUnmount(() => { serial++ })
         <HourlyChart :key="hours" :rows="report.series" :totals="totals" />
       </template>
       <footer>
-        <span>汇总仅含已观察数据。缺口不计入合计，部分小时只计已观察时段。</span>
-        <span v-if="report.updatedAt">最后快照 {{ utc(report.updatedAt) }} UTC</span>
+        <span>按 UTC 整点汇总。缺口不计入合计，部分小时只计已观察时段。</span>
       </footer>
     </template>
   </section>
@@ -102,12 +102,12 @@ onBeforeUnmount(() => { serial++ })
 .controls h2 svg,.placeholder svg { color:var(--blue) }
 .controls div { margin-left:auto; gap:8px }
 .controls select { width:auto; font-size:13px }
-.controls button { width:36px; padding:0 }
+.controls button { padding:0 10px }
 .warning { border-radius:10px; border:1px solid #efd7ad; padding:12px; color:#855011; background:#fffaef; flex-wrap:nowrap }
 .cards { display:grid; gap:12px; grid-template-columns:repeat(4,minmax(0,1fr)) }
 .cards > div { display:grid; padding:15px 18px; gap:4px; overflow-wrap:anywhere }
 .cards b { font-size:clamp(18px,2.25cqi,24px); font-weight:640; letter-spacing:-.025em }
-.cards small { font-size:11px }
+.cards small { font-size:12px }
 .placeholder { display:grid; place-content:center; justify-items:center; gap:8px; min-height:235px; padding:20px; text-align:center }
 .placeholder b { font-size:15px }
 footer { justify-content:space-between; gap:6px }
@@ -115,9 +115,11 @@ footer { justify-content:space-between; gap:6px }
   .cards { grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px }
   .cards > div { padding:12px }
 }
-@container overview (max-width:400px) {
+@container overview (max-width:550px) {
   .controls div { flex:0 0 100% }
   .controls select { flex:1 }
+}
+@container overview (max-width:400px) {
   .cards b { font-size:16px }
 }
 </style>

@@ -65,7 +65,7 @@ const protocols = computed(() => (props.metrics.protocols ?? []).filter(p => p.r
     </template>
     <div v-else class="missing">{{ metrics.http ? '暂无 HTTP 耗时样本' : '暂无耗时分布样本' }}</div>
   </section>
-  <section class="panel insight">
+  <section class="panel insight" :class="{compact:protocols.length<=1}">
     <header><h2>协议分布</h2><span>按累计请求量</span></header>
     <template v-if="protocols.length">
       <div v-for="p in protocols" :key="p.name" class="protocol" :title="p.name + ' · ' + count(p.requests) + ' 次'">
@@ -100,6 +100,11 @@ h2 { font-size:15px; color:var(--text) }
 b { font-weight:600; color:var(--text); margin-left:auto }
 .protocol span { text-align:right; font-size:12px }
 @container overview (max-width:850px) { .insight { padding-inline:14px } }
+@container overview (max-width:550px) {
+  .insight.compact { min-height:0; padding-block:14px }
+  .compact header { margin-bottom:9px }
+  .compact .missing { min-height:44px }
+}
 @container (width < 260px) {
   .protocol { gap:5px; font-size:12px; grid-template-columns:36px minmax(6px,1fr) 51px 60px }
   .times { gap:3px }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, h, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, h, ref, useId, watch } from 'vue'
 import {
   ArrowRight, ChevronRight, CircleAlert, FileBadge, Layers3, LoaderCircle,
   Network, Route, Server, ServerOff,
@@ -13,6 +13,7 @@ import { nodeSummary } from './components/overview/poolPressure'
 import type { LogScope } from './components/overview/logFilter'
 import AccessLog from './components/overview/AccessLog.vue'
 import Summary from './components/overview/Summary.vue'
+import DashboardLinks from './components/overview/DashboardLinks.vue'
 import Responses from './components/overview/Responses.vue'
 import Insights from './components/overview/Insights.vue'
 import SessionStats from './components/overview/SessionStats.vue'
@@ -38,6 +39,7 @@ const HourlyPanel = defineAsyncComponent({
   errorComponent: { render: () => h('p', {class:'gp-editing failed', role:'alert'}, '无法加载小时历史，请保留未发布的草案后刷新页面。') },
 })
 const historyOpen = ref(false)
+const panelId = useId() + '-dashboard-'
 const archive = computed(() => props.ctx.page === 'overview' && props.metrics?.hourly?.enabled
   ? props.metrics.hourly : undefined)
 watch([() => props.ctx.page, () => props.ctx.username, () => props.ctx.role,
@@ -90,7 +92,10 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
     <AccessLog v-if="metrics && ctx.page === 'logs'" :metrics="metrics" :published="published" :initial="logScope" :revision="ctx.revision" />
     <HourlyPanel v-else-if="archive && historyOpen" :status="archive" :api="ctx.api" />
     <div v-else-if="metrics" class="dashboard">
-      <Summary v-model="kind" :metrics="metrics" :series="series" :interactive="!firstRoute" />
+      <Summary v-model="kind" :metrics="metrics" :series="series" :interactive="!firstRoute">
+        <DashboardLinks v-if="!firstRoute" :metrics="metrics" :excluded="health.excluded"
+                        :prefix="panelId" @errors="openLogs('error')" />
+      </Summary>
       <div v-if="firstRoute" class="split">
         <FirstRoute :ctx="ctx" />
         <Process :metrics="metrics" />
@@ -101,21 +106,23 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
           <Responses v-if="!activeOnly" :metrics="metrics" @logs="openLogs" />
         </div>
         <div :class="activeOnly ? 'split' : 'insights'">
-          <SessionStats v-if="sessionOnly" :sessions="sessions" />
+          <SessionStats v-if="sessionOnly" :sessions="sessions" :id="panelId+'sessions'" tabindex="-1" />
           <Insights v-if="!activeOnly" :metrics="metrics" :session-only="sessionOnly" />
-          <Process :metrics="metrics" />
+          <Process :metrics="metrics" :id="panelId+'process'" tabindex="-1" aria-label="网关进程" />
         </div>
         <div v-if="(!sessionOnly && sessions.length) || metrics.grpc?.requests" class="transports">
-          <SessionStats v-if="!sessionOnly && sessions.length" :sessions="sessions" :paired="(metrics.grpc?.statuses.length ?? 0) > 2" />
+          <SessionStats v-if="!sessionOnly && sessions.length" :sessions="sessions" :paired="(metrics.grpc?.statuses.length ?? 0) > 2"
+                        :id="panelId+'sessions'" tabindex="-1" />
           <GrpcCalls v-if="metrics.grpc?.requests" :grpc="metrics.grpc" @logs="openLogs" />
         </div>
       </template>
       <RolloutTraffic v-if="!firstRoute && matching" :published="published" :revision="ctx.revision" :logs="metrics.logs" @logs="openLogs" />
       <FlowLimits v-if="metrics.serviceLimits?.length || metrics.consumers?.length" :metrics="metrics" @logs="openLogs" />
-      <LlmPanel v-if="metrics.llm && (metrics.llm.requests > 0 || (metrics.llm.activeStreams ?? 0) > 0)" :llm="metrics.llm" :services="matching ? published.services : []" />
+      <LlmPanel v-if="metrics.llm && (metrics.llm.requests > 0 || (metrics.llm.activeStreams ?? 0) > 0)" :llm="metrics.llm"
+                :services="matching ? published.services : []" :id="panelId+'streams'" tabindex="-1" />
       <div v-if="!firstRoute || health.rows.length" class="split" :class="{solo:activeOnly}">
         <Ranking v-if="!activeOnly" :metrics="metrics" :ctx="ctx" :published="published" @logs="openLogs" />
-        <section class="panel endpoints">
+        <section class="panel endpoints" :id="panelId+'nodes'" tabindex="-1" aria-label="上游节点">
           <header>
             <h2 title="按网关调度器的摘除状态统计，未摘除不代表探测成功。">上游节点</h2>
             <span class="badge" :class="health.excluded || health.draining ? 'warn' : health.rows.length ? 'ok' : ''">
@@ -144,7 +151,7 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
         </section>
       </div>
       <PoolPressure v-if="metrics.upstreamPools" :metrics="metrics" @logs="openLogs" />
-      <PluginSummary v-if="metrics.plugins" :stats="metrics.plugins" @logs="openLogs" />
+      <PluginSummary v-if="metrics.plugins" :stats="metrics.plugins" @logs="openLogs" :id="panelId+'plugins'" tabindex="-1" />
       <section class="panel resources">
         <header><h2>已发布资源</h2><span class="badge mono">v{{ ctx.revision }}</span></header>
         <button v-for="item in resources" :key="item.page" @click="ctx.navigate(item.page)">
@@ -177,6 +184,7 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
 .blank > svg { color:#7392c6 }
 .dashboard,.split,.insights { display:grid; gap:var(--gap); min-width:0 }
 .dashboard { grid-template-columns:minmax(0,1fr) }
+.dashboard [tabindex="-1"] { scroll-margin-top:calc(var(--top-size,62px) + 14px) }
 .split { grid-template-columns:minmax(0,1fr) max(310px,calc((100% - 2 * var(--gap)) / 3)) }
 .split.solo { grid-template-columns:minmax(0,1fr) }
 .insights { grid-template-columns:repeat(3,minmax(0,1fr)) }

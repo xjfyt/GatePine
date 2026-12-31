@@ -91,6 +91,7 @@ const cards = computed(() => {
         <span>处理中 {{ count(metrics.active) }}</span>
       </footer>
     </article>
+    <slot />
   </section>
 </template>
 
