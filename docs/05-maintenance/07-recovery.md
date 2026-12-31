@@ -1,0 +1,81 @@
+# 停机备份与恢复预检
+
+> **对应代码**
+> - `scripts/recovery.py` — 只读清单、空目录检查和显式冷复制
+> - `src/main.rs`、`src/history.rs`、`src/auth.rs` — 数据目录锁、发布历史与身份库
+> - `tests/test_recovery_preflight.py` — 临时目录内的预检与恢复用例
+>
+> **维护提示** — 修改目录结构、SQLite 表、保留版本数、插件路径或环境引用字段时同步核对
+> **最后验证** — 2027-01-01，按代码与数据库契约静态核对，隔离恢复演练待执行
+
+## 一、先停机并确认备份范围
+
+本工具供 Linux 和 macOS 上的单机运维使用。需要 Python 3.9 或更高版本，内置 SQLite 3.37 或更新版本，以支持配置库的 STRICT 表。脚本使用标准库，无需给网关镜像安装 Python。预检面向已初始化、已经迁移到当前表结构的实例。旧版缺少权限表或操作记录表时，先按旧版流程在隔离副本上验证升级。
+
+1. 停止接收新流量，排空连接，停止 GatePine。暂停证书轮换、站点部署和其他目录写入。源目录、空目标和临时工作区只交给可信的本地运维用户，禁止并发修改。容器按[部署说明](../06-build/01-docker.md)核对真实卷和只读挂载。
+2. 用与网关相同的系统用户访问数据。源需含原来的 `.gatepine.lock`、`auth.db`、`gateway.db`、`sites/` 和 `certs/`。脚本以共享锁排斥持有[独占锁](https://doc.rust-lang.org/std/fs/struct.File.html#method.try_lock)的运行实例。锁丢失或占用时停止，不要删除或补建锁绕过检查。
+3. 为临时数据库副本和备份选择受限、加密且有足够容量的本地存储。以下示例中的目录由操作者指定，均须在源目录之外。不要把源数据、检查报告或副本提交到仓库。
+
+```bash
+umask 077
+mkdir -m 700 ./gp-scratch ./gp-backup
+python3 -B scripts/recovery.py --source ./stopped-data --scratch ./gp-scratch \
+  --destination ./gp-backup
+```
+
+默认仅输出 JSON 清单。提供 `--destination` 会额外检查目标是否由当前用户独占、可写、已有且为空，剩余空间是否至少可容纳源文件的逻辑字节数。即使只有一个隐藏文件也会拒绝。省略 `--scratch` 时在系统 `/tmp` 下建立独占临时目录，正常退出时清理。预检不会在源和目标产生新的文件。不要把标准输出重定向到源或目标内。
+
+## 二、解读预检清单
+
+检查通过时进程返回 0，`ok` 为真。检查失败时返回 1，查阅 `errors` 和依赖的 `state`。命令行参数不正确时返回 2。报告包含相对资源路径和变量名，只交给获准的运维人员。脚本不会输出用户名、凭据、密钥值、配置正文、审计内容、证书内容或外部绝对路径。
+
+| 字段 | 核对内容 |
+|---|---|
+| `accounts` | 账号总数、已启用且设置了本地密码的管理员数、管理访问密钥记录数、OIDC 绑定数。至少应有一名本地管理员，实际口令需另验 |
+| `history` | 最早与最新版本、保留条数、审计条数、待处理操作数。版本从 1 连续递增，保留最近 100 条，未发布实例为版本 0 |
+| `storage` | 可见普通文件数和逻辑字节数，不包含锁。磁盘配额、文件系统开销和稀疏文件仍需另留余量 |
+| `dependencies` | `kind` 区分站点、SPA 入口、证书对、变量和插件。`revision` 为最后引用的版本。`unchecked` 表示本次只列出运行环境依赖 |
+| `external` | 声明的挂载和系统可识别的站点或证书挂载。列出源视图下的相对位置与可见状态 |
+| `warnings` | 仅历史版本缺件、存在未终结操作等需要人工核对的事项 |
+| `copied` | 仅在显式冷复制全部完成且逐文件读回比对后为真 |
+
+每次都检查两库的一致性、外键、关键表和保留版本的配置 JSON。为保留尚未合并的事务，数据库与现有辅助文件先复制到独占临时目录，再用 SQLite 只读打开副本。直接以只读模式打开原库仍可能建立共享内存文件，详见 [SQLite WAL 说明](https://sqlite.org/wal.html#read_only_databases)。`integrity_check` 未涵盖外键，故另执行 [foreign_key_check](https://sqlite.org/pragma.html#pragma_foreign_key_check)。
+
+现行版本缺少站点目录、SPA 的 `index.html` 或证书对会阻止复制。用 [Python TLS 加载接口](https://docs.python.org/3/library/ssl.html#ssl.SSLContext.load_cert_chain)核对 PEM 和密钥配对，不会交互索要口令。证书有效期、域名覆盖、链信任和 Rust TLS 加载结果须在隔离环境复核。仅旧版引用的缺件默认警告，若要求所有保留版本均可回滚，追加 `--all-revisions`。
+
+## 三、处理外部依赖
+
+从数据库只能知道相对挂载位置。Docker 的同设备绑定可能无法自动识别，宿主单独读取卷时也可能只看到空占位目录。务必在与实例相同的挂载视图下检查，按实际情况重复声明 `--external sites/portal` 或 `--external certs`。声明的目录必须可访问且非空，也可声明证书目录里的单个文件。复制会读取当时可见的内容，恢复后如需继续绑定外部目录，应单独配置挂载并核对版本。工具无法确认每个站点文件是否齐全，仍需按发布清单核对资源。
+
+默认不读取网关的环境值。恢复机可追加 `--check-runtime`，从已配置的运行环境检查以下依赖。不要把密钥写入参数或脚本。若省略该选项，即使指定 `--all-revisions`，依赖状态 `unchecked` 仍不阻止离线备份。
+
+- 单密钥、调用方各密钥引用和模型供应商变量必须非空。若存在绑定的 OIDC 用户或已设置任一 OIDC 必填项，还会检查四项基本设置。
+- 若设置了 `GATEPINE_UPSTREAM_CA`，检查附加 PEM 文件能否加载。单凭数据库无法发现过去存在、如今已移除的环境设置，仍需另存部署参数清单。
+- 插件引用需有专用 `GATEPINE_PLUGIN_DIR`，检查绝对路径、真实目录、0700 权限和对应的 `.sock` 类型，不连接、不发授权请求。按[插件说明](../04-modules/04-extensions.md)独立安装插件程序并另行恢复它的配置和计量数据库。
+
+环境检查不验证密钥正确性、OIDC 身份源或插件实际可用性。环境值、外部信任根、定时任务和插件自身的状态由运维人员另外保管。
+
+## 四、显式复制并验证恢复
+
+仅当确认清单和目标后加 `--copy`。未指定空目标时不会复制。新目录和文件分别使用不宽于 0700 与 0600 的权限，归当前用户所有。源根目录仅允许上述受管项与 SQLite 辅助文件，拒绝符号链接、设备和套接字。复制不重建原来的 ACL、扩展属性、硬链接关系或挂载配置。
+
+```bash
+python3 -B scripts/recovery.py --source ./stopped-data --scratch ./gp-scratch \
+  --destination ./gp-backup --copy
+mkdir -m 700 ./gp-restore
+python3 -B scripts/recovery.py --source ./gp-backup --scratch ./gp-scratch \
+  --destination ./gp-restore --check-runtime --copy
+python3 -B scripts/recovery.py --source ./gp-restore --scratch ./gp-scratch --check-runtime
+```
+
+复制不会替换已有条目。目标出现 `.incomplete` 或中途断电、空间不足时，勿启动该目录。保留原件，改用新的空目录重试。报告中出现 `source_busy` 先确认网关已停止，出现 `invalid_database` 时检查 SQLite 版本、两库及辅助文件是否来自同一次停机。不要手动删除 WAL 文件。
+
+对照恢复前后的账号数、发布版本、站点与证书清单。先用原版本二进制在隔离网络启动副本，核实 `/healthz`、管理员登录、历史版本、站点资源、TLS 握手和真实业务回源，再做升级。更改管理端口不会改变已保存的业务端口。异常时停止副本，按[恢复手册](./01-operations.md)切回原程序与原目录。预检通过仅表示本次所列项目满足条件。
+
+## 五、隔离复测
+
+下面的用例只操作临时目录。提供已构建的二进制并安装 OpenSSL 时，还会启动独立实例，生成一次性证书并演练两次复制、管理员登录、版本查询和 HTTPS 静态站点访问。检查命令最后的跳过项。
+
+```bash
+GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" python3 -B tests/test_recovery_preflight.py -v
+```
