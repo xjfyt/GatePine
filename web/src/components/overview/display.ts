@@ -1,5 +1,7 @@
 import type { GatewayMetrics } from '../../types'
 
+export type TrendKind = '请求量' | '流量' | '延迟'
+
 const integer = new Intl.NumberFormat('zh-CN')
 const decimal = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 const short = new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 })

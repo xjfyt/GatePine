@@ -47,3 +47,15 @@ test('unreported LLM usage is distinct from measured zero', () => {
   assert.equal(totalTokens({usageSamples:1,inputTokens:0,outputTokens:0}),0)
   assert.equal(totalTokens({usageSamples:2,inputTokens:13,outputTokens:8}),21)
 })
+
+test('error rate ranking distinguishes idle endpoints from successful traffic', () => {
+  const services=[
+    {...row,id:'idle',requests:0,errors:0},
+    {...row,id:'burst',requests:4,errors:2},
+    {...row,id:'healthy',requests:32,errors:0},
+    {...row,id:'busy',requests:300,errors:6},
+  ]
+  assert.deepEqual(ranked({services},published,'services','errorRate').map(s=>[s.id,s.errorRate]),[
+    ['burst',.5],['busy',.02],['healthy',0],['idle',null],
+  ])
+})

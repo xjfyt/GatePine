@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { ArrowRight, ChevronDown, ChevronLeft, ChevronRight, ChartNoAxesColumn } from 'lucide-vue-next'
 import type { Config, Context, GatewayMetrics } from '../../types'
-import { bytes, compact, count, precise } from './display'
+import { bytes, compact, count, percent, precise } from './display'
 import { dimensions, label, measures, ranked, type Dimension, type Measure } from './ranking'
 
 const props = defineProps<{ metrics: GatewayMetrics; published: Config; ctx: Context }>()
@@ -17,7 +17,7 @@ const dimension = computed(() => {
 const sort = ref<Measure>('requests')
 const available = computed(() => (Object.keys(measures) as Measure[]).filter(k => k !== 'p95Ms' || dimension.value !== 'routes'))
 const order = computed(() => available.value.includes(sort.value) ? sort.value : 'requests')
-const columns = computed(() => available.value.filter(k => k !== 'transfer' || order.value === 'transfer'))
+const columns = computed(() => available.value.filter(k => !['transfer','errorRate'].includes(k) || order.value === k))
 const rows = computed(() => ranked(props.metrics, props.published, dimension.value, order.value))
 const peak = computed(() => rows.value[0]?.[order.value] || 1)
 const page = ref(0)
@@ -29,6 +29,7 @@ watch(pages, n => { page.value = Math.min(page.value, n - 1) })
 
 function display(key: Measure, n: number | null, exact = false) {
   if (n == null) return '—'
+  if (key === 'errorRate') return percent(n,1)
   if (key === 'p95Ms') return (exact ? n : precise(n)) + ' ms'
   if (key === 'bytesIn' || key === 'bytesOut' || key === 'transfer') return exact ? count(n) + ' B' : bytes(n)
   return n >= 100000 && !exact ? compact(n) : count(n)
@@ -75,7 +76,7 @@ const empty = computed(() => {
             </div>
           </td>
           <td v-for="key in columns" :key="key" :data-label="measures[key]" :title="display(key, row[key], true)"
-              :class="{ selected: order === key, danger: key === 'errors' && row.errors }">
+              :class="{ selected: order === key, danger: (key === 'errors' || key === 'errorRate') && row.errors }">
             <span>{{ display(key, row[key]) }}</span>
             <div v-if="order === key" class="track"><i :style="{ width: 100 * (row[key] ?? 0) / peak + '%' }" /></div>
           </td>
