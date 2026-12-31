@@ -1,5 +1,9 @@
 //! Retain at most one small JSON document or SSE event. The event buffer also
 //! holds joined SSE data lines. Unknown JSON fields are skipped by serde.
+mod projection;
+#[cfg(test)]
+mod split_tests;
+
 use crate::sse;
 use serde::Deserialize;
 
@@ -47,6 +51,7 @@ pub(super) struct Observer {
     total: usize,
     event_len: usize,
     line: usize,
+    projection: projection::Line,
     after_cr: bool,
     first_line_read: bool,
     input: Option<u64>,
@@ -55,6 +60,11 @@ pub(super) struct Observer {
 
 impl Observer {
     pub(super) fn feed(&mut self, bytes: &[u8], stream: bool) -> bool {
+        self.observe::<true>(bytes, stream)
+    }
+
+    // Tests use the unprojected path for a byte-for-byte reference reader.
+    fn observe<const PROJECT: bool>(&mut self, bytes: &[u8], stream: bool) -> bool {
         self.total = self.total.saturating_add(bytes.len());
         if !stream {
             if self.total > DOCUMENT {
@@ -95,7 +105,12 @@ impl Observer {
                 rest = &rest[1..];
                 continue;
             }
-            sse::append(&mut self.buffer, part.bytes);
+            if PROJECT {
+                self.projection
+                    .append(&mut self.buffer, self.line, part.bytes);
+            } else {
+                sse::append(&mut self.buffer, part.bytes);
+            }
             if part.end.is_some() {
                 self.end_line();
             }
@@ -104,17 +119,18 @@ impl Observer {
     }
 
     fn reset(&mut self) {
-        self.event_len = 0;
-        if self.buffer.capacity() > SSE_REUSE_LIMIT {
+        if self.event_len > SSE_REUSE_LIMIT || self.buffer.capacity() > SSE_REUSE_LIMIT {
             self.buffer = Vec::new();
         } else {
             self.buffer.clear();
         }
+        self.event_len = 0;
         self.first_line_read = true;
         self.line = 0;
     }
 
     fn end_line(&mut self) {
+        self.projection = projection::Line::default();
         let mut line = &self.buffer[self.line..];
         if !self.first_line_read {
             self.first_line_read = true;
@@ -187,7 +203,7 @@ mod tests {
         let mut observer = Observer::default();
         let large = format!(
             "\u{feff}data: {{\"text\":\"{}\",\r\ndata: \"usage\":{{\"input_tokens\":1,\"output_tokens\":2}}}}\r\n",
-            "x".repeat(48 * 1024)
+            r"\u4e2d".repeat(8 * 1024)
         );
         for part in large.as_bytes().chunks(73) {
             assert!(observer.feed(part, true));
