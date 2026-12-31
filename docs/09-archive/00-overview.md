@@ -12,6 +12,7 @@
 | 2026-12-31 | [首版实施与验收计划](./plans/2026-12-31-first-release.md) | CURRENT | 自托管传统网关、控制台、性能与恢复验证 |
 | 2026-12-31 | [控制台视觉、观测与单点登录](./plans/2026-12-31-console-and-identity.md) | CURRENT | 蓝白界面、指标与外部身份授权 |
 | 2026-12-31 | [传统网关性能与可选 AI 路由](./plans/2026-12-31-native-ai-and-throughput.md) | CURRENT | 取代旧吞吐目标，增加独立协议适配与回归 |
+| 2026-12-31 | [单机网关能力差距与验收顺序](./plans/2026-12-31-higress-gap-review.md) | DRAFT | 以 573ebfb 为基线，按单机运维场景对照 Higress 等项目 |
 
 ## 二、归档方式
 
