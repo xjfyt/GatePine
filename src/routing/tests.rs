@@ -260,6 +260,25 @@ fn conditions_are_conjunctive_and_more_specific_than_priority() {
 }
 
 #[test]
+fn query_pairs_keep_url_decoding_and_reject_repeated_decoded_keys() {
+    for input in [
+        "x+y=a%26b%3Dc",
+        "&&x%20y=a%26b=c&&",
+        "first=1&x+y=a%26b=c",
+        "x%20y=a%26b=c&other=1&other=2",
+    ] {
+        let parsed = super::parse_query(input);
+        assert!(parsed.matches("x y", "a&b=c"), "{input}");
+        assert!(!parsed.matches("x+y", "a&b=c"), "{input}");
+    }
+    for input in ["", "&&", "a=1&a=1", "a=1&b=2&%61=1", "%61=1&a=2&a=1"] {
+        assert!(!super::parse_query(input).matches("a", "1"), "{input}");
+    }
+    assert!(super::parse_query("flag").matches("flag", ""));
+    assert!(super::parse_query("flag=&other").matches("flag", ""));
+}
+
+#[test]
 fn equivalent_overlapping_conditions_block_publish_but_disjoint_methods_are_ok() {
     let mut get = site("read", "*", "/");
     get.methods = vec!["GET".into()];
@@ -296,6 +315,87 @@ fn paths_decode_unreserved_preserve_utf8_and_reject_ambiguity() {
     ] {
         assert!(normalize_path(path).is_err(), "{path}");
     }
+}
+
+#[test]
+fn unescaped_paths_borrow_the_original_and_preserve_error_precedence() {
+    let check = |path: &str| {
+        let expected = if !path.starts_with('/') || path.len() > 16_384 {
+            Some("路径必须以 / 开头且不超过 16384 字节")
+        } else if !path.is_ascii()
+            || path.bytes().any(|b| b <= 32 || b == 127)
+            || path.contains(['?', '#', '\\'])
+            || path.contains("//")
+        {
+            Some("路径包含非法字符或重复分隔符")
+        } else if path.split('/').any(|part| matches!(part, "." | "..")) {
+            Some("路径不能包含 . 或 .. 段")
+        } else {
+            None
+        };
+        match normalize_path(path) {
+            Ok(std::borrow::Cow::Borrowed(value)) => {
+                assert_eq!(expected, None, "{path:?}");
+                assert!(std::ptr::eq(value, path));
+            }
+            Ok(std::borrow::Cow::Owned(_)) => panic!("unexpected path allocation: {path:?}"),
+            Err(error) => assert_eq!(expected, Some(error.to_string().as_str()), "{path:?}"),
+        }
+    };
+    let parts = [
+        "",
+        "a",
+        ".",
+        "..",
+        "...",
+        ".well-known",
+        "a.b",
+        "..b",
+        "松",
+        "?",
+    ];
+    for a in parts {
+        for b in parts {
+            for c in parts {
+                check(&format!("/{a}/{b}/{c}"));
+            }
+        }
+    }
+    for byte in 0_u8..=127 {
+        if byte != b'%' {
+            check(&format!("/v/{}x", char::from(byte)));
+        }
+    }
+    check("/");
+    check("/.");
+    check("/..");
+    check("/a/.");
+    check("/..//");
+    check("relative");
+    check(&format!("/{}", "x".repeat(16_383)));
+    check(&format!("/{}", "x".repeat(16_384)));
+}
+
+#[test]
+fn encoded_paths_check_raw_then_percent_then_unicode_then_dot_segments() {
+    for (path, error) in [
+        ("/./%GG//", "路径包含非法字符或重复分隔符"),
+        ("/%GG/松", "路径包含非法字符或重复分隔符"),
+        ("/../%GG", "路径百分号编码无效"),
+        ("/../%ff/%", "路径百分号编码无效"),
+        ("/./%2f", "拒绝含编码分隔符、控制符或重复编码的路径"),
+        ("/../%ff", "路径编码必须为合法 UTF-8"),
+        ("/./%61", "路径不能包含 . 或 .. 段"),
+        ("/%2e.", "路径不能包含 . 或 .. 段"),
+        ("/.%2E/x", "路径不能包含 . 或 .. 段"),
+    ] {
+        assert_eq!(
+            normalize_path(path).unwrap_err().to_string(),
+            error,
+            "{path}"
+        );
+    }
+    assert_eq!(normalize_path("/%2eenv/%3f%23").unwrap(), "/.env/%3F%23");
 }
 
 #[test]
@@ -426,6 +526,152 @@ fn preflight_uses_only_a_cors_routes_declared_method() {
     headers.insert("access-control-request-method", "PUT".parse().unwrap());
     cfg.routes[0].policy_ids.clear();
     assert!(!matches(&cfg, &headers));
+}
+
+#[test]
+fn one_named_site_keeps_listener_and_host_precedence_for_condition_misses() {
+    use axum::{body::Body, extract::Request};
+
+    for (configured, requested) in [
+        ("Service.example.org", "SERVICE.Example.org."),
+        ("[2001:db8::a]", "[2001:DB8::A]"),
+        ("2001:db8::a", "[2001:db8::a]"),
+    ] {
+        let mut exact = site("exact", configured, "/private");
+        exact.methods.push("POST".into());
+        let mut internal = site("internal", "*", "/");
+        internal.listener_id = "internal".into();
+        let mut cfg = web(vec![site("fallback", "*", "/"), exact, internal]);
+        let mut listener = cfg.listeners[0].clone();
+        listener.id = "internal".into();
+        listener.port += 1;
+        cfg.listeners.push(listener);
+        validate(&cfg).unwrap();
+        let index = crate::index::Index::new(&cfg);
+        for (listener, host, path, method, expected) in [
+            ("web", requested, "/private", "POST", Some("exact")),
+            ("web", requested, "/private", "GET", None),
+            ("web", requested, "/other", "POST", None),
+            ("web", "other.test", "/private", "GET", Some("fallback")),
+            ("internal", requested, "/private", "GET", Some("internal")),
+            ("missing", requested, "/private", "POST", None),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let indexed = index.find(&cfg, listener, host, path, &req);
+            assert_eq!(indexed.map(|r| r.id.as_str()), expected, "{host} {path}");
+            assert_eq!(
+                indexed,
+                select(&cfg, listener, host, path, method, req.headers(), "")
+            );
+        }
+    }
+}
+
+#[test]
+fn indexed_preflight_and_offline_scoring_agree_across_revisions_and_bucket_sizes() {
+    use crate::model::Policy;
+    use axum::{body::Body, extract::Request, http::header};
+
+    let mut browser = site("browser", "api.example.org", "/api");
+    browser.policy_ids = vec!["common".into(), "cors".into()];
+    browser.methods.push("PUT".into());
+    browser.headers.insert("x-tier".into(), "gold".into());
+    browser.query.insert("lang".into(), "zh".into());
+    let mut exact = site("options", "api.example.org", "/api/items");
+    exact.exact_path = true;
+    exact.methods.push("OPTIONS".into());
+    let mut cfg = web(vec![site("fallback", "*", "/"), browser, exact]);
+    cfg.policies = vec![
+        Policy {
+            id: "common".into(),
+            ..Default::default()
+        },
+        Policy {
+            id: "cors".into(),
+            ..Default::default()
+        },
+    ];
+    let request = |method: &str, uri: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("origin", "https://app.example.org")
+            .header("access-control-request-method", "PUT")
+            .header("x-tier", "gold")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let path = "/api/items?lang=%7Ah";
+    let deep = format!("/api/{}items?lang=zh", "child/".repeat(65));
+    for count in [2, 31, 32, 65] {
+        while cfg.routes.len() <= count {
+            let n = cfg.routes.len();
+            cfg.routes.push(site(
+                &format!("extra-{n}"),
+                "api.example.org",
+                &format!("/extra/{n}"),
+            ));
+        }
+        for mode in ["single", "multiple", "disabled"] {
+            let cors = &mut cfg.policies[1];
+            cors.cors_origin.clear();
+            cors.cors_origins.clear();
+            match mode {
+                "single" => cors.cors_origin = "https://app.example.org".into(),
+                "multiple" => cors.cors_origins.push("https://app.example.org".into()),
+                _ => {}
+            }
+            validate(&cfg).unwrap();
+            crate::policy::validate(&cfg).unwrap();
+            let index = crate::index::Index::new(&cfg);
+            let check = |req: Request, expected: Option<&str>| {
+                let host = "Api.example.org.";
+                let path = req.uri().path();
+                let indexed = index.find(&cfg, "web", host, path, &req);
+                let reference = select(
+                    &cfg,
+                    "web",
+                    host,
+                    path,
+                    req.method().as_str(),
+                    req.headers(),
+                    req.uri().query().unwrap_or_default(),
+                );
+                assert_eq!(indexed, reference, "{mode} {count} {path}");
+                assert_eq!(
+                    indexed.map(|r| r.id.as_str()),
+                    expected,
+                    "{mode} {count} {path}"
+                );
+            };
+            let enabled = mode != "disabled";
+            check(
+                request("OPTIONS", path),
+                Some(if enabled { "browser" } else { "options" }),
+            );
+            check(request("OPTIONS", &deep), enabled.then_some("browser"));
+            check(request("PUT", path), Some("browser"));
+            check(request("GET", path), None);
+            check(
+                request("OPTIONS", "/api/items?lang=zh&lang=zh"),
+                Some("options"),
+            );
+            let mut duplicate = request("OPTIONS", path);
+            duplicate
+                .headers_mut()
+                .append("x-tier", "gold".parse().unwrap());
+            check(duplicate, Some("options"));
+            for missing in [header::ORIGIN, header::ACCESS_CONTROL_REQUEST_METHOD] {
+                let mut plain = request("OPTIONS", path);
+                plain.headers_mut().remove(missing);
+                check(plain, Some("options"));
+            }
+        }
+    }
 }
 
 #[test]

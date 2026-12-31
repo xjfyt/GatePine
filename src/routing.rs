@@ -2,7 +2,10 @@
 use crate::model::{Config, Route};
 use anyhow::{Result, ensure};
 use axum::http::{HeaderMap, header};
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 mod simulation;
 mod validation;
@@ -18,14 +21,28 @@ pub fn normalize_path(path: &str) -> Result<Cow<'_, str>> {
         path.len() <= 16384 && path.starts_with('/'),
         "路径必须以 / 开头且不超过 16384 字节"
     );
-    ensure!(
-        path.is_ascii()
-            && !path.bytes().any(|c| c <= 32 || c == 127)
-            && !path.contains(['?', '#', '\\'])
-            && !path.contains("//"),
-        "路径包含非法字符或重复分隔符"
-    );
-    let result = if path.contains('%') {
+    // Scan an ordinary path once. Delay a dot-segment error until raw bytes
+    // and any percent escapes have passed their higher-priority checks.
+    let mut previous = 0;
+    let mut escaped = false;
+    let mut dot_segment = false;
+    for (i, byte) in path.bytes().enumerate() {
+        ensure!(
+            byte.is_ascii_graphic()
+                && !matches!(byte, b'?' | b'#' | b'\\')
+                && !(byte == b'/' && previous == b'/'),
+            "路径包含非法字符或重复分隔符"
+        );
+        if byte == b'.' && previous == b'/' {
+            dot_segment |= matches!(
+                &path.as_bytes()[i + 1..],
+                [] | [b'/', ..] | [b'.'] | [b'.', b'/', ..]
+            );
+        }
+        escaped |= byte == b'%';
+        previous = byte;
+    }
+    let result = if escaped {
         let mut out = String::with_capacity(path.len());
         let mut bytes = path.bytes();
         const HEX: &[u8] = b"0123456789ABCDEF";
@@ -59,14 +76,12 @@ pub fn normalize_path(path: &str) -> Result<Cow<'_, str>> {
                 .is_ok(),
             "路径编码必须为合法 UTF-8"
         );
+        dot_segment = out.split('/').any(|part| matches!(part, "." | ".."));
         Cow::Owned(out)
     } else {
         Cow::Borrowed(path)
     };
-    ensure!(
-        !result.split('/').any(|p| matches!(p, "." | "..")),
-        "路径不能包含 . 或 .. 段"
-    );
+    ensure!(!dot_segment, "路径不能包含 . 或 .. 段");
     Ok(result)
 }
 
@@ -131,17 +146,40 @@ fn site_rank(pattern: &str, host: &str) -> u8 {
     }
 }
 
-type Query<'a> = HashMap<Cow<'a, str>, Option<Cow<'a, str>>>;
+enum Query<'a> {
+    Empty,
+    One(Cow<'a, str>, Cow<'a, str>),
+    Several(HashMap<Cow<'a, str>, Option<Cow<'a, str>>>),
+}
+impl Query<'_> {
+    fn matches(&self, name: &str, expected: &str) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(key, value) => key.as_ref() == name && value.as_ref() == expected,
+            Self::Several(values) => values.get(name).and_then(Option::as_deref) == Some(expected),
+        }
+    }
+}
 fn parse_query(query: &str) -> Query<'_> {
+    // Always use the same percent and '+' decoding. A single decoded pair
+    // cannot have a duplicate and needs no hash table.
+    let mut pairs = url::form_urlencoded::parse(query.as_bytes());
+    let Some((key, value)) = pairs.next() else {
+        return Query::Empty;
+    };
+    let Some(second) = pairs.next() else {
+        return Query::One(key, value);
+    };
     let mut parsed = HashMap::new();
-    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+    parsed.insert(key, Some(value));
+    for (k, v) in std::iter::once(second).chain(pairs) {
         // Do not let route order pick a value when a key occurs twice.
         parsed
             .entry(k)
             .and_modify(|value| *value = None)
             .or_insert(Some(v));
     }
-    parsed
+    Query::Several(parsed)
 }
 
 fn header_matches(headers: &HeaderMap, name: &str, value: &str) -> bool {
@@ -176,32 +214,44 @@ pub fn select<'a>(
     headers: &HeaderMap,
     query: &str,
 ) -> Option<&'a Route> {
+    // Unpublished configurations must not load credentials or mutate the
+    // active policy table. Build one borrowed ID set only for preflights.
+    let mut cors_ids: Option<HashSet<&str>> = None;
     choose(
-        config,
-        listener_id,
-        host,
+        Some((listener_id, bare(host))),
         path,
         method,
         headers,
         query,
         config.routes.iter(),
+        |route| {
+            if route.policy_ids.is_empty() {
+                return false;
+            }
+            let ids = cors_ids.get_or_insert_with(|| {
+                config
+                    .policies
+                    .iter()
+                    .filter(|p| !p.cors_origin.is_empty() || !p.cors_origins.is_empty())
+                    .map(|p| p.id.as_str())
+                    .collect()
+            });
+            route.policy_ids.iter().any(|id| ids.contains(id.as_str()))
+        },
     )
 }
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Reference and indexed matchers use the same selection rules"
-)]
+
+/// Indexed candidates have already been restricted to one listener and site.
+/// Only the full configuration scan needs to rank sites before scoring routes.
 pub(crate) fn choose<'a>(
-    config: &'a Config,
-    listener_id: &str,
-    host: &str,
+    site_filter: Option<(&str, &str)>,
     path: &str,
     method: &str,
     headers: &HeaderMap,
     query: &str,
     candidates: impl Iterator<Item = &'a Route>,
+    mut cors_enabled: impl FnMut(&Route) -> bool,
 ) -> Option<&'a Route> {
-    let host = bare(host);
     let preflight = if method == "OPTIONS" && headers.contains_key(header::ORIGIN) {
         headers
             .get(header::ACCESS_CONTROL_REQUEST_METHOD)
@@ -213,27 +263,23 @@ pub(crate) fn choose<'a>(
     let mut best = None;
     let mut parsed = None;
     for route in candidates {
-        if route.listener_id != listener_id {
-            continue;
-        }
-        let rank = site_rank(&route.host, host);
-        if rank == 0 || rank < site {
-            continue;
-        }
-        if rank > site {
-            site = rank;
-            best = None;
+        if let Some((listener_id, host)) = site_filter {
+            if route.listener_id != listener_id {
+                continue;
+            }
+            let rank = site_rank(&route.host, host);
+            if rank == 0 || rank < site {
+                continue;
+            }
+            if rank > site {
+                site = rank;
+                best = None;
+            }
         }
         if !path_matches(route, path) {
             continue;
         }
-        let cors = preflight.filter(|_| {
-            route.policy_ids.iter().any(|id| {
-                config.policies.iter().any(|p| {
-                    p.id == *id && (!p.cors_origin.is_empty() || !p.cors_origins.is_empty())
-                })
-            })
-        });
+        let cors = preflight.filter(|_| cors_enabled(route));
         let m = cors.unwrap_or(method);
         if !route.methods.is_empty() && !route.methods.iter().any(|item| item == m) {
             continue;
@@ -257,11 +303,7 @@ pub(crate) fn choose<'a>(
         }
         if !route.query.is_empty() {
             let values = parsed.get_or_insert_with(|| parse_query(query));
-            if !route
-                .query
-                .iter()
-                .all(|(k, v)| values.get(k.as_str()).and_then(Option::as_deref) == Some(v.as_str()))
-            {
+            if !route.query.iter().all(|(k, v)| values.matches(k, v)) {
                 continue;
             }
         }
