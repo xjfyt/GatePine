@@ -1,0 +1,222 @@
+//! Host-level single flight and rotation for system DNS. The OS resolver does
+//! not expose record TTLs; these are local freshness and stale-grace budgets.
+use hyper_util::client::legacy::connect::dns::Name;
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    io,
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+
+const MAX_HOSTS: usize = 2048;
+const MAX_IPS: usize = 32;
+const TTL: Duration = Duration::from_secs(30);
+const MAX_AGE: Duration = Duration::from_secs(120);
+const RETRY: Duration = Duration::from_secs(2);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone)]
+pub struct Resolver {
+    hosts: Arc<Mutex<Hosts>>,
+    budget: Arc<Semaphore>,
+}
+
+impl Default for Resolver {
+    fn default() -> Self {
+        Self {
+            hosts: Arc::default(),
+            budget: Arc::new(Semaphore::new(32)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Hosts {
+    entries: HashMap<String, Arc<AsyncMutex<Entry>>>,
+    fifo: VecDeque<String>,
+}
+
+impl Hosts {
+    fn slot(&mut self, name: &str) -> Arc<AsyncMutex<Entry>> {
+        if let Some(slot) = self.entries.get(name) {
+            return slot.clone();
+        }
+        if self.entries.len() >= MAX_HOSTS
+            && let Some(old) = self.fifo.pop_front()
+        {
+            self.entries.remove(&old);
+        }
+        self.fifo.push_back(name.to_owned());
+        self.entries.entry(name.to_owned()).or_default().clone()
+    }
+}
+
+#[derive(Default)]
+struct Entry {
+    ips: Vec<IpAddr>,
+    valid_until: Option<Instant>,
+    refresh_at: Option<Instant>,
+    offset: usize,
+}
+
+impl Entry {
+    fn refresh(&mut self, ips: Vec<IpAddr>, now: Instant) {
+        if ips.is_empty() {
+            self.refresh_at = Some(now + RETRY);
+        } else {
+            self.ips = ips;
+            self.valid_until = Some(now + MAX_AGE);
+            self.refresh_at = Some(now + TTL);
+        }
+    }
+
+    fn answers(&mut self, port: u16, now: Instant) -> io::Result<Vec<SocketAddr>> {
+        if self.ips.is_empty() || self.valid_until.is_none_or(|t| t <= now) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "没有可用的上游地址",
+            ));
+        }
+        let mut addrs: Vec<_> = self
+            .ips
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, port))
+            .collect();
+        self.offset %= addrs.len();
+        addrs.rotate_left(self.offset);
+        self.offset += 1;
+        Ok(addrs)
+    }
+}
+
+impl Resolver {
+    pub(super) async fn lookup(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        let host = host.trim_matches(['[', ']']);
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        let slot = self
+            .hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .slot(host);
+        let mut entry = slot.lock().await;
+        if entry.refresh_at.is_none_or(|t| t <= Instant::now()) {
+            let lookup = async {
+                // getaddrinfo cannot be interrupted. Keep the permit on the
+                // blocking worker even if the caller times out or is cancelled.
+                let permit = self.budget.clone().acquire_owned().await.ok()?;
+                let name = host.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let answers = (name.as_str(), 0).to_socket_addrs().ok()?;
+                    let mut ips = Vec::new();
+                    for addr in answers {
+                        if !ips.contains(&addr.ip()) {
+                            ips.push(addr.ip());
+                        }
+                        if ips.len() == MAX_IPS {
+                            break;
+                        }
+                    }
+                    Some(ips)
+                })
+                .await
+                .ok()
+                .flatten()
+            };
+            let ips = tokio::time::timeout(LOOKUP_TIMEOUT, lookup)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            entry.refresh(ips, Instant::now());
+        }
+        entry.answers(port, Instant::now())
+    }
+}
+
+impl tower::Service<Name> for Resolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn call(&mut self, name: Name) -> Self::Future {
+        let resolver = self.clone();
+        Box::pin(async move { Ok(resolver.lookup(name.as_str(), 0).await?.into_iter()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::Service;
+
+    #[test]
+    fn stale_grace_never_extends_validity_and_rotation_preserves_ports() {
+        let mut e = Entry::default();
+        let now = Instant::now();
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let b: IpAddr = "2001:db8::1".parse().unwrap();
+        e.refresh(vec![a, b], now);
+        assert_eq!(e.answers(80, now).unwrap()[0], SocketAddr::new(a, 80));
+        e.refresh(Vec::new(), now + TTL);
+        assert_eq!(
+            e.answers(443, now + TTL).unwrap()[0],
+            SocketAddr::new(b, 443)
+        );
+        assert!(e.answers(80, now + MAX_AGE).is_err());
+    }
+
+    #[test]
+    fn host_count_is_bounded() {
+        let mut cache = Hosts::default();
+        for n in 0..MAX_HOSTS + 2 {
+            cache.slot(&n.to_string());
+        }
+        assert_eq!(cache.entries.len(), MAX_HOSTS);
+        assert_eq!(cache.fifo.len(), MAX_HOSTS);
+        assert!(!cache.entries.contains_key("1"));
+    }
+
+    #[tokio::test]
+    async fn localhost_is_resolved_with_the_requested_port() {
+        let resolver = Resolver::default();
+        let addrs = resolver.lookup("localhost", 8443).await.unwrap();
+        assert!(!addrs.is_empty());
+        assert!(addrs.iter().all(|addr| addr.port() == 8443));
+    }
+
+    #[tokio::test]
+    async fn hyper_and_streams_share_address_state() {
+        let mut resolver = Resolver::default();
+        let host = "local.example";
+        let slot = resolver.hosts.lock().unwrap().slot(host);
+        slot.lock().await.refresh(
+            vec!["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()],
+            Instant::now(),
+        );
+        let first = resolver
+            .call(host.parse().unwrap())
+            .await
+            .unwrap()
+            .next()
+            .unwrap();
+        assert_eq!(first, "192.0.2.1:0".parse().unwrap());
+        assert_eq!(
+            resolver.lookup(host, 8080).await.unwrap()[0],
+            "192.0.2.2:8080".parse().unwrap()
+        );
+        assert_eq!(
+            resolver.lookup("[::1]", 80).await.unwrap()[0],
+            "[::1]:80".parse().unwrap()
+        );
+    }
+}

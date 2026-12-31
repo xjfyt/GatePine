@@ -1,0 +1,143 @@
+use super::*;
+
+fn spec() -> Service {
+    let ep = |port, weight, backup| Endpoint {
+        port,
+        weight,
+        backup,
+        host: "127.0.0.1".into(),
+    };
+    Service {
+        id: "svc".into(),
+        protocol: "http".into(),
+        endpoints: vec![ep(1, 3, false), ep(2, 1, false), ep(3, 1, true)],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn weighted_schedule_excludes_standby_until_needed() {
+    let pool = Pool::new();
+    let s = spec();
+    pool.reconcile(&Config {
+        services: vec![s.clone()],
+        ..Default::default()
+    });
+    let schedule: Vec<_> = (0..8).map(|_| pool.pick(&s).unwrap().port).collect();
+    assert_eq!(schedule, [1, 1, 2, 1, 1, 1, 2, 1]);
+    for ep in &s.endpoints {
+        for _ in 0..3 {
+            pool.report(&s, ep, false);
+        }
+        assert_eq!(
+            pool.pick(&s).map(|v| v.port),
+            match ep.port {
+                1 => Some(2),
+                2 => Some(3),
+                _ => None,
+            }
+        );
+    }
+}
+
+#[test]
+fn cooldown_admits_only_one_trial_and_recovers() {
+    let mut service = spec();
+    service.endpoints.truncate(1);
+    let g = Group::new(&service);
+    let ep = &service.endpoints[0];
+    for _ in 0..3 {
+        g.record(ep, false, false);
+    }
+    let now = Instant::now();
+    assert!(g.choose(now).is_none());
+    assert!(g.choose(now + INTERVAL).is_some());
+    assert!(g.choose(now + INTERVAL).is_none());
+    g.record(ep, false, true);
+    assert!(g.choose(now + INTERVAL).is_some());
+}
+
+#[test]
+fn active_recovery_requires_two_probes_not_late_replies() {
+    let mut s = spec();
+    s.health_path = "/health".into();
+    let g = Group::new(&s);
+    let ep = &s.endpoints[0];
+    for _ in 0..3 {
+        g.record(ep, true, false);
+    }
+    g.record(ep, true, true);
+    g.record(ep, false, true);
+    assert_eq!(g.choose(Instant::now() + INTERVAL).unwrap().port, 2);
+    g.record(ep, true, true);
+    assert_eq!(g.choose(Instant::now()).unwrap().port, 1);
+}
+
+#[test]
+fn stale_report_cannot_remove_new_endpoint_and_unreferenced_states_are_removed() {
+    let pool = Pool::new();
+    let old = spec();
+    pool.reconcile(&Config {
+        services: vec![old.clone()],
+        ..Default::default()
+    });
+    let ep = pool.pick(&old).unwrap();
+    let mut new = old.clone();
+    new.protocol = "https".into();
+    pool.reconcile(&Config {
+        services: vec![new.clone()],
+        ..Default::default()
+    });
+    pool.pick(&new);
+    for _ in 0..3 {
+        pool.report(&old, &ep, false);
+    }
+    let cfg = Config {
+        services: vec![new.clone()],
+        ..Default::default()
+    };
+    assert_eq!(pool.health(&cfg)[0]["healthy"], true);
+    for _ in 0..3 {
+        pool.report(&new, &ep, false);
+    }
+    assert_eq!(pool.health(&cfg)[0]["healthy"], false);
+    pool.pick(&old);
+    pool.reconcile(&cfg);
+    assert_eq!(pool.health(&cfg)[0]["healthy"], false);
+    pool.reconcile(&Config::default());
+    assert!(pool.existing(&new).is_none());
+}
+
+#[tokio::test]
+async fn tcp_probe_dials_selected_local_target() {
+    use tokio::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ep = Endpoint {
+        port: listener.local_addr().unwrap().port(),
+        host: "127.0.0.1".into(),
+        ..Default::default()
+    };
+    let pool = Pool::new();
+    assert!(tcp_probe(&pool, &ep).await);
+    let (accepted, _) = listener.accept().await.unwrap();
+    assert_eq!(accepted.local_addr().unwrap().port(), ep.port);
+}
+
+#[test]
+fn publishing_unrelated_settings_keeps_scheduling_debt() {
+    let pool = Pool::new();
+    let primary = spec();
+    let mut cfg = Config {
+        services: vec![primary.clone()],
+        ..Default::default()
+    };
+    pool.reconcile(&cfg);
+    assert_eq!(pool.pick(&primary).unwrap().port, 1);
+    assert_eq!(pool.pick(&primary).unwrap().port, 1);
+    cfg.services.push(Service {
+        id: "other".into(),
+        ..spec()
+    });
+    pool.reconcile(&cfg);
+    assert_eq!(pool.pick(&primary).unwrap().port, 2);
+}
