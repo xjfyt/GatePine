@@ -55,12 +55,16 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace --all-targets
           cargo build --locked --workspace --bins
+          starter="$(mktemp -d "$RUNNER_TEMP/gp-starter.XXXXXXXX")/service"
+          python3 -B ../scripts/new-plugin.py "$starter"
+          cargo test --offline --manifest-path "$starter/Cargo.toml" --target-dir "$PWD/target"
+          cargo build --offline --locked --manifest-path "$starter/Cargo.toml" --target-dir "$PWD/target"
       - name: Exercise an isolated gateway
         run: |
           cargo build --locked --bin gatepine
           python3 scripts/smoke.py --binary target/debug/gatepine --require-tls
           python3 -B scripts/plugin-info-smoke.py --plugin-dir plugins/target/debug
-          python3 -B scripts/plugin-smoke.py --binary target/debug/gatepine --plugin-dir plugins/target/debug
+          python3 -B scripts/plugin-smoke.py --binary target/debug/gatepine --plugin-dir plugins/target/debug --starter plugins/target/debug/team-plugin
           python3 -B scripts/credits-smoke.py --binary target/debug/gatepine --plugin-dir plugins/target/debug
           python3.12 -m venv "$RUNNER_TEMP/gatepine-fixtures"
           fixtures="$RUNNER_TEMP/gatepine-fixtures/bin/python"

@@ -12,6 +12,7 @@
 | 2027-01-01 | [普通代理选择回源 Host](./specs/2027-01-01-upstream-host.md) | CURRENT | 服务级主机来源、连接隔离与迁移回放 |
 | 2027-01-01 | [透传用量的分片暂存](./specs/2027-01-01-observation.md) | CURRENT | 原始字节预算、跨分片计量一致性和工作区回收 |
 | 2027-01-01 | [本机插件分组与换版排空](./specs/2027-01-01-plugin-drain.md) | CURRENT | 按插件 ID 观察授权和报告的占用及终态 |
+| 2027-01-01 | [独立 Rust 插件起步工程](./specs/2027-01-01-plugin-starter.md) | CURRENT | 独立目录开发、业务接口与安装验证 |
 | 2027-01-01 | [本机 MCP 只读指标](./specs/2027-01-01-mcp.md) | CURRENT | 按需启动、四项汇总、凭据范围、取消与退出 |
 | 2027-01-01 | [Docker 节点自动同步](./specs/2027-01-01-discovery.md) | CURRENT | 显式批准、两次采样、版本保护和回执恢复 |
 | 2027-01-01 | [只读 JSON 接口聚合](./specs/2027-01-01-aggregate.md) | CURRENT | 受限服务、一次授权、容量、部分结果与回退 |

@@ -7,7 +7,7 @@
 > - `scripts/plugin-info-smoke.py` — 隔离插件和账本验证
 >
 > **维护提示** — 修改插件协议、目录权限、超时、声明字段或示例绑定时复核
-> **最后验证** — 2027-01-01，macOS ARM64 插件工作区共 17 项单测通过，独立进程覆盖三种示例和旧版认证插件。未连接实际身份源或收费系统
+> **最后验证** — 2027-01-01，macOS ARM64 插件工作区全目标 21 项测试通过，起步工程独立进程通过声明检查。既有独立进程检查覆盖三种示例和旧版认证插件。未连接实际身份源或收费系统
 
 ## 一、检查已启动的插件
 
@@ -46,6 +46,7 @@ checker="$PWD/plugins/target/debug/gatepine-plugin"
 | `gatepine-auth` | `bearer` | `false` | `disabled` | 显式允许转交业务 Bearer，关闭报告 |
 | `gatepine-meter` | `none` | `true` | `required` | 内置调用方认证先成功，不转交令牌，启用报告 |
 | [`gatepine-credits`](./06-credits.md) | `none` | `true` | `required` | 同上，还需单独核对账本绑定的调用方和预留时间 |
+| [独立起步工程](./10-plugin-starter.md) | `bearer` | `false` | `required` | 普通 HTTP 转交业务 Bearer 并启用报告。默认业务方法未接入，检查通过仍会拒绝放行 |
 
 退出 0 只说明当时该进程应答且声明符合本版格式。检查不会验证插件身份、策略实际匹配、外部身份源、账本可写性或收费结果。计量与点数插件可能作出相同声明，仍须核对安装清单和进程。换版时另按[网关侧排空步骤](../04-modules/04-extensions.md)核对旧插件授权、报告和对账情况。
 

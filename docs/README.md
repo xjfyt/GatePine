@@ -59,6 +59,7 @@
 | 10 | [访问密钥](./10-developer-api/02-access-keys.md) | 客户端授权范围、有效期、轮换与撤销 |
 | 10 | [模型调用 API](./10-developer-api/03-ai-api.md) | 业务路由鉴权和数据面契约 |
 | 10 | [Rust 插件开发](./10-developer-api/04-plugins.md) | 版本化本机协议、SDK 与计量示例 |
+| 10 | [创建独立 Rust 插件](./10-developer-api/10-plugin-starter.md) | 生成最小工程、替换认证与结算方法、检查套接字 |
 | 10 | [路由试算与对照](./10-developer-api/05-simulation.md) | 可重复样例、来源策略、灰度和发布前差异 |
 | 10 | [只读检查插件](./10-developer-api/07-plugin-check.md) | 安装检查、能力声明、兼容与故障排查 |
 | 10 | [本机 MCP 连接器](./10-developer-api/08-mcp.md) | 只读运行概况、近期流量、推理和插件汇总，支持取消和撤销 |

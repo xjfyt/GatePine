@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise both compiled Rust plugins and GatePine with temporary loopback data."""
+"""Exercise compiled Rust plugins and GatePine with temporary loopback data."""
 import argparse
 import contextlib
 import http.client
@@ -186,7 +186,22 @@ def exercise(args):
             extra_env={"GATEPINE_PLUGIN_DIR": str(run), "GATEPINE_KEY_TEAM": team}))
         admin = guest.session("local", random_password(), "admin", bootstrap=True)
         draft = config(web, origin)
+        if args.starter:
+            stack.enter_context(plugin(args.starter.resolve(), run / "team-v1.sock"))
+            draft["policies"].append({"id": "team-access", "plugin": {
+                "id": "team-v1", "credential": "bearer", "report": True, "timeoutMs": 500}})
+            draft["routes"].append({**draft["routes"][0], "id": "starter",
+                                    "pathPrefix": "/starter", "policyIds": ["team-access"]})
         admin.call("/publish", {"baseRevision": 0, "config": draft, "reason": "Plugin smoke"})
+        if args.starter:
+            fetch(web, "/starter", 401)
+            fetch(web, "/starter", 503, headers={"Authorization": "Bearer " + random_password()})
+            rows = admin.call("/metrics/plugins")["rows"]
+            row, = [r for r in rows if r["id"] == "team-v1"]
+            check(row["unavailable"] == 1 and row["allowed"] == row["reportPending"] == 0
+                  and row["reportAcknowledged"] == 0 and not origin.calls,
+                  "unconfigured starter must not forward or settle")
+            passed("generated Rust starter rejects missing credentials and unconfigured accounts")
         fetch(web, "/auth", 401)
         fetch(web, "/auth", 401, headers={"Authorization": "Bearer " + random_password()})
         valid = {"Authorization": "Bearer " + token}
@@ -242,6 +257,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/debug/gatepine")
     parser.add_argument("--plugin-dir", type=Path, default=ROOT / "plugins/target/debug")
+    parser.add_argument("--starter", type=Path, help="also check a fresh scripts/new-plugin.py binary")
     options = parser.parse_args()
     options.plugin_dir = options.plugin_dir.resolve()
     exercise(options)
