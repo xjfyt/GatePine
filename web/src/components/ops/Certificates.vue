@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { FileKey2, Upload, Trash2, RefreshCw, FileCheck2, ShieldCheck } from 'lucide-vue-next'
+import { FileKey2, Upload, Trash2, RefreshCw, FileCheck2, ShieldCheck, CalendarClock } from 'lucide-vue-next'
 import Pager from './Pager.vue'
 import type { Certificate, Context, Listener, Revision } from '../../types'
 import Dialog from './Dialog.vue'
+import RenewalDialog from './RenewalDialog.vue'
 import Search from './Search.vue'
 import { usePage, dateTime, matches, message, useList } from './shared'
 
@@ -14,6 +15,7 @@ type Info = {
 const labels = { valid: '有效', pending: '尚未生效', expired: '已过期', expiring: '即将到期', unavailable: '不可用' }
 const { ctx } = defineProps<{ ctx: Context }>()
 const { list, loading, failed, refresh } = useList<Info>(ctx, '/certificates')
+const renewal = ref(false)
 const query = ref('')
 const admin = computed(() => ctx.role === 'admin')
 // A rotated certificate keeps its logical ID. Compare file versions so a
@@ -130,6 +132,7 @@ const { page, visible } = usePage(query)
 <template>
   <div class="ops-card">
     <Search v-model="query" placeholder="搜索证书、域名或监听器" :loading="loading" @refresh="refresh">
+      <button v-if="admin" class="op-btn" @click="renewal = true"><CalendarClock :size="15"/>自动续期</button>
       <button v-if="admin" class="op-btn primary" @click="open('import')"><Upload :size="15"/>导入证书</button>
     </Search>
     <div class="ops-line">
@@ -170,6 +173,7 @@ const { page, visible } = usePage(query)
     <Pager v-model="page" :count="filtered.length" />
   </div>
   <p class="ops-tip">关联关系按当前草案展示。证书状态来自已发布版本，替换后请重新发布并验证客户端握手。</p>
+  <RenewalDialog v-if="admin && renewal" :ctx="ctx" @close="renewal = false" />
   <Dialog v-if="mode === 'remove'" title="移除证书引用" submit="移除引用" danger :error="error" @close="open(null)" @submit="save">
     <p>确认从草案中移除 <strong>{{ selected }}</strong>？服务器中的文件会保留，供历史版本恢复使用。</p>
   </Dialog>
