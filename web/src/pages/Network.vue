@@ -10,7 +10,7 @@ import ServiceForm from '../components/net/ServiceForm.vue'
 import RouteForm from '../components/net/RouteForm.vue'
 import SimForm from '../components/net/SimForm.vue'
 import SiteWizard from '../components/net/SiteWizard.vue'
-import { address, collectSites, describeTarget } from '../components/net/resources'
+import { address, collectSites, describeTarget, routeBehavior } from '../components/net/resources'
 import '../components/net/forms.css'
 
 const props = defineProps<{ctx: Context}>()
@@ -20,11 +20,11 @@ const section = {
     description:'在同一域名发布静态站点、后端 API，或同时托管两者。'
   },
   routes: {
-    singular:'路由', icon:RouteIcon, columns:['标识','监听器','匹配规则','目标'],
+    singular:'路由', icon:RouteIcon, columns:['路由备注 / 标识','监听器','匹配规则','目标'],
     description:'将请求、连接或数据报分配到指定服务、目录或跳转地址。'
   },
   services: {
-    singular:'服务', icon:Server, columns:['标识','回源协议','上游节点','引用路由'],
+    singular:'服务', icon:Server, columns:['服务备注 / 标识','回源协议','上游节点','引用路由'],
     description:'配置可跨站点共享的上游节点、权重和故障转移。'
   },
   listeners: {
@@ -37,6 +37,10 @@ type Panel = Page | 'simulate' | 'details' | 'remove'
 interface Row {
   id:string
   name:string
+  note?:string
+  llm?:boolean
+  limits?:string
+  targetNote?:string
   protocol:string
   firstHint:string
   secondHint:string
@@ -50,6 +54,7 @@ const actionName: Record<string,string> = {static:'静态目录', proxy:'代理'
 const page = computed(() => props.ctx.page as Page)
 const meta = computed(() => section[page.value])
 const config = computed(() => props.ctx.config)
+const serviceLookup = computed(() => new Map(config.value.services.map(s => [s.id,s])))
 const allowed = computed(() => props.ctx.role !== 'viewer')
 const search = ref('')
 const protocol = ref('')
@@ -76,6 +81,16 @@ const panelTitle = computed(() => {
   return ((panel.value === 'routes' ? route.value : selected.value) ? '编辑' : '新建') + section[panel.value].singular
 })
 
+function siteNotes(routes: Route[]) {
+  const notes = new Set<string>()
+  for (const r of routes) {
+    const note = r.note?.trim()
+    if (note) notes.add(note)
+    if (notes.size === 3) break
+  }
+  return [...notes].join(' · ')
+}
+
 function uses(routes: Route[]) {
   return {
     routes, end:routes.length ? routes.length + ' 条路由' : '未关联',
@@ -88,6 +103,7 @@ const rows = computed<Row[]>(() => {
   if (page.value === 'sites') {
     return collectSites(config.value).map(site => ({
       id:site.id, name:site.host, protocol:site.listener.protocol, firstHint:site.listener.id,
+      note:siteNotes(site.routes),
       secondHint:address(site.listener.bind, site.listener.port),
       label:[...new Set(site.routes.map(r => actionName[r.action]))].join(' + '),
       sublabel:site.routes.map(r => r.pathPrefix || '/').join(' · '),
@@ -101,10 +117,12 @@ const rows = computed<Row[]>(() => {
       const http = ['http','https'].includes(protocol)
       const conditions = Object.keys(r.headers).length + Object.keys(r.query).length
       return {
-        id:r.id, name:r.id, firstHint:'优先级 ' + r.priority, protocol, secondHint:r.listenerId,
+        id:r.id, name:r.id, note:r.note?.trim(), firstHint:http ? '优先级 ' + r.priority : '', protocol, secondHint:r.listenerId,
+        targetNote:serviceLookup.value.get(r.serviceId)?.note?.trim(),
+        llm:serviceLookup.value.get(r.serviceId)?.llm,
         label:http ? (r.host || '*') + (r.pathPrefix || '/') : protocol === 'tls' ? 'SNI ' + (r.host || '*') : '按端口',
         sublabel:http ? (r.methods.join(' · ') || '所有方法') + (conditions ? ' · ' + conditions + ' 个条件' : '') : '',
-        end:describeTarget(r), endHint:actionName[r.action] + (r.spa ? ' · SPA' : r.stripPrefix ? ' · 去前缀' : ''),
+        end:describeTarget(r), endHint:routeBehavior(r),
         routes:[r]
       }
     })
@@ -116,7 +134,8 @@ const rows = computed<Row[]>(() => {
     refs.get(id)!.push(r)
   }
   if (page.value === 'services') return services.map(s => ({
-    id:s.id, name:s.id, protocol:s.protocol, firstHint:s.endpoints.length + ' 个节点', secondHint:s.serverName,
+    id:s.id, name:s.id, note:s.note?.trim(), llm:s.llm, protocol:s.protocol, firstHint:s.endpoints.length + ' 个节点', secondHint:s.serverName,
+    limits:[s.allowIps?.length && '白名单 ' + s.allowIps.length, s.denyIps?.length && '黑名单 ' + s.denyIps.length].filter(Boolean).join(' · '),
     label:s.endpoints.map(e => address(e.host,e.port)).join(' · '),
     sublabel:s.healthPath ? '探活 ' + s.healthPath : '',
     ...uses(refs.get(s.id) || [])
@@ -131,8 +150,10 @@ const protoList = computed(() => [...new Set(rows.value.map(r => r.protocol))].s
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
   return rows.value.filter(r => (!protocol.value || r.protocol === protocol.value)
-    && (!q || [r.name, r.firstHint, r.secondHint, r.label, r.sublabel, r.end, r.endHint,
-      ...r.routes.map(rule => rule.id + ' ' + describeTarget(rule))].join(' ').toLowerCase().includes(q)))
+    && (!q || [r.name, r.note, r.targetNote, r.llm ? '推理服务 LLM' : '', r.limits, r.firstHint, r.secondHint,
+      r.label, r.sublabel, r.end, r.endHint].some(v => v?.toLowerCase().includes(q))
+      || r.routes.some(rule => [rule.id, rule.note, describeTarget(rule), serviceLookup.value.get(rule.serviceId)?.note]
+        .some(v => v?.toLowerCase().includes(q)))))
 })
 const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / size)))
 const visible = computed(() => filtered.value.slice((group.value-1)*size, group.value*size))
@@ -200,7 +221,7 @@ function remove() {
       <div v-if="rows.length" class="net-tools">
         <div class="net-search">
           <Search :size="16"/>
-          <input v-model="search" type="search" :placeholder="'搜索'+meta.singular+'、地址或关联资源'" :aria-label="'搜索'+meta.singular">
+          <input v-model="search" type="search" placeholder="搜索备注、标识、地址或关联资源" :aria-label="'搜索'+meta.singular">
         </div>
         <span v-if="protocol || search" class="net-matches" aria-live="polite">{{ filtered.length }} 项匹配</span>
         <select v-model="protocol" aria-label="筛选协议">
@@ -238,21 +259,25 @@ function remove() {
                 <div class="net-id">
                   <span class="net-id-symbol"><component :is="meta.icon" :size="16" aria-hidden="true"/></span>
                   <div>
-                    <button class="net-link" :title="row.name" @click="open('details',row)">{{ row.name }}</button>
+                    <button class="net-link" :title="row.note || row.name" @click="open('details',row)">{{ page==='sites' ? row.name : row.note || row.name }}</button>
+                    <small v-if="row.note" class="net-secondary" :title="page==='sites' ? row.note : row.name">{{ page==='sites' ? row.note : row.name }}</small>
                     <small>{{ row.firstHint }}</small>
                   </div>
                 </div>
               </td>
               <td>
                 <span class="net-protocol" :class="'net-'+row.protocol">{{ row.protocol.toUpperCase() }}</span>
+                <span v-if="row.llm" class="net-protocol net-llm" title="推理服务单独统计">推理</span>
                 <small :title="row.secondHint">{{ row.secondHint }}</small>
+                <small v-if="row.limits" :title="row.limits">{{ row.limits }}</small>
               </td>
               <td :data-label="meta.columns[2]">
                 <span class="net-val" :title="row.label">{{ row.label }}</span>
                 <small :title="row.sublabel">{{ row.sublabel }}</small>
               </td>
               <td :data-label="meta.columns[3]">
-                <span class="net-val" :title="row.end">{{ row.end }}</span>
+                <span v-if="row.targetNote" class="net-val" :title="row.targetNote">{{ row.targetNote }}</span>
+                <span class="net-val" :class="{'net-secondary':row.targetNote}" :title="row.end">{{ row.end }}</span>
                 <small :title="row.endHint">{{ row.endHint }}</small>
               </td>
               <td><div class="net-actions">
@@ -293,13 +318,20 @@ function remove() {
       <RouteForm v-else-if="panel==='routes'" :ctx="ctx" :initial="route" :site="page==='sites' ? selected?.routes[0] : undefined" @save="saveRoute" @cancel="close"/>
       <SimForm v-else-if="panel==='simulate'" :ctx="ctx" :initial="route" @cancel="close"/>
       <div v-else-if="panel==='details' && selected" class="net-form">
+        <strong v-if="selected.note" class="net-full-note">{{ selected.note }}</strong>
         <div class="net-snapshot">
           <b>{{ selected.protocol.toUpperCase() }}</b>
           <span>{{ selected.secondHint }}</span>
           <span>{{ selected.firstHint }}</span>
           <span>{{ selected.label }}</span>
+          <span v-if="selected.llm">推理服务</span>
         </div>
         <div v-if="page==='services' && service" class="net-refs">
+          <div v-if="service.allowIps?.length || service.denyIps?.length" class="net-ip-detail">
+            <strong>IP 访问控制</strong>
+            <div>白名单　{{ service.allowIps?.join('、') || '允许黑名单外的来源' }}</div>
+            <div>黑名单　{{ service.denyIps?.join('、') || '未配置' }}</div>
+          </div>
           <div v-for="node in service.endpoints" :key="address(node.host,node.port)" class="net-ref">
             <b>{{ address(node.host,node.port) }}</b>
             <span>{{ node.backup ? '备用' : '主节点' }} · 权重 {{ node.weight || 1 }}</span>
@@ -311,7 +343,9 @@ function remove() {
           <div v-for="r in selected.routes" :key="r.id" class="net-ref">
             <div>
               <b>{{ r.id }}</b>
-              <p>{{ r.host }}{{ r.pathPrefix }} · {{ actionName[r.action] }} → {{ describeTarget(r) }}</p>
+              <p v-if="r.note && !(page === 'routes' && r.id === selected.id)" class="net-full-note">{{ r.note }}</p>
+              <p>{{ r.host || r.pathPrefix ? r.host + r.pathPrefix : r.listenerId }} · {{ routeBehavior(r) }} → {{ describeTarget(r) }}</p>
+              <p v-if="page!=='services' && serviceLookup.get(r.serviceId)?.note">服务备注　{{ serviceLookup.get(r.serviceId)?.note }}</p>
               <small v-if="r.policyIds.length">策略　{{ r.policyIds.join('、') }}</small>
             </div>
             <div class="net-actions">
@@ -333,6 +367,7 @@ function remove() {
         </div>
         <template v-else>
           <div>确认从草案中移除 <strong>{{ selected.name }}</strong>？</div>
+          <p v-if="selected.note" class="net-full-note">{{ selected.note }}</p>
           <p v-if="page==='sites'" class="net-note">
             此操作移除 {{ selected.routes.length }} 条关联路由，保留监听器、服务、证书和静态文件。
           </p>
@@ -454,6 +489,11 @@ function remove() {
 .net-https,.net-tls { color:#244cb1;background:#e8eeff }
 .net-tcp,.net-h2c { color:#45527a;background:#edf1fa }
 .net-udp { color:#654cae;background:#f2effe }
+.net-llm { margin-left:4px;color:#6845ae;background:#f3efff }
+.net-table .net-secondary { font-size:12px;color:#485d80;margin-top:3px }
+.net-full-note { white-space:pre-wrap;overflow-wrap:anywhere;max-height:120px;overflow-y:auto }
+.net-ip-detail { display:grid;gap:5px;padding:12px 14px;border-radius:9px;background:var(--hover,#f6f9ff);font-size:13px }
+.net-ip-detail div { max-height:140px;overflow:auto;color:var(--net-muted) }
 .net-actions { gap:2px;justify-content:flex-end }
 .net-pages { justify-content:flex-end;padding:9px 16px;font-size:13px;border-top:1px solid var(--net-stroke) }
 .net-pages span { margin-right:auto;color:var(--net-muted) }

@@ -2,7 +2,8 @@
 import { computed, ref } from 'vue'
 import { ArrowRight, ArrowRightLeft, CircleCheck, Files, Layers3 } from 'lucide-vue-next'
 import type { Config, Listener, Route, Service } from '../../types'
-import { address, checkListener, checkService, validSite } from './resources'
+import { address, checkListener, checkNote, checkService, validSite } from './resources'
+import { checkPrefix, exampleRewrite } from './pairs'
 
 const props = defineProps<{ config: Config }>()
 const emit = defineEmits<{ save: [value: Config], cancel: [] }>()
@@ -23,6 +24,10 @@ const listenerId = ref(listeners.value[0]?.id ?? '')
 const certificateId = ref(props.config.certificates[0]?.id ?? '')
 const serviceId = ref('')
 const origin = ref('')
+const note = ref('')
+const llm = ref(false)
+const replacement = ref('')
+const selectedService = computed(() => services.value.find(s => s.id === serviceId.value))
 const mount = ref('')
 const spa = ref(true)
 const prefix = ref('/api')
@@ -55,7 +60,7 @@ function newService(id: string): Service {
   const secure = url.protocol === 'https:'
   const targetPort = url.port ? Number(url.port) : (secure ? 443 : 80)
   return {
-    id, protocol: secure ? 'https' : 'http',
+    id, note: note.value.trim(), llm: llm.value, protocol: secure ? 'https' : 'http',
     endpoints: [{ host: upstream, port: targetPort, backup: false, weight: 1 }],
     preserveHost: false, timeoutMs: 30000, retries: 0,
     healthPath: '', serverName: secure ? upstream : '',
@@ -65,6 +70,8 @@ function newService(id: string): Service {
 function assemble(): Config {
   const cfg = props.config
   const name = host.value
+  const issue = checkNote(note.value)
+  if (issue) throw new Error(issue)
   if (!validSite(name)) throw new Error('请输入站点域名，如 example.com、*.example.com 或 localhost。')
   const slug = name.replace('*', 'wildcard').replace(/[^a-z0-9._-]/g, '-').slice(0, 42)
   const lid = listenerId.value || unused(protocol.value + '-' + port.value, cfg.listeners)
@@ -90,7 +97,7 @@ function assemble(): Config {
   const servicesNext = [...cfg.services]
   function add(tag: string, pathPrefix: string, changes: Partial<Route>) {
     routes.push({
-      id: unused(slug + '-' + tag, routes), listenerId: lid, host: name, pathPrefix,
+      id: unused(slug + '-' + tag, routes), listenerId: lid, host: name, pathPrefix, note: note.value.trim(),
       methods: [], headers: {}, query: {}, priority: 0, action: 'proxy', serviceId: '',
       stripPrefix: false, mount: '', spa: false, redirect: '', policyIds: [], idleSeconds: 0,
       ...changes,
@@ -110,6 +117,11 @@ function assemble(): Config {
       || /^\/assets(?:\/|$)/.test(path))) {
       throw new Error('请填写独立的 API 前缀，如 /api 或 /v1/api。/assets 已保留给静态资源。')
     }
+    const rewritePrefix = files.value && !strip.value ? replacement.value.trim() : ''
+    if (rewritePrefix) {
+      const error = checkPrefix(rewritePrefix)
+      if (error) throw new Error('改写前缀 · ' + error)
+    }
     const sid = serviceId.value || unused(slug + '-origin', cfg.services)
     if (!serviceId.value) {
       const service = newService(sid)
@@ -119,7 +131,7 @@ function assemble(): Config {
     } else if (!services.value.some(s => s.id === sid)) {
       throw new Error('所选服务已变更，请重新选择。')
     }
-    add(files.value ? 'api' : 'web', path, { serviceId: sid, stripPrefix: files.value && strip.value })
+    add(files.value ? 'api' : 'web', path, { serviceId: sid, stripPrefix: files.value && strip.value, rewritePrefix })
   }
   return { ...cfg, listeners: listenersNext, services: servicesNext, routes }
 }
@@ -194,16 +206,24 @@ function save() {
         <label>API 路径前缀<input v-model.trim="prefix" required placeholder="/api" /></label>
         <label class="net-check"><input v-model="strip" type="checkbox" />转发时去掉前缀</label>
       </div>
+      <label v-if="files && !strip">改写前缀（可选）
+        <input v-model.trim="replacement" placeholder="例如 /v1，留空保留原路径" spellcheck="false" />
+      </label>
       <div class="net-grid">
         <label>回源服务
           <select v-model="serviceId">
             <option value="">＋ 用上游地址新建</option>
-            <option v-for="s in services" :key="s.id" :value="s.id">{{ s.id }} · {{ s.protocol.toUpperCase() }}</option>
+            <option v-for="s in services" :key="s.id" :value="s.id">{{ s.id }} · {{ s.protocol.toUpperCase() }}{{ s.note ? ' · ' + s.note : '' }}</option>
           </select>
         </label>
         <label v-if="!serviceId">上游地址<input v-model.trim="origin" type="url" required spellcheck="false" placeholder="http://orders:8080" /></label>
+        <div v-if="selectedService" class="net-note site-note">{{ selectedService.note || '暂无服务备注' }}</div>
       </div>
+      <label v-if="!serviceId" class="net-check"><input v-model="llm" type="checkbox" />为新服务启用 LLM 推理统计</label>
     </template>
+    <label>备注（可选，最多 512 字符）
+      <input v-model="note" :placeholder="proxy && !serviceId ? '用于新增路由和新服务' : '仅用于新增路由'" />
+    </label>
     <div v-if="plan.config" class="site-summary" aria-live="polite">
       <b>{{ listenerId ? '复用监听' : '新增监听' }}{{ proxy ? (serviceId ? ' · 复用服务' : ' · 新增服务') : '' }} · 新增 {{ additions.length }} 条路由</b>
       <div v-if="entrance">
@@ -214,8 +234,9 @@ function save() {
       <div v-for="r in additions" :key="r.id">
         <code>{{ r.pathPrefix }}</code>
         <ArrowRight :size="13" aria-hidden="true"/>
-        <span>{{ r.action === 'static' ? 'sites/' + r.mount : r.serviceId }}{{ r.stripPrefix ? ' · 去前缀' : '' }}{{ r.spa ? ' · SPA' : '' }}</span>
+        <span>{{ r.action === 'static' ? 'sites/' + r.mount : r.serviceId }}{{ r.stripPrefix ? ' · 去前缀' : r.rewritePrefix ? ' · 改写至 ' + r.rewritePrefix : '' }}{{ r.spa ? ' · SPA' : '' }}</span>
       </div>
+      <p v-if="kind === 'mixed'" class="site-example">{{ exampleRewrite(prefix, strip ? 'strip' : replacement ? 'replace' : 'keep', replacement) }}</p>
     </div>
     <div v-else-if="submitted" class="net-error" role="alert">{{ plan.error }}</div>
     <div v-else class="net-note">填好后可预览将新增的路由。保存草案后仍需发布才能生效。</div>
@@ -227,6 +248,8 @@ function save() {
 </template>
 
 <style scoped>
+.site-note { align-self: end; max-height: 58px; overflow: auto; overflow-wrap: anywhere; }
+.site-example { margin: 9px 0 0; font-size: 12px; overflow-wrap: anywhere; color: var(--net-muted); }
 .site-kinds, .site-socket {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

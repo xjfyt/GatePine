@@ -58,6 +58,7 @@ function save() {
         <input v-model="value.certificateIds" type="checkbox" :value="cert.id">{{ cert.id }}
       </label>
     </div>
+    <p v-if="value.protocol === 'tcp'" class="net-note">适用于 SSH、数据库等通用 TCP 流量。在路由中绑定 TCP 上游服务。</p>
     <p v-if="value.protocol === 'tls'" class="net-note">通过 SNI 选择 TCP 服务，由后端终止 TLS。无法读取路径或修改请求头。</p>
     <p v-if="linked.length" class="net-note">关联 {{ linked.length }} 条路由，修改将同步影响 {{ linked.map(r => r.id).join('、') }}。</p>
     <div v-if="error" role="alert" class="net-error">{{ error }}</div>

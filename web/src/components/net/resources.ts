@@ -61,6 +61,40 @@ export function validSite(host: string) {
   return !name.includes('_') && validHost(name) && (name === host || !validAddress(name))
 }
 
+export function checkNote(note: string) {
+  if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(note)) return '备注请使用单行文字，不含控制字符。'
+  if ([...note].length > 512) return '备注最多可填写 512 个字符。'
+  return ''
+}
+
+export function parseIpList(input: string) {
+  return input.split(/[\s,，;；、]+/u).filter(Boolean)
+}
+
+function validIpRule(value: string) {
+  const [host = '', bits, ...other] = value.split('/')
+  if (other.length || !validAddress(host)) return false
+  if (bits === undefined) return true
+  if (!/^(0|[1-9]\d{0,2})$/.test(bits)) return false
+  if (!host.includes(':')) return Number(bits) <= 32
+  // The gateway canonicalizes IPv4-mapped IPv6 peers to IPv4.
+  const mapped = new URL('http://[' + host + ']').hostname.startsWith('[::ffff:')
+  return Number(bits) <= 128 && (!mapped || Number(bits) >= 96)
+}
+
+function checkIpList(entries: string[], label: string) {
+  if (entries.length > 256) return label + '最多支持 256 个 IP 或 CIDR 网段。'
+  const index = entries.findIndex(entry => !validIpRule(entry))
+  return index === -1 ? '' : label + '第 ' + (index+1) + ' 项无效，请填写 IPv4、IPv6 或 CIDR 网段。'
+}
+
+export function routeBehavior(r: Route) {
+  if (r.action === 'redirect') return '重定向 ' + (r.redirectCode || 307)
+  const type = r.action === 'static' ? '静态目录' : '代理'
+  const rewrite = r.rewritePrefix ? '改写至 ' + r.rewritePrefix : r.stripPrefix ? '去前缀' : ''
+  return [type, rewrite, r.spa ? 'SPA' : ''].filter(Boolean).join(' · ')
+}
+
 export function checkId(id: string, items: { id: string }[], original?: string) {
   if (id === '.' || id === '..' || !/^[a-zA-Z0-9._-]{1,64}$/.test(id)) return '标识限 1–64 位，可使用英文、数字、点、下划线和连字符。'
   if (id !== original && items.some(x => x.id === id)) return '标识已被占用，请更换。'
@@ -92,8 +126,10 @@ export function checkListener(value: Listener, config: Config, original?: string
 }
 
 export function checkService(value: Service, config: Config, original?: string) {
-  const error = checkId(value.id, config.services, original)
+  const error = checkId(value.id, config.services, original) || checkNote(value.note || '') ||
+    checkIpList(value.allowIps ?? [], '白名单') || checkIpList(value.denyIps ?? [], '黑名单')
   if (error) return error
+  if (value.llm && !['http','https','h2c'].includes(value.protocol)) return '推理统计仅适用于 HTTP、HTTPS 和 H2C 服务。'
   if (!value.endpoints.length) return '请添加至少一个上游节点。'
   if (value.endpoints.length > 256) return '每个服务至多包含 256 个节点。'
   const unique = new Set<string>()

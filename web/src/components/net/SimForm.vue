@@ -7,6 +7,7 @@ import { readPairs, writePairs } from './pairs'
 interface Simulation {
   routeId: string
   action: string
+  redirectCode?: number
   target: string
   path: string
   reasons: string[]
@@ -28,6 +29,9 @@ const protocol = computed(() => config.value.listeners.find(l => l.id === input.
 const http = computed(() => ['http', 'https'].includes(protocol.value || ''))
 const tls = computed(() => protocol.value === 'tls')
 const result = ref<Simulation>()
+const rule = computed(() => config.value.routes.find(r => r.id === result.value?.routeId))
+const service = computed(() => config.value.services.find(s => s.id === rule.value?.serviceId))
+const actionName: Record<string,string> = {proxy:'反向代理', static:'静态文件', redirect:'重定向'}
 const error = ref('')
 const busy = ref(false)
 
@@ -108,9 +112,12 @@ async function simulate() {
     <section v-if="result" class="sim-result" aria-live="polite">
       <strong>{{ result.routeId ? '匹配路由 ' + result.routeId : '未匹配到路由' }}</strong>
       <dl v-if="result.routeId">
-        <dt>动作</dt><dd>{{ result.action }}</dd>
+        <template v-if="rule?.note"><dt>路由备注</dt><dd>{{ rule.note }}</dd></template>
+        <dt>动作</dt><dd>{{ actionName[result.action] || result.action }}</dd>
+        <template v-if="result.action === 'redirect'"><dt>状态码</dt><dd>{{ result.redirectCode || rule?.redirectCode || 307 }}</dd></template>
         <dt>目标</dt><dd>{{ result.target }}</dd>
-        <template v-if="http && result.path"><dt>最终路径</dt><dd>{{ result.path }}</dd></template>
+        <template v-if="service?.note"><dt>服务备注</dt><dd>{{ service.note }}</dd></template>
+        <template v-if="http && result.path && result.action !== 'redirect'"><dt>最终路径</dt><dd>{{ result.path }}</dd></template>
       </dl>
       <ol v-if="result.reasons?.length">
         <li v-for="(reason, i) in result.reasons" :key="i">{{ reason }}</li>
