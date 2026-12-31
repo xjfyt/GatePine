@@ -123,6 +123,7 @@ pub struct Client {
     tls: Arc<ClientConfig>,
     tls_h1: Arc<ClientConfig>,
     idle_limit: usize,
+    burst: Option<Arc<tokio::sync::Semaphore>>,
     pools: Arc<Mutex<Registry>>,
     sweeper: Once,
 }
@@ -176,18 +177,23 @@ impl Client {
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let mut tls_h1 = tls.clone();
         tls_h1.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let idle_limit = std::env::var("GATEPINE_POOL_IDLE")
+        let configured = std::env::var("GATEPINE_POOL_IDLE")
             .ok()
             .map(|s| s.parse::<usize>())
             .transpose()
-            .context("GATEPINE_POOL_IDLE 应为 1 至 256 的整数")?
-            .unwrap_or(32);
+            .context("GATEPINE_POOL_IDLE 应为 1 至 256 的整数")?;
+        let idle_limit = configured.unwrap_or(32);
         ensure!(
             (1..=256).contains(&idle_limit),
             "GATEPINE_POOL_IDLE 超出 1 至 256 的范围"
         );
         Ok(Self {
             idle_limit,
+            // Explicit settings remain hard ceilings. Only plain HTTP/1
+            // shares the default reserve across all workers and upstreams.
+            burst: configured
+                .is_none()
+                .then(|| Arc::new(tokio::sync::Semaphore::new(256))),
             resolver,
             tls: Arc::new(tls),
             tls_h1: Arc::new(tls_h1),
@@ -385,6 +391,7 @@ impl Client {
                 target,
                 host,
                 self.idle_limit,
+                self.burst.clone(),
             ))));
         }
         let uri = Uri::builder()

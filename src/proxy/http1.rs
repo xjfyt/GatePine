@@ -22,7 +22,10 @@ use std::{
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
-use tokio::net::TcpStream;
+use tokio::{
+    net::TcpStream,
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tower::Service;
 
@@ -45,12 +48,22 @@ impl Socket {
     }
 }
 
+// A burst permit belongs only to an idle entry, never to a request or
+// socket in use. Checkout, expiration and eviction all return it by drop.
+struct Idle {
+    since: Instant,
+    socket: Socket,
+    burst: Option<OwnedSemaphorePermit>,
+}
+const MAX_BURST_PER_POOL: usize = 32;
+
 pub(super) struct Pool {
     connector: HttpConnector<Resolver>,
     target: Uri,
     host: HeaderValue,
     limit: usize,
-    idle: Mutex<Vec<(Instant, Socket)>>,
+    burst: Option<Arc<Semaphore>>,
+    idle: Mutex<Vec<Idle>>,
 }
 
 impl Pool {
@@ -59,28 +72,36 @@ impl Pool {
         target: Uri,
         host: HeaderValue,
         limit: usize,
+        burst: Option<Arc<Semaphore>>,
     ) -> Self {
         Self {
             connector,
             target,
             host,
             limit,
+            burst,
             idle: Mutex::default(),
         }
     }
 
-    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<(Instant, Socket)>> {
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<Idle>> {
         self.idle.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     pub(super) fn sweep(&self, now: Instant) {
-        self.idle()
-            .retain_mut(|(since, socket)| now.duration_since(*since) < IDLE && socket.available());
+        let mut idle = self.idle();
+        idle.retain_mut(|entry| now.duration_since(entry.since) < IDLE && entry.socket.available());
+        // Removal of an older entry can promote a borrowed slot to the base set.
+        for entry in idle.iter_mut().take(self.limit) {
+            entry.burst = None;
+        }
     }
 
     fn checkout(&self) -> Option<Socket> {
         loop {
-            let (since, mut socket) = self.idle().pop()?;
+            let Idle {
+                since, mut socket, ..
+            } = self.idle().pop()?;
             if since.elapsed() < IDLE && socket.available() {
                 return Some(socket);
             }
@@ -90,9 +111,23 @@ impl Pool {
     fn recycle(&self, mut socket: Socket) {
         if socket.available() {
             let mut idle = self.idle();
-            if idle.len() < self.limit {
-                idle.push((Instant::now(), socket));
-            }
+            let burst = if idle.len() < self.limit {
+                None
+            } else {
+                let Some(budget) = &self.burst else { return };
+                if idle.len() >= self.limit + MAX_BURST_PER_POOL {
+                    return;
+                }
+                let Ok(permit) = budget.clone().try_acquire_owned() else {
+                    return;
+                };
+                Some(permit)
+            };
+            idle.push(Idle {
+                since: Instant::now(),
+                socket,
+                burst,
+            });
         }
     }
 
@@ -262,6 +297,72 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
+    async fn burst_slots_are_shared_and_returned_on_checkout_expiry_and_drop() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let budget = Arc::new(Semaphore::new(1));
+        let pool = || {
+            Pool::new(
+                HttpConnector::new_with_resolver(Resolver::default()),
+                format!("http://{}/", origin.local_addr().unwrap())
+                    .parse()
+                    .unwrap(),
+                HeaderValue::from_static("origin.test"),
+                1,
+                Some(budget.clone()),
+            )
+        };
+        let (a, b) = (pool(), pool());
+        let mut peers = Vec::new();
+        for p in [&a, &a, &b, &b] {
+            let socket = p.connect().await.unwrap();
+            peers.push(origin.accept().await.unwrap().0);
+            p.recycle(socket);
+        }
+        assert_eq!((a.idle().len(), b.idle().len()), (2, 1));
+        assert_eq!(budget.available_permits(), 0);
+        let socket = a.checkout().unwrap();
+        assert_eq!(budget.available_permits(), 1);
+        a.recycle(socket);
+        assert_eq!(budget.available_permits(), 0);
+        let now = Instant::now();
+        a.idle()[0].since = now - IDLE;
+        a.sweep(now);
+        assert_eq!(a.idle().len(), 1);
+        assert_eq!(budget.available_permits(), 1);
+        let socket = b.connect().await.unwrap();
+        peers.push(origin.accept().await.unwrap().0);
+        b.recycle(socket);
+        assert_eq!(budget.available_permits(), 0);
+        drop(b);
+        assert_eq!(budget.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn burst_is_limited_even_with_spare_global_capacity() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let budget = Arc::new(Semaphore::new(256));
+        let pool = Pool::new(
+            HttpConnector::new_with_resolver(Resolver::default()),
+            format!("http://{}/", origin.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            HeaderValue::from_static("origin.test"),
+            32,
+            Some(budget.clone()),
+        );
+        let mut peers = Vec::new();
+        for _ in 0..66 {
+            let socket = pool.connect().await.unwrap();
+            peers.push(origin.accept().await.unwrap().0);
+            pool.recycle(socket);
+        }
+        assert_eq!(pool.idle().len(), 64);
+        assert_eq!(budget.available_permits(), 224);
+        pool.sweep(Instant::now() + IDLE);
+        assert_eq!(budget.available_permits(), 256);
+    }
+
+    #[tokio::test]
     async fn pool_enforces_idle_limit_and_expires_without_further_traffic() {
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = format!("http://{}/", origin.local_addr().unwrap())
@@ -272,6 +373,7 @@ mod tests {
             target,
             HeaderValue::from_static("origin.test"),
             1,
+            None,
         );
         let a = pool.connect().await.unwrap();
         let b = pool.connect().await.unwrap();
