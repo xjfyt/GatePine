@@ -31,6 +31,7 @@ jobs:
         run: |
           npm run docs:check:strict
           docker compose config --quiet
+          docker compose -f compose.yaml -f deploy/compose.stream-memory.yaml config --quiet
       - name: Type check and build the embedded console
         working-directory: web
         run: |

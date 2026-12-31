@@ -1,0 +1,6 @@
+# Optional overlay for this project's Debian/glibc gateway image only.
+# Recheck normal proxy and streaming latency before adopting it.
+services:
+  gatepine:
+    environment:
+      GLIBC_TUNABLES: "glibc.malloc.mmap_threshold=65536"

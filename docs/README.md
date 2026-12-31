@@ -40,6 +40,7 @@
 | 05 | [Prometheus 指标与排查](./05-maintenance/13-prometheus.md) | 服务保护、节点、插件和采集上限 |
 | 05 | [同址多站探活](./05-maintenance/14-health-switch.md) | 主机名、证书名和 HTTP/2 独立检查 |
 | 05 | [选点微基准](./05-maintenance/15-affinity-bench.md) | 对比轮询、节点保持和故障重试 |
+| 05 | [长流内存与分配设置](./05-maintenance/16-stream-memory.md) | 核对排空和驻留内存，独立启用或撤销容器覆盖 |
 | 06 | [容器部署](./06-build/01-docker.md) | 构建镜像、容器网络与数据卷 |
 | 06 | [容器插件示例](./06-build/02-plugins.md) | 独立构建、套接字权限、切换与回退 |
 | 07 | [设计借鉴](./07-inspired/00-overview.md) | 外部资料、技术取舍与适用范围 |
