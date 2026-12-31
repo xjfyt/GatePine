@@ -60,19 +60,33 @@ async function api(resource,body,token) {
   return response.json()
 }
 const button=(page,name)=>page.getByRole('button',{name,exact:true})
+async function downloadHours(page,hours) {
+  const [file]=await Promise.all([page.waitForEvent('download'),button(page,'导出 CSV').click()])
+  assert.equal(file.suggestedFilename(),'gatepine-hourly-20270101T060000Z-'+hours+'h.csv')
+  const chunks=[]
+  for await (const chunk of await file.createReadStream()) chunks.push(chunk)
+  await file.delete()
+  const csv=Buffer.concat(chunks).toString('utf8')
+  assert.doesNotMatch(csv,/private|localhost|route|instance|host|username/i)
+  const [header,...rows]=csv.trimEnd().split('\r\n')
+  assert.equal(header,'timeUtc,currentHour,state,observedMinutes,completeMinutes,requests,errors,bytesIn,bytesOut,httpSamples,httpAvgMs,httpP95Ms,httpP99Ms')
+  assert.equal(rows.length,hours)
+  assert.ok(rows.every(row=>row.split(',').length===13))
+  return rows
+}
 async function login(page,user) {
   await page.locator('input[name=username]').fill(user.username)
   await page.locator('input[name=password]').fill(user.password)
   await page.locator('form button[type=submit]').click()
   await page.getByRole('region',{name:'运行指标',exact:true}).waitFor()
 }
-function fixture(hours,mode) {
+function fixture(hours,mode,retentionHours) {
   const end=Date.UTC(2027,0,1,6)
   return {
-    enabled:true,retentionHours:744,status:mode==='degraded'?'degraded':'ready',
-    updatedAt:new Date(end+28*60000).toISOString(),
+    enabled:true,retentionHours,status:mode==='degraded'?'degraded':mode==='starting'?'starting':'ready',instance:'private',
+    updatedAt:mode==='starting'?null:new Date(end+28*60000).toISOString(),
     writeFailures:mode==='degraded'?5:0,droppedMinutes:0,clockSkews:0,
-    series:Array.from({length:hours},(_,i)=>{
+    series:Array.from({length:mode==='starting'?0:hours},(_,i)=>{
       const age=hours-1-i
       const time=new Date(end-age*3600000).toISOString()
       if (mode==='empty' || [2,3,4,16].includes(age))
@@ -81,7 +95,7 @@ function fixture(hours,mode) {
       const samples=mode==='tcp'?0:requests
       const summary={
         requests,errors:age===5?0:age===1?1547:24,bytesIn:requests*420,bytesOut:requests*4310,
-        httpSamples:samples,httpAvgMs:samples?4:null,
+        httpSamples:samples,httpAvgMs:samples?4:null,route:'private',
         httpP95Ms:samples?age%20+8:null,httpP99Ms:samples?age%20+18:null,
       }
       return {time,state:age?'complete':'partial',observedMinutes:age?60:26,completeMinutes:age?60:24,summary}
@@ -159,6 +173,8 @@ try {
   }
   const inactive=await open()
   assert.equal(await button(inactive,'小时历史').count(),0)
+  assert.equal(await button(inactive,'时段对比').count(),0)
+  assert.equal(await button(inactive,'导出 CSV').count(),0)
   assert.equal(requests,0)
   await inactive.close()
   await stop()
@@ -172,12 +188,17 @@ try {
   const slider=history.getByRole('slider')
   const range=history.getByLabel('历史时间范围')
   const refresh=()=>tab('刷新历史').click()
+  const compare=()=>tab('时段对比').click()
+  const comparison=history.getByRole('region',{name:'时段对比'})
+  const download=tab('导出 CSV')
   const width=async (label,viewport)=>{
     await page.setViewportSize(viewport)
     await page.evaluate(()=>window.scrollTo(0,0))
     for (const scope of [page.locator('html'),history,history.locator('.trend')]) {
       assert.ok(await scope.evaluate(el=>el.scrollWidth<=el.clientWidth+1),label+' overflow')
     }
+    assert.ok(await history.locator('.controls button,.comparison,th,td').evaluateAll(items=>
+      items.every(el=>el.scrollWidth<=el.clientWidth+1)),label+' controls or comparison overflow')
     assert.ok(await history.locator('.plot .tick').evaluateAll(labels =>
       labels.length>1 && labels.every(el=>el.offsetHeight<parseFloat(getComputedStyle(el).lineHeight)*2.2)),
       label+' hour labels should stay on two lines')
@@ -196,25 +217,43 @@ try {
   assert.equal(await range.inputValue(),'24')
   assert.equal(await history.locator('.cards b').first().textContent(),'0')
   assert.equal(requests,1)
-  let mode='normal',release
+  let mode='normal',release,retention=744
   await page.route('**/admin/v1/metrics/hourly?*',async route=>{
     const hours=Number(new URL(route.request().url()).searchParams.get('hours'))
     const response=mode
     if(response==='fail') return route.fulfill({status:503,json:{error:'unavailable'}})
     if(response==='delayed' || response==='expired') await new Promise(done=>{ release=done })
     if(response==='expired') return route.fulfill({status:401,json:{error:'expired'}})
-    return route.fulfill({json:fixture(hours,response)})
+    return route.fulfill({json:fixture(hours,response,retention)})
   })
   await refresh()
   await history.getByText('2027-01-01 06:00 UTC').waitFor()
   await history.getByText('最后快照 2027-01-01 06:28 UTC').waitFor()
-  assert.match(await slider.getAttribute('aria-valuetext'),/观察 26 分钟，完整 24 分钟/)
+  assert.match(await slider.getAttribute('aria-valuetext'),/当前小时.*观察 26 分钟，完整 24 分钟/)
   assert.equal(await history.locator('.plot svg path[stroke]').count(),6)
   const maxTick=()=>history.locator('.plot .rule span').first().textContent()
   assert.equal(await maxTick(),'16,000')
   await width('desktop',screen)
   await width('mobile',{width:375,height:810})
   await width('compact',{width:320,height:740})
+  const beforeComparison=requests
+  const selectedRequests=await history.locator('.cards b').first().textContent()
+  await Promise.all([page.waitForResponse(r=>request(r.url()) && r.url().endsWith('hours=49')),compare()])
+  await comparison.getByText('可比 20 / 24 组').waitFor()
+  assert.equal(await slider.getAttribute('aria-valuemax'),'24')
+  assert.equal(await history.locator('.cards b').first().textContent(),selectedRequests)
+  assert.equal(await comparison.locator('tbody tr').count(),4)
+  await width('comparison',screen)
+  await width('compact-comparison',{width:320,height:740})
+  const csv=await downloadHours(page,24)
+  assert.match(csv[0],/^2026-12-31T07:00:00Z,0,complete,60,60,/)
+  assert.equal(csv.at(-4),'2027-01-01T03:00:00Z,0,missing,0,0,,,,,,,,')
+  assert.match(csv.at(-1),/^2027-01-01T06:00:00Z,1,partial,26,24,/)
+  await compare()
+  await compare()
+  await comparison.getByText('可比 20 / 24 组').waitFor()
+  await compare()
+  assert.equal(requests,beforeComparison+1)
   const beforeSelection=requests
   await tab('只看错误').click()
   assert.equal(await tab('只看错误').getAttribute('aria-pressed'),'true')
@@ -251,12 +290,29 @@ try {
   mode='fail'
   await refresh()
   await history.getByRole('alert').filter({hasText:'仍显示上次查询的快照'}).waitFor()
+  assert.ok(await download.isDisabled())
   await range.selectOption('168')
   await history.getByRole('alert').filter({hasText:'查询失败。请刷新历史'}).waitFor()
   assert.equal(await slider.count(),0)
+  mode='starting'
+  await refresh()
+  await history.getByText('正在加载本机历史').waitFor()
+  const beforeStarting=requests
+  await compare()
+  await comparison.getByText('尚无可供对比的小时快照。').waitFor()
+  assert.ok(await download.isDisabled())
+  await compare()
+  assert.equal(requests,beforeStarting)
   mode='empty'
   await refresh()
   await history.getByText('暂无已保存的小时记录').waitFor()
+  const beforeEmpty=requests
+  await compare()
+  await comparison.getByText('没有双方均完整的小时，暂无法比较。').waitFor()
+  assert.equal(await comparison.getByRole('table').count(),0)
+  assert.equal((await downloadHours(page,168)).at(-1),'2027-01-01T06:00:00Z,1,missing,0,0,,,,,,,,')
+  await compare()
+  assert.equal(requests,beforeEmpty)
   mode='tcp'
   await refresh()
   await tab('HTTP 延迟').click()
@@ -265,6 +321,7 @@ try {
   const oldPage=page.waitForResponse(r=>request(r.url()) && r.url().endsWith('hours=168'))
   await refresh()
   for(let i=0;!release;i++) { assert.ok(i<100,'missing delayed request'); await sleep(20) }
+  assert.ok(await download.isDisabled())
   mode='normal'
   await range.selectOption('744')
   await page.locator('[role=slider][aria-valuemax="744"]').waitFor()
@@ -287,6 +344,15 @@ try {
   await tab('小时历史').click()
   for(let i=0;!release;i++) { assert.ok(i<100,'missing stale request'); await sleep(20) }
   await tab('退出登录').click()
+  // Simulate a shorter archive for the next login. Retention includes the
+  // open hour, so 48 rows cannot cover two full days.
+  retention=48
+  await page.route('**/admin/v1/metrics',async route=>{
+    const response=await route.fetch()
+    const json=await response.json()
+    json.hourly.retentionHours=retention
+    await route.fulfill({response,json})
+  })
   await login(page,viewer)
   assert.equal(requests,before+1)
   assert.equal(await history.count(),0)
@@ -298,10 +364,17 @@ try {
   await page.waitForLoadState('networkidle')
   assert.equal(await slider.getAttribute('aria-valuemax'),'24')
   assert.equal(await history.getByRole('alert').count(),0)
+  const beforeShort=requests
+  await compare()
+  await comparison.getByText(/当前保留 48 小时.*49 小时/).waitFor()
+  assert.equal(await comparison.getByRole('table').count(),0)
+  await downloadHours(page,24)
+  assert.equal(requests,beforeShort)
   await tab('实时概览').click()
+  await page.unroute('**/admin/v1/metrics')
   await sampleDashboard(page)
   assert.deepEqual(errors,[])
-  console.log('PASS  hourly opt-in and graceful restart, UTC gaps, single-series scale, stale queries, dashboard links, viewer and mobile layout')
+  console.log('PASS  hourly opt-in and graceful restart, UTC gaps, paired days, scoped CSV, single-series scale, stale queries, dashboard links, viewer and mobile layout')
 } finally {
   await browser?.close()
   await stop()

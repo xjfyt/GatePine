@@ -1,18 +1,44 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { CalendarDays, CircleAlert, Clock3, RefreshCw } from 'lucide-vue-next'
+import { computed, onBeforeUnmount, ref, shallowRef, useId, watch } from 'vue'
+import { CalendarDays, CircleAlert, Clock3, Columns2, Download, RefreshCw } from 'lucide-vue-next'
 import type { Context, HourlyStatus } from '../../types'
 import { bytes, count, percent } from './display'
-import { checked, summarize, utc, windows, type HourlyReport } from './Hourly'
+import { checked, hourlyCsv, queryHours, summarize, utc, windows, type HourlyReport } from './Hourly'
 import HourlyChart from './HourlyChart.vue'
+import HourlyCompare from './HourlyCompare.vue'
 
 const props = defineProps<{api:Context['api'];status:HourlyStatus}>()
 const ranges = computed(() => windows(props.status.retentionHours))
 const hours = ref(ranges.value[0])
 const report = shallowRef<HourlyReport>()
 const pending = ref(false), failed = ref(false)
+const compare = ref(false), compareId = useId()
+const requested = computed(() => queryHours(hours.value,props.status.retentionHours,compare.value))
 const info = computed(() => report.value ?? props.status)
-const totals = computed(() => summarize(report.value?.series ?? []))
+// A comparison can read a wider snapshot. Do not add its older rows to
+// the selected window, the chart or the local download.
+const rows = computed(() => report.value?.series.slice(-hours.value) ?? [])
+const totals = computed(() => summarize(rows.value))
+const exportError = ref(false)
+const downloadable = computed(() => rows.value.length>0 && !pending.value && !failed.value)
+function download() {
+  if (!downloadable.value) return
+  exportError.value = false
+  try {
+    const {filename,csv} = hourlyCsv(rows.value)
+    const link = document.createElement('a')
+    const url = URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}))
+    try {
+      link.href = url
+      link.download = filename
+      link.click()
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(url),1000)
+    }
+  } catch {
+    exportError.value = true
+  }
+}
 const cards = computed(() => {
   const t = totals.value
   return [
@@ -24,16 +50,23 @@ const cards = computed(() => {
 })
 let serial = 0
 let loadedHours = 0
+function toggleComparison() {
+  compare.value = !compare.value
+  const available = report.value?.series.length
+  if (compare.value && available && available < requested.value) void refresh()
+}
 async function refresh() {
   const id = ++serial
   const range = hours.value
+  const size = requested.value
   if (loadedHours !== range) report.value = undefined
   pending.value = true
   failed.value = false
+  exportError.value = false
   try {
-    const data = await props.api<HourlyReport>('/metrics/hourly?hours=' + range)
+    const data = await props.api<HourlyReport>('/metrics/hourly?hours=' + size)
     if (id !== serial) return
-    if (!checked(data,props.status.retentionHours,range)) throw new Error()
+    if (!checked(data,props.status.retentionHours,size)) throw new Error()
     loadedHours = range
     report.value = data
   } catch {
@@ -63,7 +96,17 @@ onBeforeUnmount(() => { serial++ })
         <button class="btn" :disabled="pending" title="读取最新快照，不触发写入" @click="refresh">
           <RefreshCw :size="15" :class="{'gp-spin':pending}"/>刷新历史
         </button>
+        <button class="btn" :aria-expanded="compare" :aria-controls="compare ? compareId : undefined"
+                :disabled="!compare && (pending || failed)" title="比较最近两个已结束的 24 小时窗口" @click="toggleComparison">
+          <Columns2 :size="15"/>时段对比
+        </button>
+        <button class="btn" :disabled="!downloadable" title="下载所选范围的全部小时汇总列" @click="download">
+          <Download :size="15"/>导出 CSV
+        </button>
       </div>
+    </div>
+    <div v-if="exportError" role="alert" class="warning">
+      <CircleAlert :size="15"/>无法导出 CSV。请检查计数是否超出浏览器的精确整数范围，以及浏览器是否允许下载。
     </div>
     <div v-if="failed" role="alert" class="warning">
       <CircleAlert :size="15"/>查询失败。{{ report ? '仍显示上次查询的快照。' : '' }}请刷新历史。
@@ -76,6 +119,8 @@ onBeforeUnmount(() => { serial++ })
     </div>
     <div v-if="pending && !report" class="panel placeholder" role="status">正在读取小时记录…</div>
     <template v-else-if="report">
+      <HourlyCompare v-if="compare && !failed" :id="compareId" :rows="report.series"
+                     :retention="status.retentionHours" :pending="pending" />
       <div v-if="!totals.observed" class="panel placeholder" role="status">
         <Clock3 :size="22"/><b>{{ report.status==='starting' ? '正在加载本机历史' : '暂无已保存的小时记录' }}</b>
         <span>{{ report.status==='degraded' ? '历史数据暂不可用，实时概览仍可查看。' : '首个分钟结束后将尝试写入，当前没有可用的小时样本。' }}</span>
@@ -86,7 +131,7 @@ onBeforeUnmount(() => { serial++ })
             <span>{{ name }}</span><b>{{ value }}</b><small>{{ hint }}</small>
           </div>
         </div>
-        <HourlyChart :key="hours" :rows="report.series" :totals="totals" />
+        <HourlyChart :key="hours" :rows="rows" :totals="totals" />
       </template>
       <footer>
         <span>按 UTC 整点汇总。缺口不计入合计，部分小时只计已观察时段。</span>
@@ -103,6 +148,7 @@ onBeforeUnmount(() => { serial++ })
 .controls div { margin-left:auto; gap:8px }
 .controls select { width:auto; font-size:13px }
 .controls button { padding:0 10px }
+.controls button[aria-expanded=true] { color:var(--blue); border-color:#bdd3ff; background:var(--soft) }
 .warning { border-radius:10px; border:1px solid #efd7ad; padding:12px; color:#855011; background:#fffaef; flex-wrap:nowrap }
 .cards { display:grid; gap:12px; grid-template-columns:repeat(4,minmax(0,1fr)) }
 .cards > div { display:grid; padding:15px 18px; gap:4px; overflow-wrap:anywhere }
@@ -116,8 +162,8 @@ footer { justify-content:space-between; gap:6px }
   .cards > div { padding:12px }
 }
 @container overview (max-width:550px) {
-  .controls div { flex:0 0 100% }
-  .controls select { flex:1 }
+  .controls div { flex:0 0 100%; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) }
+  .controls select,.controls button { width:100%; padding-inline:6px }
 }
 @container overview (max-width:400px) {
   .cards b { font-size:16px }

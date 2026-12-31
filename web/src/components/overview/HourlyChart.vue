@@ -37,8 +37,9 @@ const legend = computed(() => kinds[kind.value].map(([field,name,color]) => ({
 const stamp = computed(() => utc(current.value.time) + ' UTC')
 const detail = computed(() => {
   const row = current.value
-  if (!row.summary) return '缺口 · 该小时没有观察数据'
-  const text = coverage[row.state] + ' · 观察 ' + row.observedMinutes + ' 分钟，完整 ' + row.completeMinutes + ' 分钟'
+  const prefix = selected.value===last.value ? '当前小时 · ' : ''
+  if (!row.summary) return prefix+'缺口 · 该小时没有观察数据'
+  const text = prefix+coverage[row.state] + ' · 观察 ' + row.observedMinutes + ' 分钟，完整 ' + row.completeMinutes + ' 分钟'
   if (kind.value !== 'HTTP 延迟') return text
   const {httpSamples,httpAvgMs} = row.summary
   return text+(httpSamples ? ' · HTTP '+count(httpSamples)+' 次，平均 '+sessionDuration(httpAvgMs!,httpSamples) : ' · 无 HTTP 样本')

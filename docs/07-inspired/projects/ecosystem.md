@@ -67,3 +67,9 @@ GatePine 已有[命名策略和路由引用](./higress.md)、服务并发保护�
 [MCP 标准输入与输出传输](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)允许宿主启动本机子进程。[工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)区分工具结果和协议错误。GatePine 采用[独立只读连接器](../../10-developer-api/08-mcp.md)，仅提供四种固定汇总。用户要追查某个服务或请求时，仍由有相应权限的操作者去管理台查询。
 
 工具无法指定目标、拼接请求或转发正文。每次实际查询都向既有管理端出示专用密钥，撤销后下一次查询失效。汇总过滤只影响工具输出，密钥本身具有完整的指标读取权限，因此只交给受信任的客户端。未使用连接器时不会为此启动进程、暴露端口或增加请求转发工作量。
+
+## 六、排查流量变化
+
+[Grafana 的面板检查器](https://grafana.com/docs/grafana/latest/visualizations/panels-visualizations/panel-inspector/)支持导出 CSV。[Datadog 的时移函数](https://docs.datadoghq.com/dashboards/functions/timeshift/)可以对照不同时间的指标。GatePine 的[小时历史](../../05-maintenance/12-hourly.md)按 UTC 核对相邻两个完整的 24 小时窗口。两边都完整的小时才计入差值，缺失或中断时保留可比的组数。这样重启、缺样不会伪装成流量下降。
+
+CSV 由浏览器按当前时段生成，不增加后台导出任务，也不带访问日志或密钥。归档关闭时不新建历史库。两个窗口至少需要保留 49 小时，包含当前尚未结束的小时。

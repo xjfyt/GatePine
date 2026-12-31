@@ -2,11 +2,11 @@
 
 > **对应代码**
 > - `web/src/Overview.vue`、`web/src/components/overview/dashboard.ts` — 实时指标与详情入口
-> - `web/src/components/overview/HourlyPanel.vue`、`web/src/components/overview/HourlyChart.vue` — 快照时间与小时趋势
+> - `web/src/components/overview/HourlyPanel.vue`、`web/src/components/overview/HourlyChart.vue`、`web/src/components/overview/HourlyCompare.vue` — 快照、趋势、时段对比与导出
 > - `scripts/hourly-console-smoke.mjs` — 隔离启动、只读账号与窄屏复核
 >
 > **维护提示** — 实时采样、日志窗口、插件计数、小时汇总或键盘交互变化时核对
-> **最后验证** — 2027-01-01，macOS ARM64 嵌入版 Chromium 验证只读跳转、小时缺样、单系列刻度与 320 像素宽布局。复核步骤见第三节
+> **最后验证** — 2027-01-01，macOS ARM64 嵌入版 Chromium 验证只读跳转、小时缺样、双时段对比、CSV 下载、单系列刻度与 320 像素宽布局。复核步骤见第三节
 
 ## 一、从实时概览进入明细
 
@@ -30,6 +30,8 @@
 1. 选择「请求量」，在图例中点击「错误」。纵轴按各小时错误数重新计算，低频错误也能单独对照。点击「对比」恢复两条曲线。上方总量仍按所选时间范围内的全部已观察数据计算。
 2. 点击或滑过图表查看该小时起点、观察分钟和完整分钟。也可聚焦图表后用方向键逐小时移动，`PageUp` 前进 24 小时，`PageDown` 后退 24 小时，`Home` 和 `End` 跳至首尾。
 3. 切到「流量」可单看入站或出站，切到「HTTP 延迟」可单看 P95 或 P99。切换指标或查询范围会恢复双线对比。相同范围刷新时，仍在窗口内的已选小时和序列保留。
+
+页首「时段对比」用于比较前后两个已结束的 24 小时窗口，保留期至少为 49 小时。图例「对比」用于恢复同一窗口的两条曲线。「导出 CSV」只下载所选时间范围的小时记录，不随对比方式改变。列名及缺样约定见[本机小时统计](../05-maintenance/12-hourly.md)。
 
 缺口以斜纹和断线显示，选中时读数为「—」。完整小时观测到零次错误时，曲线落在零线上。部分小时只统计实际观察到的时段。没有 HTTP 样本时延迟留空，即使该小时已有 TCP 流量。查询失败时先核对快照时间，再点「刷新历史」。切换范围后不会把旧范围的结果当成新数据。
 
