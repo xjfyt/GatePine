@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { ArrowDownUp, ChevronDown, GitFork, Plus, Route, Server, ShieldCheck, Trash2 } from 'lucide-vue-next'
+import { ArrowDownUp, ChevronDown, Gauge, GitFork, Plus, Route, Server, ShieldCheck, Trash2 } from 'lucide-vue-next'
 import type { Config, Service } from '../../types'
 import { serviceIssue } from '../ai/targets'
-import { address, checkService, parseIpList } from './resources'
+import { address, checkService, httpService, parseIpList } from './resources'
 
 const props = defineProps<{ config: Config, initial?: Service }>()
 const emit = defineEmits<{ save:[value:Service], cancel:[] }>()
@@ -13,6 +13,8 @@ const value = ref<Service>(props.initial ? JSON.parse(JSON.stringify(props.initi
 })
 const allowInput = ref(value.value.allowIps?.join('\n') ?? '')
 const denyInput = ref(value.value.denyIps?.join('\n') ?? '')
+value.value.maxInFlight ??= 0
+value.value.responseIdleMs ??= 0
 const allow = computed(() => parseIpList(allowInput.value))
 const deny = computed(() => parseIpList(denyInput.value))
 const acl = ref<HTMLDetailsElement>()
@@ -30,18 +32,21 @@ const protocolHelp: Record<string,string> = {
   tcp:'支持 SSH、数据库和自定义二进制协议。可通过 TCP 或 TLS 透传监听器接入。',
   udp:'按会话转发数据报。可在路由中调整会话空闲超时。',
 }
-const http = computed(() => ['http','https','h2c'].includes(value.value.protocol))
+const http = computed(() => httpService(value.value))
 const noteSize = computed(() => [...(value.value.note ?? '')].length)
 const singleNode = computed(() => deployments.value.some(t => t.keyEnv))
 const draft = computed(() => {
   const v = value.value
-  return {
+  const result = {
     ...v, note:v.note ?? '', allowIps:allow.value, denyIps:deny.value,
     llm:http.value && !!v.llm, preserveHost:http.value && v.preserveHost,
     serverName:v.protocol === 'https' ? v.serverName : '',
     retries:v.protocol === 'udp' ? 0 : v.retries,
     healthPath:v.protocol === 'udp' ? '' : v.healthPath,
   }
+  if (!http.value || !result.maxInFlight) delete result.maxInFlight
+  if (!http.value || !result.responseIdleMs) delete result.responseIdleMs
+  return result
 })
 const error = computed(() => {
   if (!submitted.value) return ''
@@ -158,6 +163,26 @@ function save() {
         <label class="net-check"><input v-model="value.preserveHost" type="checkbox" :disabled="!!deployments.length">转发客户端原始 Host</label>
         <label class="net-check"><input v-model="value.llm" type="checkbox">标记为推理服务</label>
       </div>
+      <section v-if="http" class="isolation">
+        <h3 class="net-subtitle"><Gauge :size="16" aria-hidden="true"/>服务保护
+          <span>{{ value.maxInFlight || value.responseIdleMs ? '已配置' : '0 表示关闭' }}</span>
+        </h3>
+        <div class="net-grid">
+          <div>
+            <label>服务并发上限
+              <input v-model.number="value.maxInFlight" type="number" min="0" max="1000000" required aria-describedby="concurrency-rule">
+            </label>
+            <small id="concurrency-rule">所有路由共享。达到上限时立即返回 503。</small>
+          </div>
+          <div>
+            <label>响应体空闲超时（毫秒）
+              <input v-model.number="value.responseIdleMs" type="number" min="0" max="86400000" required aria-describedby="progress-rule">
+            </label>
+            <small id="progress-rule">等待上游正文超时即中断，流式接口请预留心跳间隔。</small>
+          </div>
+        </div>
+        <p v-if="value.maxInFlight || value.responseIdleMs" class="net-note">填 0 关闭对应限制。WebSocket 升级后仅占用并发名额。</p>
+      </section>
       <details ref="acl" class="acl" :open="!!(initial?.allowIps?.length || initial?.denyIps?.length)">
         <summary>
           <ShieldCheck :size="16" aria-hidden="true"/> 服务 IP 访问控制
@@ -173,7 +198,7 @@ function save() {
           </label>
         </div>
         <p class="net-note">每行填写一个 IP 或 CIDR 网段，也可用逗号分隔。每份名单最多 256 项，黑名单优先。白名单留空时允许其余来源。</p>
-        <p class="net-note">根据直接连接方 IP 判断。前置代理或容器网络可能改变来源地址。{{ !http ? '四层规则仅对新会话生效。' : '不读取转发头提供的地址。' }}</p>
+        <p class="net-note">{{ http ? '默认取直接连接方的 IP。来自监听器所信任代理的请求，改用解析后的来源 IP。' : '按直接连接方 IP 判断，四层规则仅对新会话生效。' }}</p>
       </details>
     </div>
 
@@ -229,6 +254,10 @@ function save() {
 .limits-note{margin-top:-6px;font-size:12px}
 .service-flags{flex-wrap:wrap;gap:10px 24px}
 .service-flags .net-check{font-weight:500;min-height:22px}
+.isolation{display:grid;gap:10px;border-radius:11px;border:1px solid #dfe8f8;background:#f7faff;padding:13px 14px}
+.isolation h3 span,.isolation small,.isolation .net-note{color:var(--net-muted);font-weight:400;font-size:12px;line-height:1.55}
+.isolation h3 span{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--net-accent)}
+.isolation small{display:block;margin-top:6px}
 .acl{border:1px solid var(--net-stroke);border-radius:10px;padding:12px 14px}
 .acl summary{font-size:13px;font-weight:550;cursor:pointer;list-style:none}
 .acl summary::-webkit-details-marker{display:none}

@@ -42,6 +42,8 @@ interface Row {
   note?:string
   llm?:boolean
   limits?:string
+  protected?:boolean
+  trusted?:boolean
   targetNote?:string
   protocol:string
   firstHint:string
@@ -128,7 +130,7 @@ const rows = computed<Row[]>(() => {
       const targets = links.byRoute.get(r.id) || []
       const conditions = Object.keys(r.headers).length + Object.keys(r.query).length
       return {
-        id:r.id, name:r.id, note:r.note?.trim(), firstHint:http ? '优先级 ' + r.priority : '', protocol, secondHint:r.listenerId,
+        id:r.id, name:r.id, note:r.note?.trim(), firstHint:http ? (r.requestId ? '请求 ID · ' : '') + '优先级 ' + r.priority : '', protocol, secondHint:r.listenerId,
         targetNote:serviceLookup.value.get(r.serviceId)?.note?.trim(),
         llm:serviceLookup.value.get(r.serviceId)?.llm || serviceLookup.value.get(r.canaryServiceId || '')?.llm,
         label:http ? (r.host || '*') + (r.pathPrefix || '/') : protocol === 'tls' ? 'SNI ' + (r.host || '*') : '按端口',
@@ -143,13 +145,16 @@ const rows = computed<Row[]>(() => {
     id:s.id, name:s.id, note:s.note?.trim(), llm:s.llm, protocol:s.protocol, firstHint:s.endpoints.length + ' 个节点', secondHint:s.serverName,
     limits:[s.allowIps?.length && '白名单 ' + s.allowIps.length, s.denyIps?.length && '黑名单 ' + s.denyIps.length].filter(Boolean).join(' · '),
     label:s.endpoints.map(e => address(e.host,e.port)).join(' · '),
-    sublabel:s.healthPath ? '探活 ' + s.healthPath : '',
+    protected:!!(s.maxInFlight || s.responseIdleMs),
+    sublabel:[s.maxInFlight && '并发 ' + s.maxInFlight, s.responseIdleMs && '空闲 ' + s.responseIdleMs + ' ms',
+      s.healthPath && '探活 ' + s.healthPath].filter(Boolean).join(' · '),
     targets:links.byService.get(s.id) || [],
     ...uses([...(links.perService.get(s.id) || [])])
   }))
   return listeners.map(l => ({
     id:l.id, name:l.id, protocol:l.protocol, firstHint:l.maxConnections ? '上限 ' + l.maxConnections : '默认上限',
-    secondHint:l.protocol === 'tls' ? 'SNI 透传' : '', label:address(l.bind,l.port),
+    trusted:!!l.trustedProxies?.length,
+    secondHint:l.trustedProxies?.length ? '可信代理 ' + l.trustedProxies.length + ' 项' : l.protocol === 'tls' ? 'SNI 透传' : '', label:address(l.bind,l.port),
     sublabel:l.certificateIds.join(' · '), targets:[], ...uses(links.perListener.get(l.id) || [])
   }))
 })
@@ -170,6 +175,8 @@ function inScope(row: Row, key: string) {
   if (key === 'used') return !!row.routes.length
   if (key === 'unused') return !row.routes.length
   if (key === 'restricted') return !!row.limits
+  if (key === 'protected') return row.protected
+  if (key === 'trusted') return row.trusted
   if (key === 'inference') return row.llm || !!row.targets.length
   if (key === 'canary') return row.routes.some(r => !!r.canaryServiceId)
   return row.routes.some(r => r.action === key)
@@ -181,8 +188,9 @@ const tabs = computed(() => {
     names.unused = '未关联'
     if (page.value === 'services') {
       if (rows.value.some(r=>r.limits)) names.restricted = 'IP 限制'
+      if (rows.value.some(r=>r.protected)) names.protected = '服务保护'
       if (rows.value.some(r=>inScope(r,'inference'))) names.inference = '推理'
-    }
+    } else if (rows.value.some(r=>r.trusted)) names.trusted = '可信代理'
   } else {
     Object.assign(names,actionName)
     if (!rows.value.some(r=>inScope(r,'ai'))) delete names.ai
@@ -429,6 +437,11 @@ function remove() {
           <span v-if="selected.llm">推理服务</span>
         </div>
         <div v-if="page==='services' && service" class="net-refs">
+          <div v-if="selected.protected" class="net-ip-detail">
+            <strong>服务保护</strong>
+            <div>并发上限　{{ service.maxInFlight || '关闭' }}</div>
+            <div>响应体空闲超时　{{ service.responseIdleMs ? service.responseIdleMs + ' 毫秒' : '关闭' }}</div>
+          </div>
           <div v-if="service.allowIps?.length || service.denyIps?.length" class="net-ip-detail">
             <strong>IP 访问控制</strong>
             <div>白名单　{{ service.allowIps?.join('、') || '允许黑名单外的来源' }}</div>
@@ -449,6 +462,11 @@ function remove() {
           </div>
         </div>
         <div v-if="page==='listeners' && listener?.certificateIds.length">绑定证书　{{ listener.certificateIds.join('、') }}</div>
+        <div v-if="page==='listeners' && listener?.trustedProxies?.length" class="net-ip-detail">
+          <strong>可信代理</strong>
+          <div>{{ listener.trustedProxies.join('、') }}</div>
+          <p class="net-note">仅这些代理传入的 X-Forwarded-For 用于判断来源 IP。</p>
+        </div>
         <div class="net-refs">
           <strong>关联路由 · {{ selected.routes.length }}</strong>
           <div v-for="r in selected.routes" :key="r.id" class="net-ref">
@@ -458,6 +476,7 @@ function remove() {
               <p>{{ r.exactPath ? '精确路径 ' : '' }}{{ r.host || r.pathPrefix ? r.host + r.pathPrefix : r.listenerId }} · {{ routeBehavior(r) }} → {{ describeTarget(r) }}</p>
               <p v-if="page!=='services' && serviceLookup.get(r.serviceId)?.note">服务备注　{{ serviceLookup.get(r.serviceId)?.note }}</p>
               <p v-if="r.canaryServiceId && serviceLookup.get(r.canaryServiceId)?.note">灰度备注　{{ serviceLookup.get(r.canaryServiceId)?.note }}</p>
+              <small v-if="r.requestId">生成请求 ID　</small>
               <small v-if="r.policyIds.length">策略　{{ r.policyIds.join('、') }}</small>
             </div>
             <div class="net-actions">

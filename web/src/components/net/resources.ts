@@ -73,6 +73,13 @@ export function parseIpList(input: string) {
   return input.split(/[\s,，;；、]+/u).filter(Boolean)
 }
 
+function ipv6Value(host: string) {
+  // URL normalizes compressed IPv6 and dotted IPv4 suffixes to hex groups.
+  const [left, right] = new URL('http://[' + host + ']').hostname.slice(1,-1).split('::')
+  const hex = (s: string) => s ? s.split(':').map(n => n.padStart(4,'0')).join('') : ''
+  return BigInt('0x' + (right === undefined ? hex(left) : hex(left).padEnd(32 - hex(right).length,'0') + hex(right)))
+}
+
 function validIpRule(value: string) {
   const [host = '', bits, ...other] = value.split('/')
   if (other.length || !validAddress(host)) return false
@@ -80,8 +87,38 @@ function validIpRule(value: string) {
   if (!/^(0|[1-9]\d{0,2})$/.test(bits)) return false
   if (!host.includes(':')) return Number(bits) <= 32
   // The gateway canonicalizes IPv4-mapped IPv6 peers to IPv4.
-  const mapped = new URL('http://[' + host + ']').hostname.startsWith('[::ffff:')
+  const mapped = (ipv6Value(host) >> 32n) === 0xffffn
   return Number(bits) <= 128 && (!mapped || Number(bits) >= 96)
+}
+
+// Merge ranges in each family, including IPv4-mapped addresses. Checking
+// individual prefix lengths alone misses complementary ranges.
+function coversAll(entries: string[]) {
+  const ranges = {32:[] as [bigint,bigint][],128:[] as [bigint,bigint][]}
+  for (const entry of entries) {
+    const [host, bits] = entry.split('/')
+    const v6 = host.includes(':')
+    const address = v6 ? ipv6Value(host)
+      : host.split('.').reduce((n,b) => (n << 8n) + BigInt(b),0n)
+    const width = v6 && (address >> 32n) !== 0xffffn ? 128 : 32
+    const shift = bits === undefined ? 0n : BigInt((v6 ? 128 : 32) - Number(bits))
+    const start = (BigInt.asUintN(width, address) >> shift) << shift
+    ranges[width].push([start,start + (1n << shift)])
+  }
+  return ([32,128] as const).some(width => {
+    let next = 0n
+    for (const [start,end] of ranges[width].sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0)) {
+      if (start > next) return false
+      if (end > next) next = end
+    }
+    return next === 1n << BigInt(width)
+  })
+}
+
+export function trustedProxyIssue(entries: string[]) {
+  if (entries.length > 64) return '可信代理最多支持 64 个 IP 或 CIDR 网段。'
+  return checkIpList(entries, '可信代理') || (entries.length && coversAll(entries)
+    ? '可信代理不能覆盖全部 IPv4 或 IPv6 地址。请缩小到前置代理实际使用的地址。' : '')
 }
 
 function checkIpList(entries: string[], label: string) {
@@ -114,8 +151,10 @@ export function httpService(service: Service) {
 
 /** Only emit optional fields for the active protocol and action. */
 export function routeOptions(draft: Route, http: boolean, enabled: boolean, services: Service[]) {
-  const result: Pick<Route, 'exactPath' | 'canaryServiceId' | 'canaryPercent'> = {}
-  if (!http || draft.action === 'ai') return result
+  const result: Pick<Route, 'requestId' | 'exactPath' | 'canaryServiceId' | 'canaryPercent'> = {}
+  if (!http) return result
+  if (draft.requestId) result.requestId = true
+  if (draft.action === 'ai') return result
   if (draft.exactPath) result.exactPath = true
   if (!enabled || draft.action !== 'proxy') return result
   const { serviceId, canaryServiceId, canaryPercent } = draft
@@ -138,6 +177,14 @@ export function checkListener(value: Listener, config: Config, original?: string
   if (original && !['http', 'https'].includes(value.protocol) &&
       config.routes.some(r => r.listenerId === original && (r.exactPath || r.canaryServiceId)))
     return '该监听器已关联精确路径或灰度分流，请保留 HTTP 或 HTTPS 协议。'
+  if (original && !['http', 'https'].includes(value.protocol) &&
+      config.routes.some(r => r.listenerId === original && r.requestId))
+    return '关联路由已启用请求 ID，请保留 HTTP 或 HTTPS 协议。'
+  if (value.trustedProxies?.length) {
+    if (!['http','https'].includes(value.protocol)) return '可信代理仅适用于 HTTP 或 HTTPS 监听器。'
+    const issue = trustedProxyIssue(value.trustedProxies)
+    if (issue) return issue
+  }
   if (!validAddress(value.bind)) return '请填写有效的 IPv4 或 IPv6 监听地址，不含端口。'
   if (!inRange(value.port, 1)) return '监听端口须在 1–65535 之间。'
   if (!inRange(value.maxConnections, 0, 1000000)) return '连接上限应为 0–1,000,000 的整数。'
@@ -163,6 +210,10 @@ export function checkService(value: Service, config: Config, original?: string) 
     r.canaryServiceId && (r.canaryServiceId === original || r.serviceId === original)))
     return '该服务用于灰度分流，请保留 HTTP、HTTPS 或 H2C 协议。'
   if (value.llm && !['http','https','h2c'].includes(value.protocol)) return '推理统计仅适用于 HTTP、HTTPS 和 H2C 服务。'
+  if (!inRange(value.maxInFlight ?? 0, 0, 1_000_000)) return '服务并发上限须为 0–1,000,000 的整数。'
+  if (!inRange(value.responseIdleMs ?? 0, 0, 86_400_000)) return '响应体空闲超时须为 0–86,400,000 毫秒的整数。'
+  if (!httpService(value) && (value.maxInFlight || value.responseIdleMs))
+    return '并发与响应体空闲限制仅适用于 HTTP、HTTPS 和 H2C 服务。'
   if (!value.endpoints.length) return '请添加至少一个上游节点。'
   if (value.endpoints.length > 256) return '每个服务至多包含 256 个节点。'
   const unique = new Set<string>()
@@ -198,14 +249,18 @@ export function prepareRoutePolicy(config: Config, route: Route, create?: Pick<P
   if (route.action !== 'ai' && config.aiTargets?.some(t => t.routeId === route.id))
     throw new Error('该路由仍有模型部署，请先在 AI 网关中解除关联。')
   if (route.policyIds.length + Number(!!create) > 16) throw new Error('每条路由最多绑定 16 项策略。')
-  const keys = new Set(config.policies.filter(p => route.policyIds.includes(p.id) && p.apiKeyEnv).map(p => p.apiKeyEnv))
+  const selected = config.policies.filter(p => route.policyIds.includes(p.id))
+  const keys = new Set(selected.filter(p => p.apiKeyEnv).map(p => p.apiKeyEnv))
+  const groups = selected.filter(p => p.consumers?.length)
+  if (groups.length > 1 || (groups.length && (keys.size || create)))
+    throw new Error('同一路由只能绑定一项业务调用方策略，且不可与单密钥策略混用。')
   if (keys.size > 1) throw new Error('同一路由只能绑定一种调用密钥。')
   if (route.action !== 'ai') return
   if (Object.keys(route.query).length) throw new Error('AI 接口不接受查询参数，请清空高级匹配中的查询条件。')
   if (route.methods.length && !route.methods.some(m => m === 'GET' || m === 'POST'))
     throw new Error('AI 接口需要允许 GET 或 POST，请检查高级匹配中的请求方法。')
-  if (keys.size) return
-  if (!create) throw new Error('请为 AI 路由绑定含 API Key 的访问策略。')
+  if (keys.size || groups.length) return
+  if (!create) throw new Error('请为 AI 路由绑定业务调用方或 API Key 策略。')
   const issue = checkId(create.id, config.policies)
   if (issue) throw new Error('调用策略 · ' + issue)
   if (!/^GATEPINE_KEY_[A-Z0-9_]{1,115}$/.test(create.apiKeyEnv))

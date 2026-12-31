@@ -63,7 +63,7 @@ const aiPaths = computed(() => {
   return paths
 })
 const newPolicy = reactive({id:'ai-client', apiKeyEnv:''})
-const needsPolicy = computed(() => action.value === 'ai' && !config.value.policies.some(p => p.apiKeyEnv))
+const needsPolicy = computed(() => action.value === 'ai' && !config.value.policies.some(p => p.apiKeyEnv || p.consumers?.length))
 const upstream = computed(() => {
   if (action.value === 'static') return draft.mount ? 'sites/' + draft.mount : '待填写目录'
   if (action.value === 'redirect') return draft.redirect || '待填写地址'
@@ -194,6 +194,10 @@ function submit() {
               </label>
             </div>
           </details>
+          <div class="trace">
+            <label class="net-check"><input v-model="draft.requestId" type="checkbox" aria-describedby="trace-hint">生成请求 ID</label>
+            <p id="trace-hint" class="net-note">网关生成 X-Request-ID，写入回源请求、响应和访问日志，便于排查同一次请求。</p>
+          </div>
           <h3 class="net-subtitle"><GitFork :size="16"/>流量去向</h3>
           <div class="choice" role="group" aria-label="路由动作">
             <button v-for="(item, key) in options" :key="key" type="button"
@@ -265,7 +269,7 @@ function submit() {
           <label class="net-check"><input v-model="draft.stripPrefix" type="checkbox">查找文件时去掉匹配的路径前缀</label>
         </template>
         <template v-else-if="action === 'ai'">
-          <p class="net-note">通过 OpenAI 兼容接口接入模型。每条 AI 路由都需绑定调用方密钥策略，并在「AI 网关」中配置至少一个模型部署后统一发布。</p>
+          <p class="net-note">通过 OpenAI 兼容接口接入模型。绑定业务调用方或单密钥策略，并在「AI 网关」中配置至少一个模型部署后统一发布。</p>
           <template v-if="needsPolicy">
             <h3 class="net-subtitle"><KeyRound :size="16"/>同步创建调用方密钥策略</h3>
             <div class="net-grid">
@@ -290,11 +294,12 @@ function submit() {
         </template>
         <template v-if="http && config.policies.length">
           <h3 class="net-subtitle"><ShieldCheck :size="16"/>绑定策略</h3>
-          <p v-if="action === 'ai' && !needsPolicy" class="net-note">请至少选择一项带密钥图标的 API Key 策略。</p>
+          <p v-if="action === 'ai' && !needsPolicy" class="net-note">请选择带密钥图标的策略。业务调用方与单密钥策略不能混用。</p>
           <div class="policies">
-            <label v-for="p in config.policies" :key="p.id" class="net-check" :title="p.apiKeyEnv">
+            <label v-for="p in config.policies" :key="p.id" class="net-check" :title="p.consumers?.length ? '按业务调用方鉴权' : p.apiKeyEnv">
               <input v-model="draft.policyIds" :value="p.id" type="checkbox">{{ p.id }}{{ p.note ? ' · ' + p.note : '' }}
-              <KeyRound v-if="p.apiKeyEnv" :size="14" aria-hidden="true"/>
+              <KeyRound v-if="p.apiKeyEnv || p.consumers?.length" :size="14" aria-hidden="true"/>
+              <small v-if="p.consumers?.length">{{ p.consumers.length }} 个调用方</small>
             </label>
           </div>
         </template>
@@ -307,11 +312,13 @@ function submit() {
           <span>监听入口</span>
           <b>{{ listener?.id || '待创建监听器' }}</b>
           <code v-if="listener">{{ listener.protocol.toUpperCase() }} · {{ address(listener.bind, listener.port) }}</code>
+          <small v-if="listener?.trustedProxies?.length">可信代理 {{ listener.trustedProxies.length }} 项</small>
         </li>
         <li>
           <span>{{ http ? '域名与路径' : tls ? 'SNI 域名' : '匹配方式' }}</span>
           <b>{{ http || tls ? (draft.host || '待填写域名') + (http ? draft.pathPrefix : '') : '按端口' }}</b>
           <small v-if="http">{{ exact ? '精确路径' : '路径前缀' }} · {{ methods.trim().toUpperCase() || '所有方法' }} · 优先级 {{ draft.priority }}</small>
+          <small v-if="http && draft.requestId">关联 X-Request-ID</small>
         </li>
         <li>
           <span>{{ options[action as keyof typeof options]?.name }}</span>
@@ -378,6 +385,7 @@ details[open] summary svg:last-child{transform:rotate(180deg)}
 .route-map span,.route-map small,.route-map code{font-size:12px;color:var(--net-muted)}
 .route-map b{font-size:14px;font-weight:600}
 .conditions{margin-top:12px}
+.trace .net-note{font-size:12px;margin:4px 0 0 22px}
 textarea{font:13px/1.6 ui-monospace,monospace;resize:vertical}
 .choice{display:flex;gap:4px;background:var(--soft,#edf3ff);padding:4px;border-radius:10px}
 .choice button{flex:1;white-space:nowrap;cursor:pointer;background:transparent;border:0;border-radius:7px;padding:8px 0;color:var(--net-muted);font:inherit;font-size:13px}

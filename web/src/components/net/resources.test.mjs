@@ -60,6 +60,44 @@ test('accepts same UDP port, catches TCP transport conflicts and missing certifi
   assert.match(checkListener({...edited,port:0}, config), /端口/)
 })
 
+test('trusted proxies are opt-in, family-aware, HTTP-only and capped at 64 rules', () => {
+  const check = (trustedProxies, protocol='http') => checkListener({...listener,trustedProxies,protocol},config,'web')
+  assert.equal(check(['192.0.2.1','10.0.1.0/24','::1','::ffff:192.0.2.1/120','2001:db8::/32']),'')
+  assert.equal(check(Array.from({length:64},(_,i)=>'192.0.2.'+i)),'')
+  assert.match(check(Array(65).fill('127.0.0.1')),/64/)
+  for (const invalid of ['192.0.2.100:80','::1/129','example.org','2001:db8:','::ffff:10.0.0.1/80']) {
+    assert.match(check(['::1',invalid]),/可信代理第 2 项/)
+  }
+  for (const protocol of ['udp','tcp','tls']) {
+    assert.equal(check([],protocol),'')
+    assert.match(check(['127.0.0.1'],protocol),/HTTP/)
+  }
+})
+
+test('trusted ranges reject complete address spaces even when split, nested or IPv4-mapped', () => {
+  const check = trustedProxies => checkListener({...listener,trustedProxies},config,'web')
+  for (const entries of [
+    ['0.0.0.0/0'],['::/0'],['::ffff:10.0.0.1/96'],
+    ['0.0.0.0/1','::ffff:128.0.0.0/97'],
+    ['192.0.2.0/2','128.0.0.0/2','1.2.3.4/1','127.0.0.1'],
+    ['8000::/1','2001:db8::/2','4000::/2'],
+    ['0:0:0:0:0:0:0:0/1','ffff:0:0:0:0:0:1:2/1']
+  ]) assert.match(check(entries),/不能覆盖全部/)
+  assert.equal(check(['0.0.0.0/1','192.0.2.0/2','8000::/1']),'')
+  assert.equal(check(['::ffff:0:0:0/64','::ffff:10.0.0.1/128']),'')
+})
+
+test('request ID is available for HTTP actions only and survives a switch to AI', () => {
+  for (const action of ['proxy','static','redirect','ai']) {
+    const route = {...split,action,requestId:true}
+    assert.equal(routeOptions(route,true,false,[]).requestId,true)
+    assert.deepEqual(routeOptions(route,false,false,[]),{})
+    assert.equal(routeOptions({...route,requestId:false},true,false,[]).requestId,undefined)
+  }
+  const cfg = {...config,routes:[{listenerId:'web',requestId:true}]}
+  assert.match(checkListener({...listener,protocol:'tls'},cfg,'web'),/请求 ID/)
+})
+
 test('groups sites by case-insensitive hostname and listener, skipping TCP', () => {
   const listeners = [listener, {...listener,id:'intranet'}, {...listener,id:'db',protocol:'tcp'}]
   const routes = [
@@ -90,6 +128,23 @@ test('checks protocol-specific probes and rollout limits', () => {
   assert.match(checkService({...service,timeoutMs:3600001},config), /超时/)
   assert.match(checkListener({...listener,id:'..'},config), /标识/)
   assert.match(checkListener({...listener,protocol:'https',certificateIds:['missing']},config,'web'), /证书/)
+})
+
+test('service protection accepts integer bounds and is disabled on non-HTTP upstreams', () => {
+  const service = {id:'svc',protocol:'http',timeoutMs:0,retries:0,endpoints:[{host:'db',port:8080,weight:1}]}
+  for (const protocol of ['http','https','h2c']) {
+    for (const [maxInFlight,responseIdleMs] of [[0,0],[1,1],[1_000_000,86_400_000]])
+      assert.equal(checkService({...service,protocol,maxInFlight,responseIdleMs},config),'')
+  }
+  for (const invalid of [1.1,-1,'',1_000_001])
+    assert.match(checkService({...service,maxInFlight:invalid},config),/服务并发/)
+  for (const invalid of [1.1,-1,'',86_400_001])
+    assert.match(checkService({...service,responseIdleMs:invalid},config),/响应体空闲/)
+  for (const protocol of ['udp','tcp']) {
+    assert.equal(checkService({...service,protocol,maxInFlight:0,responseIdleMs:0},config),'')
+    assert.match(checkService({...service,protocol,maxInFlight:1},config),/HTTP/)
+    assert.match(checkService({...service,protocol,responseIdleMs:1},config),/HTTP/)
+  }
 })
 
 test('accepts DNS and IP sites but rejects wildcard IP blocks', () => {
@@ -158,4 +213,22 @@ test('service usage deduplicates routed deployments while keeping each deletion 
   assert.deepEqual(refs.byRoute.get('ai'), targets)
   assert.deepEqual(refs.byService.get('a'), [targets[0], targets[2]])
   assert.equal(resourceLinks(config).byRoute.size, 0)
+})
+
+test('consumer policies protect AI routes and conflict with other key sources on every route', () => {
+  const policies = [
+    {id:'alpha',consumers:[{id:'a'}]},
+    {id:'beta',consumers:[{id:'b'}]},
+    {id:'empty',consumers:[]},
+    {id:'key',apiKeyEnv:'GATEPINE_KEY_OPS'},
+  ]
+  const cfg = {...config,policies}
+  const rule = {action:'ai',methods:[],query:{},policyIds:['alpha','empty']}
+  assert.equal(prepareRoutePolicy(cfg,rule),undefined)
+  assert.throws(()=>prepareRoutePolicy(cfg,{...rule,policyIds:['empty']}),/API Key/)
+  for (const action of ['ai','proxy','static','redirect']) {
+    for (const id of ['beta','key']) {
+      assert.throws(()=>prepareRoutePolicy(cfg,{...rule,action,policyIds:['alpha',id]}),/业务调用方/)
+    }
+  }
 })

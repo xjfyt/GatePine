@@ -36,16 +36,24 @@ const changes = computed(() => {
   if (!report || !proposal.value) return []
   const config = report.config ?? proposal.value.config
   const hints = new Map<string,{summary:string;note?:string}>()
-  for (const l of config.listeners) hints.set('监听 · ' + l.id, {summary:l.protocol.toUpperCase() + ' · ' + l.port})
-  for (const s of config.services) hints.set('服务 · ' + s.id, {summary:s.note || s.protocol.toUpperCase() + ' · ' + s.endpoints.length + ' 个节点'})
+  const sourceChanges = new Set(report.trustedProxyChanges)
+  for (const l of config.listeners) {
+    const source = l.trustedProxies?.length ? '可信代理 ' + l.trustedProxies.length + ' 项' : '使用直连 IP'
+    hints.set('监听 · ' + l.id, {summary:sourceChanges.has(l.id) ? source : l.protocol.toUpperCase() + ' · ' + l.port})
+  }
+  for (const s of config.services) {
+    const limits = [s.maxInFlight && '并发 ' + s.maxInFlight, s.responseIdleMs && '空闲 ' + s.responseIdleMs + ' ms'].filter(Boolean)
+    hints.set('服务 · ' + s.id, {summary:limits.join(' · ') || s.note || s.protocol.toUpperCase() + ' · ' + s.endpoints.length + ' 个节点', note:s.note})
+  }
   for (const r of config.routes) {
     const match = (r.exactPath ? '精确 ' : '') + (r.pathPrefix || r.listenerId)
     const share = r.canaryServiceId ? ' · 灰度 ' + r.canaryPercent + '% → ' + r.canaryServiceId : ''
-    hints.set('路由 · ' + r.id, {summary:match + share, note:r.note})
+    hints.set('路由 · ' + r.id, {summary:match + share + (r.requestId ? ' · 请求 ID' : ''), note:r.note})
   }
   for (const p of config.policies) {
     const removals = (p.removeRequestHeaders?.length || 0) + (p.removeResponseHeaders?.length || 0)
-    if (removals || p.note) hints.set('策略 · ' + p.id, {summary:removals ? '移除 ' + removals + ' 个头字段' : p.note || '', note:p.note})
+    const details = [p.consumers?.length && p.consumers.length + ' 个业务调用方', removals && '移除 ' + removals + ' 个头字段'].filter(Boolean)
+    if (details.length || p.note) hints.set('策略 · ' + p.id, {summary:details.join(' · ') || p.note || '', note:p.note})
   }
   for (const t of config.aiTargets ?? []) {
     const details = [t.alias + ' → ' + t.model, t.task, t.tpm ? t.tpm.toLocaleString() + ' TPM' : ''].filter(Boolean)
@@ -242,7 +250,11 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
                 </template>
               </div>
             </div>
-            <div v-if="result.warnings.length" class="warnings" role="region" aria-label="预检提示" tabindex="0">
+            <div v-if="result.warnings.length || result.trustedProxyChanges?.length" class="warnings" role="region" aria-label="预检提示" tabindex="0">
+              <p v-if="result.trustedProxyChanges?.length">
+                <TriangleAlert :size="15"/>
+                <span><b>{{ result.trustedProxyChanges.length }} 个监听器的来源判定将变化</b>。请确认前置代理逐跳追加或覆盖 X-Forwarded-For。</span>
+              </p>
               <p v-for="(warning,i) in result.warnings" :key="i"><TriangleAlert :size="15"/>{{ warning }}</p>
             </div>
             <div>
