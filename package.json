@@ -1,0 +1,16 @@
+{
+  "name": "gatepine-workspace",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "hooks:install": "git config --local core.hooksPath .githooks",
+    "commit:check": "node scripts/validate-commit-msg.mjs",
+    "docs:check": "node scripts/check-docs.mjs",
+    "docs:check:strict": "node scripts/check-docs.mjs --strict",
+    "web:dev": "npm --prefix web run dev",
+    "web:build": "npm --prefix web run build"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1"
+  }
+}
