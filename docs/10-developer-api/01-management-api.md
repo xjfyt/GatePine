@@ -10,14 +10,16 @@
 > - `src/acl/trusted.rs`、`src/policy/consumer.rs` — 来源解析、调用方身份与共享额度
 > - `src/pool/limits.rs`、`src/proxy/guarded.rs` — 服务回源并发和响应正文空闲限制
 > - `src/proxy/client.rs`、`src/proxy/http1.rs` — 回源池注册表和空闲连接余量
+> - `src/pool.rs`、`src/pool/dns.rs` — 节点维护、探活、地址切换及在途计数
+> - `src/plugins.rs`、`src/plugins/reports.rs` — 本机插件绑定、授权和完成事件
 > - `src/runtime.rs`、`src/history.rs`、`src/history/operations.rs` — 预览、发布、版本、操作记录与审计
-> - `src/tls.rs`、`src/metrics.rs`、`src/metrics/dashboard.rs`、`src/metrics/targets.rs` — 证书和统计
+> - `src/tls.rs`、`src/tls/renewal.rs`、`src/metrics.rs`、`src/metrics/dashboard.rs`、`src/metrics/targets.rs` — 证书、续期回执和统计
 > - `src/llm.rs`、`src/llm/usage.rs` — 推理服务的响应与用量统计
-> - `src/ai.rs`、`src/ai/validation.rs`、`src/ai/stats.rs` — AI 部署校验、选择与计数
+> - `src/ai.rs`、`src/ai/validation.rs`、`src/ai/capabilities.rs`、`src/ai/stats.rs`、`src/ai/stats/decisions.rs` — AI 部署校验、选择与计数
 > - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
 >
 > **维护提示** — 调整路径、权限、字段、默认值或错误处理时，连同同目录的 OpenAPI 定义和控制台调用方一起核对
-> **最后验证** — 2026-12-31（macOS 下核对两份 OpenAPI 及示例。隔离调试实例覆盖草案归属、发布与回滚结果、访问密钥轮换、回源池统计、可信代理预览、调用方鉴权、灰度和请求关联。未接入生产身份提供方或商业模型供应商）
+> **最后验证** — 2027-01-01，macOS arm64 通过 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误和指标。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
 
 ## 一、确认管理入口
 
@@ -86,7 +88,7 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 | 权限 | 最低角色 | 允许的管理操作 |
 |---|---|---|
 | `metrics:read` | `viewer` | `GET /metrics`、`GET /metrics/prometheus` |
-| `config:read` | `viewer` | `GET /config`、`GET /revisions`、`GET /revisions/{revision}`、`POST /preview`、`POST /simulate`、`GET /certificates` |
+| `config:read` | `viewer` | `GET /config`、`GET /revisions`、`GET /revisions/{revision}`、`POST /preview`、`POST /simulate`、`POST /simulate/compare`、`GET /certificates` |
 | `audit:read` | `viewer` | `GET /audit` |
 | `config:write` | `operator` | `POST /publish`、`POST /rollback`、`GET /operations/{operationId}`。可单独授予。发布和回滚成功时返回完整配置，操作查询仅返回状态与版本信息 |
 | `certificates:write` | `admin` | `POST /certificates/import`。启用证书仍须发布配置 |
@@ -107,11 +109,15 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 一次发布替换实例的完整配置。先读取 `GET /config` 的 `revision`、`config` 和 `ready`，再复制并修改整个 `config`。**省略的资源集合会变为空数组，提交空对象会清空所有配置资源。** 资源字段和协议组合见[配置说明](../03-config/01-configuration.md)。
 
 1. 将读取到的 `revision` 写入 `baseRevision`，连同候选 `config` 交给 `POST /preview`。响应包含 `changes`、`warnings`、`trustedProxyChanges` 和按模型补全默认字段的 `config`。预览会检查文件、证书和引用，临时预绑定新增或变化的监听端口。预览结束后释放临时端口，Docker 宿主机映射及外部可达性仍需单独验证。
-2. 调用 `POST /simulate` 时提交候选 `config` 与 `listenerId`。HTTP(S) 需要 `host`，默认方法为 `GET`，默认路径为 `/`，可附加 `headers` 和 `query`。TLS 透传用 `host` 表示 SNI。试算仅判断路由，无法证明策略放行或上游连通。未命中也返回 `200`，此时 `action` 为 `noMatch`，`routeId` 为空。
+2. 调用 `POST /simulate` 时提交候选 `config` 与 `listenerId`。HTTP(S) 需要 `host`，默认方法为 `GET`，默认路径为 `/`，可附加 `headers`、`query` 和直连来源 `peerIp`。TLS 透传用 `host` 表示 SNI。未命中也返回 `200`，此时 `action` 为 `noMatch`，`routeId` 为空。多组请求可改用 `POST /simulate/compare` 核对生效版本与草案。
 3. 核对差异后向 `POST /publish` 提交相同基线、完整候选配置及 `reason`。原因去除首尾空白后须为 1 至 300 个 Unicode 码点。建议在正式提交时额外传入一次性的 `operationId`，便于中断后核对。成功返回 `revision`、`config` 和 `ready`。
 4. 收到 `409` 时先区分操作标识重复和基线过期。前者按第四节查询原操作，后者重新读取配置、合并并预览。连接中断时发布任务可能仍在执行，保留草案和操作标识，避免直接重发。
 
 [接口定义](./openapi.yaml)中的预览和发布示例假定隔离实例处于版本 0。试算示例将 `app.example.org` 的 `/api/items` 匹配到路由 `api`，目标服务为 `app`，去掉前缀后的路径为 `/items`。可以先单独试算，无需启动示例上游或发布任何配置。
+
+批量对照提交 `baseRevision`、一份候选 `config` 和 `samples`。每批 1 至 32 项，每一项采用单次试算去掉 `config` 后的字段，紧凑 JSON 最多 32768 字节。响应按顺序返回 `results[]` 的 `before`、`after`、`changed`、`changes`。版本未激活、基线不符或计算期间换版返回 `409`，请刷新版本重算。对照与发布之间仍可能有他人修改，发布需继续校验基线。
+
+单次与批量结果都含 `peerSource`、`policyIds` 和 `branches`。未提供来源时不会借用管理客户端地址。按分支读取 `outcome`、可推导的本地 `status` 和 `onlineChecks`，区分路由命中与最终放行。试算不发业务请求、不扣业务额度、不执行插件或校验实际凭据。字段、样例和解释见[试算请求与对照草案](./05-simulation.md)。
 
 ### 1、配置访问限制与跨域规则
 
@@ -171,7 +177,9 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
     "note": "日报生成任务",
     "keyEnvs": ["GATEPINE_KEY_REPORTS_A", "GATEPINE_KEY_REPORTS_B"],
     "models": ["chat"],
-    "rpm": 60
+    "rpm": 60,
+    "maxConcurrency": 4,
+    "tpm": 10000
   }]
 }
 ```
@@ -183,10 +191,14 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 | `keyEnvs` | 必填 1 至 4 个环境变量名，同策略内不可重复。以 `GATEPINE_KEY_` 开头，后接大写字母、数字或下划线，总长不超过 128 字节 |
 | `models` | 默认空数组，不额外限制模型。最多 128 个不重复的公开别名，格式同 `aiTargets[].alias`。仅 AI 路由检查 |
 | `rpm` | 0 至 1,000,000，默认 0 只计量。按策略 ID 与调用方 ID 在单实例内共享，从首次准入起算 60 秒固定窗口 |
+| `maxConcurrency` | 0 至 1,000,000，默认 0 关闭限制。计算该调用方已获准而未结束的 HTTP 请求，含流式响应。WebSocket 仅覆盖升级握手 |
+| `tpm` | 0 至 4,294,967,295，默认 0 关闭软限额。只对 AI 路由生效。按调用方窗口累计在同一窗口准入并成功报告的输入与输出 Token，达到阈值后拒绝该窗口内新的 AI 请求 |
 
 配置只写变量名。激活配置时，从进程环境读取凭据，值须为 1 至 4096 个不含空格的可见 ASCII 字节。轮换时先确保进程能读取新旧变量，再发布双引用。用新凭据验证后移除旧引用并重新发布。只修改外部环境文件不能改变运行进程的环境。若整组都无可用凭据，或提交的值同时对应不同调用方，返回 `503`。存在可用凭据但认证未通过时返回 `401`。
 
-调用方额度在鉴权后判断。预检提前返回不消耗调用方额度。模型列表查询、准入后的业务错误均计一次，同一业务请求切换部署不重复计数。超限返回 `429`，`Retry-After` 为剩余秒数向上取整。凭据轮换、同 ID 变更与调额保留当前窗口，删除调用方或重启进程会清空对应计数。
+调用方额度在鉴权后判断。预检提前返回不消耗调用方额度。模型列表查询、准入后的插件拒绝和业务错误均计一次，同一业务请求切换部署不重复计数。先检查并发，再检查 AI 的 TPM，最后检查 RPM。超限返回 `429`，并发已满时 `Retry-After` 为 1 秒，TPM 或 RPM 达限时为窗口剩余秒数向上取整。已开始传输的流不会因调低额度中断。
+
+凭据轮换、同 ID 调额保留当前窗口与在途数。删除再添加或重启进程会重新计数，删除前的旧流结束时不会计入重建的身份。调用方 TPM 不预扣，跨窗口、错误、中断和未报告完整用量时不会补扣。并发请求可能使窗口总量超过阈值。普通代理即使启用 `llm` 观察也不扣调用方 TPM。
 
 ### 5、随完整配置发布 AI 部署
 
@@ -198,7 +210,38 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 
 `aiTargets[].task` 可限制部署接受的任务。空字符串或省略时支持聊天，`openai` 协议还可处理向量。填入 `chat`、`embeddings` 或 `responses` 后只调度指定任务，后两项仅供 `openai` 使用。`POST /v1/responses` 必须显式指定 `task=responses`。业务请求格式见[模型调用 API](./03-ai-api.md)。
 
+`aiTargets[].capabilities` 省略或为 `null` 时按协议适配器能力尝试，空数组关闭全部可选能力。可列出 `tools`、`vision`、`jsonObject`、`jsonSchema`、`stream`、`streamUsage`，区分大小写，不允许重复。`streamUsage` 须同时启用 `stream`。Anthropic 不接受 `jsonObject`，Responses 仅接受 `stream`，向量任务不接受非空声明。建议同别名的每个部署都明确声明，详见[模型能力筛选](../03-config/04-ai-capabilities.md)。
+
 `aiTargets[].tpm` 范围为 0 至 1,000,000,000，默认 0，独立于 `rpm`。两者共用从首个准入请求起算的 60 秒窗口。设置为 0 会关闭对应限制，仍累计窗口数据。成功响应结束并取得完整用量后，网关将输入与输出 Token 之和记入准入窗口。达到或超过上限后，该部署暂停接收新请求。在途请求可继续，跨窗口返回的用量只计入累计值。并发、缺失用量和长流都会影响实际消耗，不能据此保证硬性计费上限。
+
+### 6、维护上游和调整尝试时限
+
+| 配置字段 | 启用条件与影响 |
+|---|---|
+| `services[].healthHost` | 仅在 HTTP、HTTPS 或 h2c 已配置 `healthPath` 时可填，默认空字符串。填主机或 IP，可带端口，IPv6 用方括号。只覆盖探活 Host 或 HTTP/2 的 `:authority`，不改变业务请求、连接地址和 TLS 校验名称 |
+| `services[].attemptTimeoutMs` | 0 或省略时每次尝试只受剩余总时限约束。非零时最多等到单次与剩余总时限中更早的一项。不可大于 `timeoutMs` 的有效值，后者缺省或 0 为 30000 毫秒 |
+| `services[].endpoints[].drain` | 默认 `false`。设为 `true` 并发布后，新请求和重试跳过该节点，已开始的传输与主动探测保留。所有节点都不可选时 HTTP 代理返回 `503` |
+
+例如，`timeoutMs=5000`、`attemptTimeoutMs=2000`、`retries=1` 让首个节点等候最多两秒，留出时间给符合重试条件的请求。已开始传输的正文不受该时限约束。单次时限不扩大可重试范围。维护期间按服务和节点检查 `health[].inFlight`，先排空再删除。细则见[节点维护](../04-modules/05-maintenance.md)与[探活和地址切换](../04-modules/03-dns.md)。
+
+### 7、绑定本机授权和计量插件
+
+在 `policies[]` 中声明可选 `plugin`。例如下列策略用本机插件授权并发送完成报告，客户端的业务凭据仍由已有内置策略处理。
+
+```json
+{"id":"accounting","plugin":{"id":"meter-v1","timeoutMs":500,"credential":"none","report":true}}
+```
+
+若使用[示例计量插件](./04-plugins.md)，路由还需有已配置的 `consumers`。HTTP 类路由最多绑定一个插件，AI 路由始终需要内置业务鉴权。发布前由运维人员在专用目录安装并启动插件，设置 `GATEPINE_PLUGIN_DIR`。预览和发布校验绑定，不调用插件。移除字段或置为 `null` 即解除绑定，请先确认替代鉴权生效。
+
+| 字段 | 约束 |
+|---|---|
+| `id` | 1 至 32 个 ASCII 字母、数字、短横线或下划线。只填插件名，网关在专用目录查找同名 `.sock` |
+| `timeoutMs` | 0 或省略时每次调用限时 500 毫秒，显式设置可为 1 至 5000 毫秒 |
+| `credential` | 默认空字符串，与 `none` 均不传凭据。普通 HTTP 路由可设为 `bearer`，仅向插件提供单个业务 Bearer 并从回源请求移除。AI 路由禁止转交 Bearer |
+| `report` | 默认 `false`。开启时授权前先预留名额，准入后在 HTTP 终态报告一次。名额不足时拒绝新请求 |
+
+授权只发生在内置策略放行之后、执行路由动作之前。插件拒绝、通信失败或容量不足时不回源。完成通知可能重复或丢失，不构成可靠的扣费凭据。部署、升级、停用和恢复要求见[本机插件运维](../04-modules/04-extensions.md)。
 
 ## 四、查询历史和恢复配置
 
@@ -235,10 +278,14 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 | 接口 | 调用约定 |
 |---|---|
 | `POST /certificates/import` | 提交 `id`、`certPem` 和 `keyPem`。证书链上限 1 MiB，私钥上限 64 KiB。保存返回的 `id`、`certFile` 和 `keyFile`，将该对象写入 `config.certificates`，由 HTTPS 监听器引用，再预览发布 |
-| `GET /certificates` | 只列当前配置引用的证书。读取失败的条目返回 `status=unavailable` 和空 `expiresAt`。轮换步骤见[证书轮换](../05-maintenance/03-certificates.md) |
-| `GET /metrics` | 返回进程计数、最近 60 个分钟桶、路由统计、最多 100 条近期日志和上游状态。`rssBytes` 是进程常驻内存，读取失败或不支持的平台返回 0 |
+| `GET /certificates` | 只列当前配置引用的证书，每行 `revision` 为读取配置的版本。证书读取失败时返回 `status=unavailable` 和空 `expiresAt`。轮换步骤见[证书轮换](../05-maintenance/03-certificates.md) |
+| `GET /metrics` | 返回进程计数、最近 60 个分钟桶、路由统计、最多 100 条近期日志和上游状态。`revision` 是读取资源信息时的配置版本，累计数据可跨版本。`rssBytes` 是进程常驻内存，读取失败或不支持的平台返回 0 |
 | `GET /metrics/prometheus` | 使用管理凭据拉取 Prometheus 0.0.4 文本，可为采集器签发仅含 `metrics:read` 的 `viewer` 访问密钥 |
 | `GET /audit` | 合并配置事件和最近 200 条身份事件，按时间倒序返回最多 300 条。`user.role`、`user.disable`、`user.enable` 分别记录角色变更、停用和启用。变更原因会进入审计，避免填写密钥 |
+
+启用 `GATEPINE_RENEWAL_DIR` 后，证书条目另带 `renewal`。任务状态 `checking`、`not_due`、`unchanged`、`deployed`、`failed` 依次表示检查中、未到续期时间、无需变更、已发布、失败。报告缺失或无效时仅返回 `{"status":"unavailable"}`，不会因此判定证书失效。未配置目录时省略 `renewal`。
+
+有效报告的 `version=1`、`id`、`attemptedAt` 和 `warning` 均会返回。`not_due`、`unchanged`、`deployed` 必须带检查版本 `revision` 与 `lastSuccessAt`，检查版本可能早于当前配置版本。最近成功检查时间可以来自元数据检查，核对实际握手应单独看 `lastVerifiedAt`。`unchanged` 和 `deployed` 必须有这个字段且与 `lastSuccessAt` 相同。循环模式可有 `nextCheckAt`。时间均为 UTC 秒精度，未取得的可选字段省略。失败时用 `errorCode` 定位阶段，具体取值见[接口定义](./openapi.yaml)。
 
 ## 六、区分业务并发与请求统计
 
@@ -281,6 +328,7 @@ HTTP 记录可读取 `logs[].reason`。四层事件可以省略该字段。排�
 | `idle_timeout`、`stream_error`、`cancelled` | 等待正文空闲超时、流处理出错或取消。客户端可能已收到响应头，结束记录可分别为 `504`、`502`、`499`。AI 非流式响应在完成 JSON 解析前空闲超时可记录 `502 idle_timeout` |
 | `invalid_request`、`invalid_source`、`unmatched` | 请求不符合要求、可信代理来源链无效、没有匹配路由 |
 | `forbidden`、`policy`、`body_limit`、`preflight` | 普通代理服务的来源拒绝、策略返回、请求体超限、跨域预检响应 |
+| `plugin_denied`、`plugin_unavailable` | 插件拒绝或授权参数无效、插件故障或容量已满。结合 `plugins` 计数判断原因 |
 | `static`、`redirect`、`ai` | 静态资源、重定向或 AI 路由处理。结合状态码判断是否成功 |
 | `internal`、`shutdown` | 内部处理失败、服务停机 |
 
@@ -292,7 +340,8 @@ HTTP 记录可读取 `logs[].reason`。四层事件可以省略该字段。排�
 - `services[].maxInFlight` 为 0 至 1,000,000，默认 0 关闭。达到上限时立即拒绝新回源并返回 `503`，不等待队列，也不把节点标为故障。名额持续至上游正文结束、取消或升级后的 WebSocket 连接结束。原生 gRPC 的本地并发拒绝在客户端表现为 `UNAVAILABLE`，日志仍保留 503 和 `service_busy`。
 - `services[].responseIdleMs` 为 0 至 86,400,000 毫秒，默认 0 关闭。收到响应头后，仅在等待下一段上游正文时计时，收到数据后重新计时。下游背压和升级后的 WebSocket 不使用该定时器。超时不重放请求，不改写已发出的响应头，不作为健康检查失败。
 - 每行带有上述两个阈值、当前占用 `inFlight`、累计并发拒绝数 `rejected` 和累计正文超时数 `idleTimeouts`。同 ID 调额或变更地址保留状态。两项均关闭时不追溯这段时间内新接入的流。移除服务后再添加会重新计数。
-- `consumers[]` 以 `policy` 和 `consumer` 标识调用方，包含当前 `rpm`、本窗口准入数 `windowRequests`、累计准入数 `requests` 和累计因该调用方超额而拒绝的次数 `rejected`。这组计数不含凭据明文，也不统计鉴权未通过的请求。部署的限额和尝试次数另见 `ai.targets`。
+- `health[]` 按 `service` 和 `endpoint` 给出节点状态。`healthy` 表示当前未被健康规则摘除，`drain` 是独立的人工维护标记。`healthy=true` 且 `drain=false` 才可能接收新请求，实际选择还看主备与权重。节点 `inFlight` 包含连接尝试、在途请求和已有会话，不含空闲连接和主动探活。它不依赖是否开启服务并发保护。
+- `consumers[]` 以 `policy` 和 `consumer` 标识调用方。读取当前阈值 `rpm`、`maxConcurrency`、`tpm`，对照活动请求 `active`、本窗口准入数 `windowRequests`、本窗口已知 AI 用量 `windowTokens` 和跨窗口上报次数 `lateUsage`。累计准入为 `requests`，累计额度拒绝 `rejected` 包含并发拒绝 `concurrencyRejected`、TPM 拒绝 `tokenRejected` 和 RPM 拒绝。鉴权失败不计入这组数字。
 
 ### 3、判断回源池是否频繁淘汰
 
@@ -302,7 +351,7 @@ HTTP 记录可读取 `logs[].reason`。四层事件可以省略该字段。排�
 |---|---|
 | `capacity`、`registered` | 注册表默认容量为 256 个池键，`GATEPINE_POOL_KEYS` 可设置 1 至 1024。后者为当前登记的键数。每个池可容纳多条连接 |
 | `reactors` | 当前登记的键涉及的独立 I/O 运行时数。仅统计当前有池的运行时 |
-| `created`、`evicted` | 进程启动以来创建的池数，以及因注册表容量限制而淘汰的池数。重建同一个键时重新计入创建数 |
+| `created`、`evicted` | 进程启动以来注册池键的次数，以及因容量限制淘汰池键的次数。同一键被淘汰后再注册会增加 `created`。保留原键的 DNS 地址换代只替换传输对象，不增加这两项 |
 | `idleLimit` | 每池基础空闲上限，默认 32。显式设置 `GATEPINE_POOL_IDLE` 时，按指定的 1 至 256 执行固定上限 |
 | `reserveCapacity`、`reserveInUse` | 明文 HTTP/1.1 各池共享的空闲连接余量上限和当前借用数。默认全实例共享 256 个名额，显式设置 `GATEPINE_POOL_IDLE` 后两项均为 0 |
 
@@ -310,19 +359,24 @@ HTTP 记录可读取 `logs[].reason`。四层事件可以省略该字段。排�
 
 ### 4、读取推理服务统计
 
-普通代理仅在上游服务设置 `llm=true` 时采集推理统计，支持 `http`、`https`、`h2c`，默认关闭。AI 路由自动观察实际选中服务返回的推理响应。模型列表由网关本地生成，不计入推理统计。首条记录前 `GET /metrics` 省略 `llm`。有记录时 `llm` 返回进程累计值，`llm.services` 按服务 `id` 拆分，最多保留 256 个服务 ID，其余汇入 `<other>`。
+普通代理仅在上游服务设置 `llm=true` 时采集推理统计，支持 `http`、`https`、`h2c`，默认关闭。AI 路由自动观察实际选中服务返回的推理响应。模型列表由网关本地生成，不计入推理统计。开始观察首条 SSE 或结束首次非流式请求前，`GET /metrics` 省略 `llm`。有记录时 `llm` 返回进程累计值，`llm.services` 按服务 `id` 拆分，最多保留 256 个服务 ID，其余汇入 `<other>`。
 
 除请求数、错误数和进出字节数外，整体与服务项共用以下字段。
 
 | 字段 | 解释 |
 |---|---|
 | `inputTokens`、`outputTokens`、`usageSamples` | 前两项为上游报告的输入与输出用量总和。仅统计成功响应中能读取到完整用量的样本。`usageSamples=0` 表示缺少可用样本，不能据此判定消耗为零 |
-| `streams` | 响应类型为 `text/event-stream` 的次数 |
+| `usageUnknown`、`usageCoverage` | 缺少完整用量的已结束请求数及已知用量占比。后者为 `usageSamples / requests`，范围 0 至 1，无终态时为 `null` |
+| `activeStreams`、`peakStreams` | 收到 SSE 响应头后的当前活跃流数量与并发峰值。全局峰值独立统计，不累加各服务峰值 |
+| `streams` | 已结束的 SSE 数，等于 `completedStreams`、`cancelledStreams`、`failedStreams` 之和。正常传输完毕的 2xx 即为完成，未结束即取消单列，其余归为失败 |
 | `firstByteMs` | 有数据帧的请求从开始到首个非空响应数据帧的平均毫秒数，无样本时为 `null`。数据帧可能只含元数据，因此此值不能用作首个模型令牌耗时 |
+| `firstContentSamples`、`firstContentMs` | AI 流式协议转换中首次有效正文或工具参数增量的样本数和平均耗时。普通透传、心跳和角色声明不计入。已观察到增量后中断仍保留此样本 |
+| `firstContentP50Ms`、`firstContentP95Ms` | 同一组首次有效输出样本的估算分位值。单位为毫秒，无样本返回 `null` |
+| `durationP50Ms`、`durationP95Ms` | 所有已结束推理请求总时长的估算分位值，含非流式、失败及取消。单位为毫秒，无样本返回 `null` |
 
 被动观察仅解析未压缩的 `application/json`、`application/*+json` 和 SSE 响应。单个 JSON 或 SSE 事件的观察上限为 64 KiB，整个 SSE 流的观察上限为 8 MiB，最多同时观察 128 个响应。压缩、超限或没有空余观察名额时，仍可累计请求数、字节数等基础统计。只有状态为 2xx 且具备完整用量时才纳入样本，同一响应采用最后一次有效累计值。
 
-AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出用量，大向量响应也能纳入样本。AI 路由的流式适配器在成功结束时提交最后一对完整数字，不需要再次解析或占用被动观察名额。中断、错误或缺少用量时不补算。
+AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出用量，大向量响应也能纳入样本。AI 路由的流式适配器在成功结束时提交最后一对完整数字，不需要再次解析或占用被动观察名额。中断、错误或缺少用量时不补算。采样及分位数边界见[流式观测](../04-modules/06-llm-metrics.md)。
 
 ### 5、核对 AI 部署统计
 
@@ -334,12 +388,32 @@ AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出�
 | `active` | 当前占用的部署并发名额，含流式传输 |
 | `limited` | 当前部署因并发上限、每分钟额度或冷却拒绝尝试的次数。触发全局 AI 限制时尚未选部署，不计入此项 |
 | `quotaLimited` | 因 RPM 或 TPM 达限拒绝的累计次数，包含在 `limited` 中 |
+| `limitedReasons` | 按部署选择时首次命中的 `rpm`、`tpm`、`concurrency`、`cooldown` 归类，四项合计等于 `limited` |
+| `serviceBusy`、`noHealthy` | 服务已满、无可选节点的次数。请求未发出时退回本次部署额度，不计入部署尝试数 |
+| `cancelled` | 在途尝试被取消的次数，已计入 `errors`。上游返回 HTTP 499 不记为本地取消 |
 | `windowRequests`、`windowTokens` | 当前固定窗口内准入的请求数及同窗口成功上报的输入与输出 Token 总数 |
+| `windowExcessTokens`、`usageLate` | 前者为当前窗口已知用量超出 TPM 的部分，未启用软限额或窗口已结束时为 0。后者是已知用量在准入窗口结束后才上报的累计次数 |
 | `windowRemainingSeconds` | 当前窗口剩余秒数，向上取整。窗口未开始或已过期时，三个窗口字段均为 0 |
 | `cooldownSeconds` | 剩余冷却秒数，向上取整。上游返回 `429` 或 `503` 时采用单个 `Retry-After` 十进制秒值，最少 1 秒、最多 300 秒。缺失、重复、日期或无效值按 10 秒处理。已有更长冷却时保留原截止时间 |
 | `inputTokens`、`outputTokens`、`usageSamples` | 按部署累计的输入、输出用量及有效样本数，与 `llm.services` 是同一批响应的不同汇总维度，不能累加作为账单 |
+| `usageUnknown`、`usageMissing` | 所有已结束但缺少完整用量的尝试数，以及其中以 2xx 结束的次数。两项均不含明确上报的零用量 |
+| `usageCoverage` | `usageSamples` 除以已结束的尝试数 `requests - active`，范围 0 至 1，分母为 0 时返回 `null` |
 
-相同部署 ID 下，调整权重、优先级、别名或限额时保留当前计数和冷却状态。变更 `provider`、`serviceId`、`model`、`basePath` 或 `keyEnv` 时重新累计。移除部署后当前统计中不再返回该行。
+相同部署 ID 下，调整能力、权重、优先级、别名或限额时保留当前计数和冷却状态。变更 `provider`、`serviceId`、`model`、`basePath` 或 `keyEnv` 时重新累计。移除部署后当前统计中不再返回该行。
+
+`ai.recent[]` 最多保留 64 条开启 `requestId` 且产生部署决策的记录，最新在前。每条含 `requestId`、`route`、`revision`、`events` 和省略次数 `omitted`。事件按顺序列出最多 5 次跳过和 3 次尝试，含部署 `id`、`reason`、可选的 `status` 和 `cooldownSeconds`。上游响应头不代表长流最终结果，请按请求 ID 关联 `logs`。各原因见[部署决策记录](../03-config/04-ai-capabilities.md)。
+
+### 6、检查插件授权与完成报告
+
+只有启用插件目录时 `GET /metrics` 才返回 `plugins`。计数反映当前进程所有插件的合计值。报告投递与授权相互独立，重启会清空计数。
+
+| 字段 | 如何处理 |
+|---|---|
+| `inFlight`、`concurrencyLimit` | 同时进行的授权数及上限 64。请求正文传输不占授权名额 |
+| `allowed`、`denied` | 授权通过、拒绝次数。拒绝含业务 Bearer 缺失或格式异常等本地错误 |
+| `busy`、`unavailable` | 前者检查授权并发和报告名额，后者检查插件进程、套接字、超时与协议。两类均导致新授权返回 503 |
+| `reportPending`、`reportCapacity` | 已预留、排队中及投递中的报告数与上限 256。长流结束前可能持续占用预留名额 |
+| `reportAcknowledged`、`reportFailed`、`reportRetries` | 已确认、放弃投递的事件数及额外尝试次数。报告未能送达时核对插件侧持久记录，不能从计数推断所有报告均已完成结算 |
 
 ## 七、处理错误与验证契约
 

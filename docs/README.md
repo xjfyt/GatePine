@@ -1,7 +1,7 @@
 # GatePine 文档中心
 
 > **维护提示** — 增删页面、调整目录或更换维护入口时更新导航
-> **最后验证** — 2026-12-31
+> **最后验证** — 2027-01-01
 
 ## 一、按任务查阅
 
@@ -15,20 +15,41 @@
 | 03 | [配置说明](./03-config/01-configuration.md) | 字段、默认值、依赖关系与校验 |
 | 03 | [单点登录](./03-config/02-single-sign-on.md) | OIDC 配置、本地账号绑定与故障恢复 |
 | 03 | [AI 网关接入](./03-config/03-ai-gateway.md) | 部署、协议和模型别名、回环示例与限制 |
+| 03 | [模型能力与调度](./03-config/04-ai-capabilities.md) | 部署声明、用量覆盖和切换原因 |
 | 04 | [流量处理](./04-modules/01-data-plane.md) | 路由、反代、静态文件、四层转发与资源限制 |
+| 04 | [SSE 与长流](./04-modules/02-streaming.md) | 增量分帧、背压、缓冲回收和结束语义 |
+| 04 | [地址与探活](./04-modules/03-dns.md) | 域名地址变更、HTTP 探活主机与 TLS |
+| 04 | [可选本机扩展](./04-modules/04-extensions.md) | 插件安装、策略、运行边界和故障处理 |
+| 04 | [上游维护](./04-modules/05-maintenance.md) | 节点摘流、在途请求和回源超时 |
+| 04 | [LLM 计量](./04-modules/06-llm-metrics.md) | 首字节与有效输出、长流活动及用量可信范围 |
+| 04 | [UDP 会话](./04-modules/07-udp.md) | 报文预算、回包、拥塞与多地址监听 |
 | 05 | [运维手册](./05-maintenance/01-operations.md) | 运行检查、权限边界、数据保护与故障恢复 |
 | 05 | [迁移工具](./05-maintenance/02-migration.md) | 现有配置的分析范围、操作命令与人工复核项 |
 | 05 | [证书轮换](./05-maintenance/03-certificates.md) | 外部签发、证书导入和客户端验证 |
 | 05 | [性能验证](./05-maintenance/04-performance.md) | 本机采样、压测口径与长稳检查 |
+| 05 | [长流负载验证](./05-maintenance/05-stream-bench.md) | 高并发、长时间输出、慢读、取消与换版 |
+| 05 | [Docker 发现](./05-maintenance/06-discovery.md) | 主机侧筛选标签、离线预览与按组同步 |
+| 05 | [恢复预检](./05-maintenance/07-recovery.md) | 冷复制、完整性、外部依赖与新目录恢复 |
+| 05 | [固定到达率测试](./05-maintenance/08-fixed-rate.md) | 对比客户端调度、漏发和双方端到端延迟 |
 | 06 | [容器部署](./06-build/01-docker.md) | 构建镜像、容器网络与数据卷 |
 | 07 | [设计借鉴](./07-inspired/00-overview.md) | 外部资料、技术取舍与适用范围 |
 | 08 | [工程进度](./08-progress/00-overview.md) | 已完成验证与尚待核实的能力 |
+| 09 | [单机网关与扩展实施计划](./09-archive/plans/2027-01-01-gateway.md) | 长连接、上游、站点排障、可选扩展和工程验证 |
 | 09 | [下一阶段任务清单](./09-archive/plans/2026-12-31-next-stage.md) | 问题复现、功能缺口、优先级与验收条件 |
 | 09 | [历史归档](./09-archive/00-overview.md) | 日期计划、设计与核验记录 |
 | 10 | [管理 API](./10-developer-api/01-management-api.md) | 鉴权、请求与响应、配置发布及回滚 |
 | 10 | [访问密钥](./10-developer-api/02-access-keys.md) | 客户端授权范围、有效期、轮换与撤销 |
 | 10 | [模型调用 API](./10-developer-api/03-ai-api.md) | 业务路由鉴权和数据面契约 |
+| 10 | [Rust 插件开发](./10-developer-api/04-plugins.md) | 版本化本机协议、SDK 与计量示例 |
+| 10 | [路由试算与对照](./10-developer-api/05-simulation.md) | 可重复样例、来源策略、灰度和发布前差异 |
 | 11 | [控制台](./11-hosts/01-console.md) | 导航、管理操作与界面状态 |
+| 11 | [站点详情](./11-hosts/02-sites.md) | 按域名查看线上状态、查看草案和复制站点 |
+| 11 | [运行诊断](./11-hosts/03-observability.md) | 识别连接池压力、请求终态和故障来源 |
+| 11 | [发布样例](./11-hosts/04-simulation.md) | 保存脱敏输入、试算与核对变更 |
+| 11 | [上游服务](./11-hosts/05-service.md) | 配置探活主机、超时与维护节点 |
+| 11 | [策略与插件](./11-hosts/06-policies.md) | 调用方预算、批量绑定与本机扩展 |
+| 11 | [模型运营](./11-hosts/07-ai-dashboard.md) | 能力筛选、请求轨迹、流状态和延迟 |
+| 11 | [续期状态](./11-hosts/08-renewal.md) | 核对最近检查、失联、发布结果与 TLS 验证 |
 
 ## 二、核对当前状态
 

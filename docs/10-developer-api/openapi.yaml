@@ -359,7 +359,8 @@ paths:
       operationId: simulate
       security: *sessionOrKey
       x-access-key-scope: config:read
-      summary: 模拟候选配置的路由匹配
+      summary: 试算候选配置的路由、来源与策略分支
+      description: 只做离线判断，省略 peerIp 时不使用管理客户端地址。试算不执行插件、不扣业务额度、不访问上游。
       requestBody:
         required: true
         content:
@@ -371,6 +372,7 @@ paths:
               host: app.example.org
               path: /api/items
               method: GET
+              peerIp: 127.0.0.1
       responses:
         '200':
           description: 路由试算结果。重定向返回实际状态码，灰度返回两项分流参数，试算不抽样
@@ -378,6 +380,36 @@ paths:
           content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}
         '422': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /admin/v1/simulate/compare:
+    post:
+      operationId: compareSimulation
+      security: *sessionOrKey
+      x-access-key-scope: config:read
+      summary: 批量对照生效配置和草案的请求去向
+      description: |
+        以 baseRevision 核对当前已激活配置，按样例顺序返回两侧的离线结果。试算不发布、不预绑定、不发起业务请求。
+        每项紧凑 JSON 最多 32768 字节，最多 32 项。某侧没有指定监听器时该侧返回 noMatch，两侧均没有该监听器则整批拒绝。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SimulationComparison'}
+            example:
+              baseRevision: 0
+              config: *config
+              samples:
+                - {listenerId: web, host: app.example.org, path: /api/items, peerIp: 127.0.0.1}
+                - {listenerId: web, host: app.example.org, path: /api/items, peerIp: 192.0.2.2}
+      responses:
+        '200':
+          description: 同一版本上的两侧结果。changed 反映试算结果或相关配置的差异，不能保证实际请求成功。
+          headers: *headers
+          content: {application/json: {schema: {$ref: '#/components/schemas/SimulationResults'}}}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {description: 整份请求体超过 8 MiB，减少样例或简化配置}
+        '422': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /admin/v1/publish:
     post:
@@ -482,7 +514,7 @@ paths:
       summary: 读取当前配置中证书的公开信息
       responses:
         '200':
-          description: 单项读取失败时该项状态为 unavailable
+          description: 条目携带所用配置版本，证书读取失败时该项状态为 unavailable。可选的续期报告与证书状态彼此独立。
           headers: *headers
           content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/CertificateInfo'}}}}
         '403': {$ref: '#/components/responses/Error'}
@@ -793,22 +825,77 @@ components:
         action: {type: string}
         detail: {type: string}
         createdAt: {$ref: '#/components/schemas/Time'}
-    Simulation:
+    SimulationSample:
       type: object
       additionalProperties: false
-      required: [config, listenerId]
+      required: [listenerId]
       properties:
-        config: {$ref: '#/components/schemas/Config'}
         listenerId: {$ref: '#/components/schemas/Id'}
         host: {type: string, description: HTTP 和 HTTPS 必填，TLS 透传时表示 SNI}
         path: {type: string, default: /}
         method: {type: string, default: GET}
         headers: {$ref: '#/components/schemas/Fields'}
         query: {$ref: '#/components/schemas/Fields'}
+        peerIp: {type: string, default: '', description: 直接连接网关的 IPv4 或 IPv6 地址，不带端口和网段。可信代理链另填入 headers 的 X-Forwarded-For}
+    Simulation:
+      type: object
+      additionalProperties: false
+      required: [config, listenerId]
+      properties:
+        config: {$ref: '#/components/schemas/Config'}
+        listenerId: {$ref: '#/components/schemas/SimulationSample/properties/listenerId'}
+        host: {$ref: '#/components/schemas/SimulationSample/properties/host'}
+        path: {$ref: '#/components/schemas/SimulationSample/properties/path'}
+        method: {$ref: '#/components/schemas/SimulationSample/properties/method'}
+        headers: {$ref: '#/components/schemas/SimulationSample/properties/headers'}
+        query: {$ref: '#/components/schemas/SimulationSample/properties/query'}
+        peerIp: {$ref: '#/components/schemas/SimulationSample/properties/peerIp'}
+    SimulationComparison:
+      type: object
+      additionalProperties: false
+      required: [baseRevision, config, samples]
+      properties:
+        baseRevision: {$ref: '#/components/schemas/UInt'}
+        config: {$ref: '#/components/schemas/Config'}
+        samples:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items: {$ref: '#/components/schemas/SimulationSample'}
+    SimulationResults:
+      type: object
+      required: [baseRevision, results]
+      properties:
+        baseRevision: {$ref: '#/components/schemas/UInt'}
+        results:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            type: object
+            required: [before, after, changed, changes]
+            properties:
+              before: {$ref: '#/components/schemas/Match', description: 生效配置的结果}
+              after: {$ref: '#/components/schemas/Match', description: 草案的结果}
+              changed: {type: boolean, description: 结果或关联配置是否有变化。单独修改备注不算变化}
+              changes: {$ref: '#/components/schemas/Strings', description: 供人工核对的变化说明}
+    SimulationBranch:
+      type: object
+      required: [serviceId, percent, outcome, reasons, onlineChecks]
+      properties:
+        serviceId: {type: string, description: 无固定服务时为空}
+        percent: {type: integer, minimum: 0, maximum: 100, description: 此分支占比。100% 灰度仍保留占比为 0 的主分支}
+        outcome: {type: string, enum: [pass, deny, preflight, redirect, unknown, noMatch], description: pass 表示已通过可离线判断的条件}
+        status: {type: integer, minimum: 100, maximum: 599, description: 仅在能推导本地 HTTP 响应时提供。在线步骤可能提前拒绝}
+        reasons: {$ref: '#/components/schemas/Strings'}
+        onlineChecks: {$ref: '#/components/schemas/Strings', description: 需单独在线核验的条件}
     Match:
       type: object
-      required: [routeId, action, target, path, reasons]
+      required: [routeId, action, target, path, reasons, peerSource, policyIds, branches]
       properties:
+        peerSource: {type: string, enum: [direct, forwarded, invalid, unknown], description: 直连、可信转发链、来源链错误或未确定}
+        policyIds: {type: array, maxItems: 16, items: {$ref: '#/components/schemas/Id'}, description: 按配置顺序列出绑定的策略，部分步骤可能提前结束}
+        branches: {type: array, minItems: 1, maxItems: 2, items: {$ref: '#/components/schemas/SimulationBranch'}, description: 有灰度时依次列主服务与灰度服务}
         routeId: {type: string, description: 未命中时为空字符串}
         action: {type: string, enum: [proxy, static, redirect, ai, noMatch]}
         target: {type: string, description: 主服务 ID、挂载目录或去掉查询与片段的重定向地址。AI 动作返回路由 ID，试算不选择模型部署}
@@ -878,6 +965,14 @@ components:
           default: ''
           enum: ['', chat, embeddings, responses]
           description: 空值兼容原有聊天和 openai 向量请求。显式指定后只参加该任务的调度，responses 须显式启用
+        capabilities:
+          type: [array, 'null']
+          maxItems: 6
+          uniqueItems: true
+          items: {type: string, enum: [tools, vision, jsonObject, jsonSchema, stream, streamUsage]}
+          description: 省略或 null 交给协议适配器判断。空数组关闭六项可选能力。显式数组要求同时具备本次请求用到的全部能力
+          if: {type: array, contains: {const: streamUsage}}
+          then: {contains: {const: stream}}
         serviceId:
           $ref: '#/components/schemas/Id'
           description: 绑定 HTTP(S) 服务。禁止 preserveHost 和自定义 serverName，非回环上游要求使用 HTTPS 并绑定密钥
@@ -904,6 +999,12 @@ components:
       allOf:
         - if: {required: [task], properties: {task: {enum: [embeddings, responses]}}}
           then: {properties: {provider: {const: openai}}}
+        - if: {required: [task], properties: {task: {const: embeddings}}}
+          then: {properties: {capabilities: {maxItems: 0}}}
+        - if: {required: [task], properties: {task: {const: responses}}}
+          then: {properties: {capabilities: {items: {const: stream}}}}
+        - if: {properties: {provider: {const: anthropic}}}
+          then: {properties: {capabilities: {items: {not: {const: jsonObject}}}}}
     Listener:
       type: object
       additionalProperties: false
@@ -955,14 +1056,21 @@ components:
         protocol: {type: string, enum: [http, https, h2c, tcp, udp]}
         endpoints: {type: array, minItems: 1, maxItems: 256, items: {$ref: '#/components/schemas/Endpoint'}}
         healthPath: {type: string, description: HTTP 使用规范路径，TCP 使用 tcp，UDP 留空}
-        timeoutMs: {type: integer, minimum: 0, maximum: 3600000, default: 0}
+        healthHost: {type: string, maxLength: 259, default: '', description: 已启用 HTTP 探活时覆盖 Host 或 HTTP/2 的 :authority，主机名或 IP 可附带端口。不改变连接地址、TLS SNI 和证书校验名称}
+        timeoutMs: {type: integer, minimum: 0, maximum: 3600000, default: 0, description: 建连或等候响应头的总时限，单位毫秒，0 使用 30000}
+        attemptTimeoutMs: {type: integer, minimum: 0, maximum: 3600000, default: 0, description: 每次尝试的毫秒上限，不能超过有效的总时限。0 仅受总时限约束，不限制响应正文时长}
         maxInFlight: {type: integer, minimum: 0, maximum: 1000000, default: 0, description: 单服务在途回源上限。0 关闭，已满时立即返回 503。升级后的 WebSocket 仍占用名额}
         responseIdleMs: {type: integer, minimum: 0, maximum: 86400000, default: 0, description: 等待上游响应正文的空闲上限，单位毫秒。0 关闭，不含下游背压及升级后的 WebSocket}
         retries: {type: integer, minimum: 0, maximum: 5, default: 0}
         preserveHost: {type: boolean, default: false}
         serverName: {type: string, description: 仅 HTTPS 上游可指定}
       if: {properties: {protocol: {enum: [tcp, udp]}}}
-      then: {properties: {llm: {const: false}, maxInFlight: {const: 0}, responseIdleMs: {const: 0}}}
+      then: {properties: {llm: {const: false}, maxInFlight: {const: 0}, responseIdleMs: {const: 0}, healthHost: {const: ''}}}
+      allOf:
+        - if: {required: [healthHost], properties: {healthHost: {minLength: 1}}}
+          then: {required: [healthPath], properties: {healthPath: {minLength: 1}}}
+        - if: {properties: {timeoutMs: {const: 0}}}
+          then: {properties: {attemptTimeoutMs: {maximum: 30000}}}
     Endpoint:
       type: object
       additionalProperties: false
@@ -972,6 +1080,7 @@ components:
         port: {$ref: '#/components/schemas/Port'}
         weight: {type: integer, minimum: 0, maximum: 1000, description: 省略或 0 按 1 处理}
         backup: {type: boolean, default: false}
+        drain: {type: boolean, default: false, description: 人工维护。新请求与重试跳过此节点，原有流继续，主动探活保留}
     Route:
       type: object
       additionalProperties: false
@@ -1074,6 +1183,18 @@ components:
           items: {$ref: '#/components/schemas/AiModelName'}
           description: 允许使用的公开模型别名。空列表不额外收窄范围，仅对 AI 路由生效
         rpm: {type: integer, minimum: 0, maximum: 1000000, default: 0, description: 每个实例中该策略与调用方共享的 60 秒请求上限。0 不限制，仍计量}
+        maxConcurrency: {type: integer, minimum: 0, maximum: 1000000, default: 0, description: 同一策略与调用方共享的 HTTP 在途上限，0 关闭限制。升级到 WebSocket 后只统计握手}
+        tpm: {type: integer, minimum: 0, maximum: 4294967295, default: 0, description: 仅限 AI 路由。成功且在准入窗口内上报的 Token 总量达到阈值后暂停新请求。0 关闭软限制}
+    PluginBinding:
+      type: [object, 'null']
+      additionalProperties: false
+      required: [id]
+      description: 仅 HTTP 类路由，每条路由最多一个本机插件。省略或 null 关闭。预览与发布需启用 GATEPINE_PLUGIN_DIR
+      properties:
+        id: {type: string, minLength: 1, maxLength: 32, pattern: '^[A-Za-z0-9_-]+$', description: 专用目录中的套接字名称，不含 .sock}
+        timeoutMs: {type: integer, minimum: 0, maximum: 5000, default: 0, description: 每次插件调用的总毫秒数，0 使用 500}
+        credential: {type: string, enum: ['', none, bearer], default: '', description: 空值或 none 不转交凭据。bearer 消费一个业务 Authorization Bearer，AI 路由禁用此选项}
+        report: {type: boolean, default: false, description: 授权前预留完成事件名额。可能重复投递或丢失，需按请求 ID 去重与对账}
     Policy:
       type: object
       additionalProperties: false
@@ -1086,6 +1207,7 @@ components:
         ratePerSecond: {type: integer, minimum: 0, maximum: 1000000}
         maxBodyBytes: {type: integer, minimum: 0, maximum: 17179869184}
         apiKeyEnv: {type: string, maxLength: 128, pattern: '^(GATEPINE_KEY_[A-Z0-9_]+)?$'}
+        plugin: {$ref: '#/components/schemas/PluginBinding'}
         consumers:
           type: array
           default: []
@@ -1138,14 +1260,48 @@ components:
         keyFile: {type: string, pattern: '^[A-Za-z0-9_-][A-Za-z0-9._-]{0,254}$'}
     CertificateInfo:
       type: object
-      required: [id, subject, names, expiresAt, daysLeft, status]
+      required: [id, revision, subject, names, expiresAt, daysLeft, status]
       properties:
         id: {$ref: '#/components/schemas/Id'}
+        revision: {$ref: '#/components/schemas/UInt', description: 读取证书引用时的生效配置版本}
+        renewal: {$ref: '#/components/schemas/Renewal', description: 启用 GATEPINE_RENEWAL_DIR 后读取的本机任务报告}
         subject: {type: string}
         names: {$ref: '#/components/schemas/Strings'}
         expiresAt: {anyOf: [{$ref: '#/components/schemas/Time'}, {const: ''}]}
         daysLeft: {type: integer}
         status: {type: string, enum: [valid, expiring, pending, expired, unavailable]}
+    RenewalTime:
+      type: string
+      format: date-time
+      pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$'
+      description: UTC 秒精度时间
+    Renewal:
+      oneOf:
+        - type: object
+          required: [status]
+          properties:
+            status: {const: unavailable, description: 报告不可读或无法确认，与证书本身的状态独立}
+        - type: object
+          required: [version, id, status, attemptedAt, warning]
+          properties:
+            version: {const: 1}
+            id: {$ref: '#/components/schemas/Id'}
+            status: {type: string, enum: [checking, not_due, unchanged, deployed, failed]}
+            attemptedAt: {$ref: '#/components/schemas/RenewalTime'}
+            warning: {type: boolean, description: 最近一次检查是否触发预警}
+            lastSuccessAt: {$ref: '#/components/schemas/RenewalTime', description: 最近一次成功检查，可包含未到续期时间的元数据检查}
+            lastVerifiedAt: {$ref: '#/components/schemas/RenewalTime', description: 最近一次成功核对实际握手。unchanged 与 deployed 状态下与 lastSuccessAt 相同}
+            nextCheckAt: {$ref: '#/components/schemas/RenewalTime', description: 循环模式本次处理结束后计划的下次检查时间}
+            revision: {$ref: '#/components/schemas/UInt', description: 本次任务关联的配置版本，可能已被其他版本覆盖}
+            errorCode: {type: string, enum: [access, metadata, issue, inspect, import, preview, publish, tls_rollback, rollback_unconfirmed]}
+          if: {properties: {status: {const: failed}}}
+          then: {required: [errorCode]}
+          else: {not: {required: [errorCode]}}
+          allOf:
+            - if: {properties: {status: {enum: [not_due, unchanged, deployed]}}}
+              then: {required: [revision, lastSuccessAt]}
+            - if: {properties: {status: {enum: [unchanged, deployed]}}}
+              then: {required: [lastVerifiedAt]}
     Traffic:
       type: object
       required: [requests, errors, bytesIn, bytesOut]
@@ -1162,22 +1318,75 @@ components:
       allOf:
         - {$ref: '#/components/schemas/Traffic'}
         - type: object
-          required: [inputTokens, outputTokens, usageSamples, streams, firstByteMs]
+          required: [inputTokens, outputTokens, usageSamples, usageUnknown, usageCoverage, streams, activeStreams, peakStreams,
+            completedStreams, failedStreams, cancelledStreams, firstByteMs, firstContentSamples, firstContentMs,
+            firstContentP50Ms, firstContentP95Ms, durationP50Ms, durationP95Ms]
           properties:
             inputTokens: {$ref: '#/components/schemas/UInt'}
             outputTokens: {$ref: '#/components/schemas/UInt'}
             usageSamples: {$ref: '#/components/schemas/UInt', description: 获得真实用量的样本数，0 表示没有用量样本}
-            streams: {$ref: '#/components/schemas/UInt'}
+            usageUnknown: {$ref: '#/components/schemas/UInt', description: 已结束但未获得完整用量的请求数，含取消和失败}
+            usageCoverage: {type: [number, 'null'], minimum: 0, maximum: 1, description: usageSamples 除以 requests，尚无已结束请求时为 null}
+            streams: {$ref: '#/components/schemas/UInt', description: 已结束的 SSE 次数，等于正常结束、失败和取消之和}
+            activeStreams: {$ref: '#/components/schemas/UInt', description: 已收到 SSE 响应头且尚未结束的流}
+            peakStreams: {$ref: '#/components/schemas/UInt', description: 同时活跃流数量峰值。全局峰值独立统计}
+            completedStreams: {$ref: '#/components/schemas/UInt', description: 正常结束且最终 HTTP 状态为 2xx 的流}
+            failedStreams: {$ref: '#/components/schemas/UInt', description: 取消之外的非 2xx 终态流}
+            cancelledStreams: {$ref: '#/components/schemas/UInt', description: 未结束即被取消的流}
             firstByteMs: {type: [number, 'null'], minimum: 0, description: 平均首个非空响应数据帧耗时，单位毫秒，无样本时为 null}
+            firstContentSamples: {$ref: '#/components/schemas/UInt', description: AI 流式协议转换中识别到非空正文或工具参数增量的已结束请求数}
+            firstContentMs: {type: [number, 'null'], minimum: 0, description: 首次有效增量平均耗时，单位毫秒，无样本时为 null}
+            firstContentP50Ms: {type: [number, 'null'], minimum: 0, description: 首次有效增量耗时的估算 P50，单位毫秒}
+            firstContentP95Ms: {type: [number, 'null'], minimum: 0, description: 首次有效增量耗时的估算 P95，单位毫秒}
+            durationP50Ms: {type: [number, 'null'], minimum: 0, description: 已结束推理请求总耗时的估算 P50，单位毫秒}
+            durationP95Ms: {type: [number, 'null'], minimum: 0, description: 已结束推理请求总耗时的估算 P95，单位毫秒}
+    AiDecision:
+      type: object
+      required: [requestId, revision, route, events, omitted]
+      properties:
+        requestId: {type: string, format: uuid}
+        revision: {$ref: '#/components/schemas/UInt'}
+        route: {$ref: '#/components/schemas/Id'}
+        omitted: {$ref: '#/components/schemas/UInt', description: 超出事件容量而省略的条数}
+        events:
+          type: array
+          minItems: 1
+          maxItems: 8
+          description: 最多 5 条跳过和 3 条尝试，按本次调度顺序排列
+          items:
+            type: object
+            required: [id, reason]
+            properties:
+              id: {$ref: '#/components/schemas/Id', description: 决策发生时的部署 ID}
+              reason:
+                type: string
+                enum: [capability, unsupported, credentials, changed, rpm, tpm, concurrency, cooldown, service_busy, no_healthy,
+                  provider_response, provider_error, transport_error]
+              status: {type: integer, minimum: 100, maximum: 999, description: 回源响应头或本地错误状态，不等于最终流状态}
+              cooldownSeconds: {type: integer, minimum: 1, maximum: 300, description: 本次对应的冷却秒数}
     AiTargetStats:
       type: object
-      required: [id, requests, errors, active, limited, quotaLimited, windowRequests, windowTokens, windowRemainingSeconds, cooldownSeconds, inputTokens, outputTokens, usageSamples]
+      required: [id, requests, errors, active, limited, limitedReasons, quotaLimited, windowRequests, windowTokens, windowRemainingSeconds,
+        cooldownSeconds, inputTokens, outputTokens, usageSamples, usageUnknown, usageMissing, usageCoverage, usageLate,
+        windowExcessTokens, cancelled, serviceBusy, noHealthy]
       properties:
         id: {$ref: '#/components/schemas/Id', description: 与 aiTargets 中的部署 ID 关联}
         requests: {$ref: '#/components/schemas/UInt'}
         errors: {$ref: '#/components/schemas/UInt'}
         active: {$ref: '#/components/schemas/UInt', description: 占用部署并发名额的请求数}
         limited: {$ref: '#/components/schemas/UInt', description: 本地部署限制触发次数}
+        limitedReasons:
+          type: object
+          required: [rpm, tpm, concurrency, cooldown]
+          description: 部署限制次数按首次命中的限制拆分，四项之和为 limited
+          properties:
+            rpm: {$ref: '#/components/schemas/UInt'}
+            tpm: {$ref: '#/components/schemas/UInt'}
+            concurrency: {$ref: '#/components/schemas/UInt'}
+            cooldown: {$ref: '#/components/schemas/UInt'}
+        serviceBusy: {$ref: '#/components/schemas/UInt', description: 回源前服务已满的累计次数}
+        noHealthy: {$ref: '#/components/schemas/UInt', description: 回源前无可用节点的累计次数}
+        cancelled: {$ref: '#/components/schemas/UInt', description: 在途尝试被取消的次数，已计入 errors}
         quotaLimited: {$ref: '#/components/schemas/UInt', description: 因 RPM 或 TPM 达限拒绝的累计次数，包含在 limited 中}
         windowRequests: {$ref: '#/components/schemas/UInt', description: 当前固定窗口内准入的尝试次数}
         windowTokens: {$ref: '#/components/schemas/UInt', description: 当前窗口内准入并已上报的输入和输出 Token 合计}
@@ -1186,6 +1395,11 @@ components:
         inputTokens: {$ref: '#/components/schemas/UInt'}
         outputTokens: {$ref: '#/components/schemas/UInt'}
         usageSamples: {$ref: '#/components/schemas/UInt', description: 读到输入和输出用量的成功样本数}
+        usageUnknown: {$ref: '#/components/schemas/UInt', description: 已结束但未读到可信用量的尝试数，含取消和失败}
+        usageMissing: {$ref: '#/components/schemas/UInt', description: 未知用量中以 2xx 结束的次数}
+        usageLate: {$ref: '#/components/schemas/UInt', description: 已知用量中跨窗口上报的次数}
+        usageCoverage: {type: [number, 'null'], minimum: 0, maximum: 1, description: 已知用量占已结束尝试的比例，尚无终态时为 null}
+        windowExcessTokens: {$ref: '#/components/schemas/UInt', description: 本窗口已知用量超出当前 TPM 的部分，关闭软限额时为 0}
     ServiceLimit:
       type: object
       required: [service, maxInFlight, responseIdleMs, inFlight, rejected, idleTimeouts]
@@ -1198,14 +1412,39 @@ components:
         idleTimeouts: {$ref: '#/components/schemas/UInt', description: 等待响应正文超时的累计次数}
     ConsumerMetrics:
       type: object
-      required: [policy, consumer, rpm, windowRequests, requests, rejected]
+      required: [policy, consumer, rpm, tpm, maxConcurrency, active, windowRequests, windowTokens, requests,
+        rejected, lateUsage, concurrencyRejected, tokenRejected]
       properties:
         policy: {$ref: '#/components/schemas/Id'}
         consumer: {$ref: '#/components/schemas/Id'}
         rpm: {$ref: '#/components/schemas/Consumer/properties/rpm'}
+        tpm: {$ref: '#/components/schemas/Consumer/properties/tpm'}
+        maxConcurrency: {$ref: '#/components/schemas/Consumer/properties/maxConcurrency'}
+        active: {$ref: '#/components/schemas/UInt', description: 已获准且未结束的 HTTP 请求数}
+        windowTokens: {$ref: '#/components/schemas/UInt', description: 同一窗口准入并上报的 AI 请求的已知 Token 总数}
+        lateUsage: {$ref: '#/components/schemas/UInt', description: 跨窗口上报的已知 AI 用量次数，不扣下一窗口用量}
+        concurrencyRejected: {$ref: '#/components/schemas/UInt', description: 因调用方在途请求达到上限而拒绝的次数}
+        tokenRejected: {$ref: '#/components/schemas/UInt', description: 因调用方 Token 达到上限而拒绝的次数}
         windowRequests: {$ref: '#/components/schemas/UInt', description: 当前 60 秒窗口内已准入的请求数}
         requests: {$ref: '#/components/schemas/UInt', description: 累计准入数，包括查询模型与后续处理失败的请求}
-        rejected: {$ref: '#/components/schemas/UInt', description: 因该调用方请求额度不足而拒绝的累计次数}
+        rejected: {$ref: '#/components/schemas/UInt', description: 该调用方并发、TPM 与 RPM 三项额度拒绝的累计次数}
+    PluginMetrics:
+      type: object
+      description: 本机插件授权和报告的全进程统计，未启用插件目录时省略
+      required: [concurrencyLimit, inFlight, allowed, denied, unavailable, busy, reportCapacity,
+        reportPending, reportAcknowledged, reportFailed, reportRetries]
+      properties:
+        concurrencyLimit: {type: integer, const: 64}
+        inFlight: {type: integer, minimum: 0, maximum: 64, description: 仍在处理的授权}
+        allowed: {$ref: '#/components/schemas/UInt', description: 放行次数}
+        denied: {$ref: '#/components/schemas/UInt', description: 插件拒绝及方法名或业务凭据本地校验失败次数}
+        unavailable: {$ref: '#/components/schemas/UInt', description: 插件通信或协议失败次数}
+        busy: {$ref: '#/components/schemas/UInt', description: 授权或报告容量不足次数}
+        reportCapacity: {type: integer, const: 256}
+        reportPending: {type: integer, minimum: 0, maximum: 256, description: 已预留、排队中或投递中的完成事件}
+        reportAcknowledged: {$ref: '#/components/schemas/UInt', description: 已收到确认的事件数}
+        reportFailed: {$ref: '#/components/schemas/UInt', description: 已尝试后放弃投递的事件数}
+        reportRetries: {$ref: '#/components/schemas/UInt', description: 额外投递尝试次数}
     UpstreamPools:
       type: object
       description: HTTP 类回源池汇总，仅按池键计数，无法据此推断套接字数。创建和淘汰计数在进程重启后重新开始。
@@ -1214,7 +1453,7 @@ components:
         capacity: {type: integer, minimum: 1, maximum: 1024, description: 池键注册表容量，默认 256，可通过 GATEPINE_POOL_KEYS 设置}
         registered: {$ref: '#/components/schemas/UInt', description: 当前登记的池键数}
         reactors: {$ref: '#/components/schemas/UInt', description: 当前登记的池键涉及的独立 I/O 运行时数}
-        created: {$ref: '#/components/schemas/UInt', description: 进程累计建池数}
+        created: {$ref: '#/components/schemas/UInt', description: 进程累计注册池键次数，淘汰后重新注册计入，同一键内 DNS 换代不增加}
         evicted: {$ref: '#/components/schemas/UInt', description: 进程累计因容量限制淘汰的池数}
         idleLimit: {type: integer, minimum: 1, maximum: 256, description: 每池基础空闲连接上限，默认 32}
         reserveCapacity: {$ref: '#/components/schemas/UInt', description: 明文 HTTP/1.1 共享空闲余量，默认 256，显式设置 GATEPINE_POOL_IDLE 后为 0}
@@ -1223,10 +1462,12 @@ components:
       allOf:
         - {$ref: '#/components/schemas/Traffic'}
         - type: object
-          required: [ready, active, startedAt, uptimeSeconds, p50Ms, p90Ms, p95Ms, p99Ms, avgMs, rssBytes, cpuPercent,
+          required: [ready, revision, active, startedAt, uptimeSeconds, p50Ms, p90Ms, p95Ms, p99Ms, avgMs, rssBytes, cpuPercent,
             connections, upstreamPools, serviceLimits, consumers, rps, statusCodes, protocols, latencyBuckets, series, routes, services, apis, logs, health]
           properties:
             ready: {type: boolean}
+            revision: {$ref: '#/components/schemas/UInt', description: 读取当前资源时的配置版本，累计计数和日志可以跨版本}
+            plugins: {$ref: '#/components/schemas/PluginMetrics'}
             active: {$ref: '#/components/schemas/UInt', description: 正在处理的 HTTP 请求和四层会话总数}
             startedAt: {type: string, format: date-time, description: 本次进程指标窗口起点}
             uptimeSeconds: {$ref: '#/components/schemas/UInt'}
@@ -1317,14 +1558,19 @@ components:
             ai:
               type: object
               description: 当前 AI 部署的尝试与限额统计。未配置部署时省略
-              required: [targets]
+              required: [targets, recent]
               properties:
+                recent:
+                  type: array
+                  maxItems: 64
+                  items: {$ref: '#/components/schemas/AiDecision'}
+                  description: 最新的部署决策在前，仅记录开启 requestId 且有调度事件的 AI 请求
                 targets:
                   type: array
                   maxItems: 512
                   items: {$ref: '#/components/schemas/AiTargetStats'}
             llm:
-              description: AI 路由的推理流量及普通代理中显式启用 llm 的服务。首条记录前省略
+              description: AI 路由的推理流量及普通代理中显式启用 llm 的服务。首条 SSE 活跃时已可见，其余响应在首次完成前省略
               allOf:
                 - {$ref: '#/components/schemas/InferenceTraffic'}
                 - type: object
@@ -1353,7 +1599,7 @@ components:
                   reason:
                     type: string
                     description: HTTP 处理结果。upstream 表示收到上游响应，service_busy 表示本地服务并发已满，no_healthy 表示无可用节点
-                    enum: [upstream, idle_timeout, service_busy, no_healthy, upstream_timeout, upstream_error, shutdown,
+                    enum: [upstream, idle_timeout, service_busy, no_healthy, upstream_timeout, upstream_error, shutdown, plugin_denied, plugin_unavailable,
                       invalid_request, body_limit, forbidden, unmatched, policy, preflight, static, redirect, ai, cancelled,
                       internal, invalid_source, stream_error]
                   method: {type: string}
@@ -1364,8 +1610,10 @@ components:
               type: array
               items:
                 type: object
-                required: [service, endpoint, healthy]
+                required: [service, endpoint, healthy, drain, inFlight]
                 properties:
                   service: {type: string}
                   endpoint: {type: string}
-                  healthy: {type: boolean}
+                  healthy: {type: boolean, description: 当前未被健康策略摘除，不表示已完成探测}
+                  drain: {type: boolean, description: 人工维护标志，为 true 时不再接新请求}
+                  inFlight: {$ref: '#/components/schemas/UInt', description: 节点当前的连接尝试、请求及会话数，不含空闲池与主动探活}

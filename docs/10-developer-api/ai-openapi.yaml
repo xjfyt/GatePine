@@ -6,8 +6,11 @@ info:
     仅适用于 action=ai 的业务路由。替换 servers 中的源地址和路由前缀，根路由省略前缀。
     使用路由策略指定的业务密钥，两个认证头只能选择一种。请求不能携带查询参数。
     启用调用方授权后，模型列表与实际请求共享公开别名限制。每次准入占用一次调用方请求额度，重试其他部署不重复计数。
+    调用方并发名额保留至 HTTP 请求结束。调用方 TPM 依据同一固定窗口中已知的成功用量限制新准入，可能因长流和并发超额。
+    可选的本机授权插件在内置策略之后执行，AI 客户端无需额外提交插件凭据，业务密钥不转交插件。
     业务监听按 trustedProxies 判定来源。可信前置代理必须追加或重建 X-Forwarded-For，客户端无需填写。
     POST 使用未压缩的 JSON，正文上限 2 MiB，上传时限 15 秒。访问策略或 JSON 复杂度校验可能提前拒绝请求。
+    模型部署可声明可选能力，网关根据请求推断需求。SSE 每个上游事件最多 256 KiB，等待下一条可输出事件上限 120 秒。
     这里描述兼容调用的公共字段，额外模型参数受部署协议限制。管理操作请另用 openapi.yaml。
 servers:
   - url: http://127.0.0.1:18081/ai
@@ -20,7 +23,7 @@ paths:
     get:
       operationId: listModels
       summary: 列出当前路由上调用方和来源地址均可访问的模型别名
-      description: 本地生成，不访问供应商。此操作计入调用方 RPM。列表不标记部署支持的任务，也不探测上游可用性或剩余额度
+      description: 本地生成，不访问供应商。受调用方 RPM、并发与 TPM 准入限制。列表不标记任务和能力，不探测上游可用性或剩余额度
       responses:
         '200':
           description: 去重后的模型别名列表
@@ -49,7 +52,9 @@ paths:
     post:
       operationId: createChatCompletion
       summary: 根据模型别名请求对话，支持 JSON 和 SSE
-      description: 只选择 task 为空或 chat 的部署
+      description: |
+        只选择 task 为空或 chat 的部署。工具、图片、结构化输出、流和流式用量可按部署的 capabilities 筛选。
+        请求无需携带管理字段。可选能力不匹配返回 400 capability_unavailable，协议无法转换返回 400 unsupported_request。
       requestBody:
         required: true
         content:
@@ -81,6 +86,7 @@ paths:
       summary: 提交无状态文本请求，支持 JSON 和具名 SSE 事件
       description: |
         仅匹配显式设置 task=responses 的 openai 部署。每次请求携带所需文本，网关固定向上游发送 store=false。
+        若部署显式限制能力，流式请求还须匹配 stream。终止事件的完整 response 同样受上游单事件大小上限约束。
         不支持对话引用、工具、文件、图片或后台任务。返回的本次响应 ID 不可用于后续检索或续写。
       requestBody:
         required: true
@@ -175,15 +181,16 @@ components:
   responses:
     Failure:
       description: |
-        400 请求无效、可信代理来源缺失或格式异常，401 业务密钥无效，
+        400 请求无效、可信代理来源缺失或格式异常、无能力匹配的部署（capability_unavailable）或无法按要求转换（unsupported_request），401 业务密钥无效，
         403 来源受限或模型别名未获授权（model_forbidden），404 路径或模型不存在，
         405 方法不匹配，408 读取超时，413 请求超限，415 媒体类型不受支持，429 额度或并发受限，
-        431 可信代理来源链超过 16 项或 1024 字节。503 可能表示未能取得有效业务凭据、服务并发已满（service_busy）或上游不可用。
-        路由和策略拒绝时响应体可能为空。上游错误通常返回 provider_error。
+        431 可信代理来源链超过 16 项或 1024 字节。502 上游响应或转换错误，503 凭据、插件、服务容量（service_busy）或上游不可用，504 等待响应头超时。
+        model_unavailable 需结合状态码判断。400 表示允许访问的部署均不支持当前任务，403 表示该别名的全部目标服务均拒绝来源 IP，404 表示本路由没有该别名。
+        路由、策略或本机插件拒绝时响应体可能为空。上游错误通常返回 provider_error。已开始发送 SSE 后发生错误可能只表现为缺失终止事件。
       headers:
         X-Request-ID: {$ref: '#/components/headers/RequestId'}
         Retry-After:
-          description: 因调用方 RPM 触顶返回 429 时，给出到窗口结束所需的整数秒数，向上取整。其他 429 可能省略
+          description: 因调用方 RPM 或 TPM 触顶返回 429 时，给出到窗口结束所需的整数秒数，向上取整。调用方并发已满时为 1。其他 429 可能省略
           schema: {type: integer, minimum: 1}
       content:
         application/json:
@@ -197,7 +204,10 @@ components:
                 properties:
                   message: {type: string}
                   type: {type: string, enum: [invalid_request_error, rate_limit_error, api_error]}
-                  code: {type: string, description: 网关错误标识，用于区分策略、部署和上游错误}
+                  code:
+                    type: string
+                    description: 网关错误标识，用于区分请求、部署和上游错误
+                    examples: [model_forbidden, model_unavailable, capability_unavailable, unsupported_request, gateway_busy, target_unavailable, service_busy, provider_unavailable, provider_error, invalid_provider_response]
           example: {error: {type: invalid_request_error, code: model_unavailable, message: Not Found}}
   schemas:
     Alias:
@@ -371,7 +381,7 @@ components:
         stream_options:
           type: object
           properties:
-            include_usage: {type: boolean, description: 仅供流式调用使用，实际用量取决于上游报告}
+            include_usage: {type: boolean, description: 仅供流式调用使用。为 true 且部署显式限制能力时，需同时支持 stream 与 streamUsage。实际用量取决于上游报告}
         n: {type: integer, minimum: 1, description: 使用 Anthropic 和 Gemini 协议时仅支持 1}
         max_tokens: {type: integer, minimum: 1}
         max_completion_tokens: {type: integer, minimum: 1, description: 跨协议调用时与 max_tokens 二选一}
