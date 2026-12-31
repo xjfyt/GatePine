@@ -262,10 +262,11 @@ class Admin:
 
 
 @contextlib.contextmanager
-def gateway(binary, folder, port, initialized):
+def gateway(binary, folder, port, initialized, *, extra_env=None):
     command = [str(Path(binary).resolve()), "--data-dir", str(Path(folder).resolve()),
                "--admin", f"{LOCAL}:{port}"]
     env = {k: v for k, v in os.environ.items() if not k.startswith("GATEPINE_")}
+    env.update(extra_env or {})
     # Isolate the child from the operator's gateway environment and current directory.
     guest = Admin(port)
     proc = subprocess.Popen(command, cwd=folder, env=env)
