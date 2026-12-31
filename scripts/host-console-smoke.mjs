@@ -12,7 +12,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { chromium } from 'playwright-core'
 
 const host = '127.0.0.1', service = 'portal-origin'
-const raw = 'Portal.Example.Test.:9443', domain = 'portal.example.test', fixed = 'Origin.Example.Test:8443'
+const mixed = 'Portal.Example.Test.', domain = 'portal.example.test', fixed = 'Origin.Example.Test:8443'
 const secret = () => randomBytes(24).toString('hex')
 const owner = {username:'owner',password:secret(),bootstrapToken:secret()}
 const base = await mkdtemp(join(tmpdir(),'gatepine-host-ui-'))
@@ -32,7 +32,9 @@ const button = (root,name) => root.getByRole('button',{name,exact:true})
 
 try {
   if (shots) await mkdir(shots,{recursive:true})
+  let hits = 0
   const origin = await listen(({headers,url},res)=>{
+    hits++
     res.end(JSON.stringify({host:headers.host,forwarded:headers['x-forwarded-host'],url}))
   })
   const control = await listen(), site = await listen()
@@ -67,23 +69,37 @@ try {
   }
   await close(site)
   await api('publish',{baseRevision:0,config,reason:'门户回源基线'})
-  const expected = {node:host+':'+nodePort,preserve:raw,requestName:domain,fixed}
-  // Use a real Host field while keeping the socket address on loopback.
-  async function verifyOrigin(mode) {
-    const path = '/hello?q=1'
+  const path = '/hello?q=1'
+  // Send the literal field over a loopback connection to a non-default listener.
+  async function probe(authority,status) {
     const response = await new Promise((accept,reject)=>{
-      get({host,port,path,headers:{Host:raw},...deadline()},accept).on('error',reject)
+      get({host,port,path,headers:{Host:authority},...deadline()},accept).on('error',reject)
     })
-    assert.equal(response.statusCode,200)
+    assert.equal(response.statusCode,status,authority)
     let body = ''
     for await (const chunk of response.setEncoding('utf8')) body+=chunk
-    assert.deepEqual(JSON.parse(body),{host:expected[mode],forwarded:raw,url:path})
+    return body
+  }
+  async function verifyOrigin(mode) {
+    for (const [raw,legacy = raw] of [
+      [mixed+':9443'], [mixed], [domain+':80',domain], [mixed+':80',mixed], [mixed+':00080',mixed],
+      [domain+':443'], [mixed+':65535'],
+    ]) {
+      const expected = {node:host+':'+nodePort,preserve:legacy,requestAuthority:raw,requestName:domain,fixed}
+      assert.deepEqual(JSON.parse(await probe(raw,200)),{host:expected[mode],forwarded:raw,url:path},mode+' '+raw)
+    }
+    if (mode==='requestAuthority') {
+      const before = hits
+      for (const invalid of [domain+':0',domain+':65536']) await probe(invalid,400)
+      assert.equal(hits,before,'invalid authority reached the origin')
+    }
   }
   function verifyConfig(config,mode) {
     const [value] = config.services
     assert.equal(value.id,service)
     assert.equal(value.preserveHost,mode==='preserve')
-    assert.deepEqual(value.hostHeader,mode==='fixed'?{mode,value:fixed}:mode==='requestName'?{mode}:undefined)
+    const header = mode==='fixed'?{mode,value:fixed}:['requestName','requestAuthority'].includes(mode)?{mode}:undefined
+    assert.deepEqual(value.hostHeader,header)
     assert.equal(value.aggregatePaths,undefined)
   }
   await verifyOrigin('node')
@@ -103,11 +119,15 @@ try {
   const row = page.locator('.net-table tbody tr').filter({has:button(page,service)})
   const dialog = page.locator('dialog[open]')
   const selector = dialog.getByRole('combobox',{name:'回源 Host',exact:true})
+  const keepPort = dialog.getByRole('checkbox',{name:'保留显式默认端口',exact:true})
+  const option = mode=>mode==='requestAuthority'?'preserve':mode
   const input = dialog.getByRole('textbox',{name:'指定 Host',exact:true})
   const save = button(dialog,'保存到草案')
   async function edit(mode) {
     await button(row,'编辑').click()
-    assert.equal(await selector.inputValue(),mode)
+    assert.equal(await selector.inputValue(),option(mode))
+    if (option(mode)==='preserve') assert.equal(await keepPort.isChecked(),mode==='requestAuthority')
+    else assert.equal(await keepPort.count(),0)
     if (mode==='fixed') assert.equal(await input.inputValue(),fixed)
     else assert.equal(await input.count(),0)
   }
@@ -118,7 +138,7 @@ try {
       assert.ok(await target.evaluate(el=>[document.documentElement,el.closest('dialog'),el].every(item=>
         item && item.clientWidth<=innerWidth && item.scrollWidth<=item.clientWidth+1)),
         name+' overflows at '+viewport.width)
-      if (name==='preview') {
+      if (name.endsWith('preview')) {
         const host = target.locator('small')
         assert.ok(await host.evaluate(el=>el.scrollWidth<=el.clientWidth+1 &&
           el.scrollHeight<=el.clientHeight+1),'truncated host change at '+viewport.width)
@@ -127,30 +147,47 @@ try {
     }
   }
   let previous = 'node', revision = 1
+  const legacyHint = '客户端 Host（默认端口可能省略）'
+  const exactHint = '客户端 Host（保留显式默认端口）'
   for (const [mode,hint] of [
-    ['preserve','客户端原始值'], ['requestName','客户端主机名'], ['fixed',fixed], ['node','取消自定义回源 Host'],
+    ['preserve',legacyHint], ['requestAuthority',exactHint], ['preserve',legacyHint],
+    ['requestName','客户端主机名'], ['fixed',fixed], ['node','取消自定义回源 Host'],
   ]) {
     await edit(previous)
-    await selector.selectOption(mode)
+    await selector.selectOption(option(mode))
+    if (option(mode)==='preserve') {
+      if (previous==='node') assert.equal(await keepPort.isChecked(),false)
+      await keepPort.setChecked(mode==='requestAuthority')
+      await dialog.locator('.net-rail').getByText('回源 Host · '+hint,{exact:true}).waitFor()
+      assert.match(await dialog.locator('#host-rule').innerText(),
+        mode==='requestAuthority'?/未带端口时不补写/:/可能省略默认端口/)
+      if (mode==='requestAuthority') await layout(keepPort.locator('..'),'request-authority')
+    } else assert.equal(await keepPort.count(),0)
     if (mode==='fixed') {
       await input.fill('https://origin.example.org/path')
       await save.click()
       await dialog.getByRole('alert').filter({hasText:'指定 Host'}).waitFor()
       await input.fill(fixed)
+    }
+    if (mode==='fixed' || mode==='requestAuthority') {
       // Changing protocol temporarily must not destroy a pending HTTP edit.
       const protocol = dialog.getByRole('combobox',{name:'回源协议',exact:true})
       await protocol.selectOption('tcp')
       await selector.waitFor({state:'hidden'})
+      assert.equal(await keepPort.count(),0)
       await protocol.selectOption('http')
-      assert.equal(await input.inputValue(),fixed)
+      if (mode==='fixed') assert.equal(await input.inputValue(),fixed)
+      else assert.equal(await keepPort.isChecked(),true)
       await dialog.locator('details.permissions summary').click()
       const grants = dialog.getByLabel('允许聚合读取的路径',{exact:true})
       await grants.fill('/catalog')
+      if (mode==='requestAuthority') assert.equal(await keepPort.isDisabled(),true)
       await save.click()
       await dialog.getByRole('alert').filter({hasText:'回源 Host'}).waitFor()
-      assert.equal(await selector.inputValue(),mode)
+      assert.equal(await selector.inputValue(),option(mode))
       await grants.fill('')
-      await layout(input,'fixed')
+      if (mode==='fixed') await layout(input,'fixed')
+      else assert.equal(await keepPort.isChecked(),true)
     } else {
       assert.equal(await input.count(),0)
       if (mode==='requestName') await layout(selector,'request-name')
@@ -158,7 +195,8 @@ try {
     await save.click()
     await dialog.waitFor({state:'hidden'})
     await edit(mode)
-    await page.keyboard.press('Escape')
+    // Re-saving an untouched draft must not upgrade or downgrade either spelling.
+    await save.click()
     await dialog.waitFor({state:'hidden'})
 
     const response = page.waitForResponse('**/admin/v1/preview')
@@ -167,6 +205,11 @@ try {
     verifyConfig((await (await response).json()).config,mode)
     const item = dialog.locator('.item').filter({hasText:service})
     assert.ok((await item.locator('small').innerText()).includes(hint),'missing preview for '+mode)
+    if (mode==='requestAuthority' || previous==='requestAuthority') {
+      const before = mode==='requestAuthority'?legacyHint:exactHint
+      assert.ok((await item.locator('small').innerText()).includes(before+' → 回源 Host · '+hint))
+      if (mode==='requestAuthority') await layout(item,'authority-preview')
+    }
     if (mode==='fixed') {
       assert.ok((await item.locator('small').innerText()).includes('客户端主机名 → 回源 Host · '+fixed))
       await layout(item,'preview')
@@ -186,7 +229,7 @@ try {
     previous = mode
   }
   assert.deepEqual(errors,[])
-  console.log('PASS  embedded Host editor, aggregate exclusion, draft, preview, four live Host modes, forwarding and mobile')
+  console.log('PASS  embedded Host editor, aggregate exclusion, draft, preview, five live Host modes, exact ports and mobile')
 } finally {
   await browser?.close()
   if (gateway?.pid && gateway.exitCode===null && !gateway.signalCode) {

@@ -1,10 +1,16 @@
 import type { Endpoint, GatewayMetrics, HostHeader, Service } from '../../types'
 
-type HostSelection = { mode:'node' | 'preserve' | HostHeader['mode']; value:string }
+type HostSelection = {
+  mode:'node' | 'preserve' | Exclude<HostHeader['mode'], 'requestAuthority'>
+  keepDefaultPort:boolean
+  value:string
+}
 
 export function hostSelection(service: Service): HostSelection {
+  const mode = service.hostHeader?.mode
   return {
-    mode:service.hostHeader?.mode ?? (service.preserveHost ? 'preserve' : 'node'),
+    mode:mode === 'requestAuthority' ? 'preserve' : mode ?? (service.preserveHost ? 'preserve' : 'node'),
+    keepDefaultPort:mode === 'requestAuthority',
     value:service.hostHeader?.mode === 'fixed' ? service.hostHeader.value : '',
   }
 }
@@ -12,7 +18,8 @@ export function hostSelection(service: Service): HostSelection {
 export function hostSummary(service: Service) {
   if (service.hostHeader?.mode === 'fixed') return '回源 Host · ' + (service.hostHeader.value || '待填写')
   if (service.hostHeader?.mode === 'requestName') return '回源 Host · 客户端主机名'
-  return service.preserveHost ? '回源 Host · 客户端原始值' : ''
+  if (service.hostHeader?.mode === 'requestAuthority') return '回源 Host · 客户端 Host（保留显式默认端口）'
+  return service.preserveHost ? '回源 Host · 客户端 Host（默认端口可能省略）' : ''
 }
 
 /** Keep the original editor values when swapping protocols. Strip options
@@ -31,11 +38,12 @@ export function serviceDraft(
     healthPath: http ? webPath : input.protocol === 'tcp' ? tcpPath : '',
     serverName: input.protocol === 'https' ? input.serverName : '',
     retries: input.protocol === 'udp' ? 0 : input.retries,
-    preserveHost: http && host.mode === 'preserve',
+    preserveHost: http && host.mode === 'preserve' && !host.keepDefaultPort,
     llm: http && !!input.llm,
   }
   if (http && host.mode === 'fixed') draft.hostHeader = { mode:'fixed', value:host.value }
   else if (http && host.mode === 'requestName') draft.hostHeader = { mode:'requestName' }
+  else if (http && host.mode === 'preserve' && host.keepDefaultPort) draft.hostHeader = { mode:'requestAuthority' }
   else delete draft.hostHeader
   if (!http || !draft.healthPath || !draft.healthHost) delete draft.healthHost
   if (!http || draft.maxInFlight === 0) delete draft.maxInFlight

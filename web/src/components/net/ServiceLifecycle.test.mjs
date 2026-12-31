@@ -36,15 +36,18 @@ test('probe authorities are independent of the TLS name and require an HTTP prob
 test('Host choices round-trip legacy settings and keep a fixed value only in the editor when inactive', () => {
   const old = { ...service, healthHost:'ready.example.org' }
   const plain = { ...old, preserveHost:false }
+  const exact = { ...plain, hostHeader:{mode:'requestAuthority'} }
   const name = { ...plain, hostHeader:{mode:'requestName'} }
   const fixed = { ...plain, hostHeader:{mode:'fixed',value:'Tier_2.example.org:8443'} }
   for (const [source, mode, hint] of [
-    [old, 'preserve', '回源 Host · 客户端原始值'],
+    [old, 'preserve', '回源 Host · 客户端 Host（默认端口可能省略）'],
+    [exact, 'preserve', '回源 Host · 客户端 Host（保留显式默认端口）'],
     [plain, 'node', ''],
     [name, 'requestName', '回源 Host · 客户端主机名'],
     [fixed, 'fixed', '回源 Host · Tier_2.example.org:8443'],
   ]) {
     assert.equal(hostSelection(source).mode,mode)
+    assert.equal(hostSelection(source).keepDefaultPort,source===exact)
     assert.equal(hostSummary(source),hint)
     const edited = { ...source, note:'仅改备注' }
     assert.deepEqual(serviceDraft(edited,'/ready',''),edited)
@@ -63,17 +66,44 @@ test('Host choices round-trip legacy settings and keep a fixed value only in the
   assert.equal(fixed.hostHeader.value,'Tier_2.example.org:8443')
 })
 
+test('only an explicit port choice upgrades preserveHost, inactive switches do not affect the draft', () => {
+  const selection = hostSelection(service)
+  const exact = { ...service, preserveHost:false, hostHeader:{mode:'requestAuthority'} }
+  const draft = (base = service) => serviceDraft(base,'/ready','',selection)
+  selection.keepDefaultPort = true
+  assert.deepEqual(draft(),exact)
+  for (const protocol of ['tcp','udp']) {
+    const stream = draft({ ...exact, protocol })
+    assert.equal(stream.preserveHost,false)
+    assert.ok(!('hostHeader' in stream))
+  }
+  assert.deepEqual(draft(),exact)
+  selection.mode = 'node'
+  assert.deepEqual(draft(exact),{ ...service, preserveHost:false })
+  selection.mode = 'requestName'
+  assert.deepEqual(draft(exact),{ ...service, preserveHost:false, hostHeader:{mode:'requestName'} })
+  selection.mode = 'fixed'
+  selection.value = 'app.test:443'
+  assert.deepEqual(draft(exact),{ ...service, preserveHost:false, hostHeader:{mode:'fixed',value:'app.test:443'} })
+  selection.mode = 'preserve'
+  assert.deepEqual(draft(),exact)
+  selection.keepDefaultPort = false
+  assert.deepEqual(draft(exact),service)
+})
+
 test('Host overrides allow ordinary inference proxies and enforce strict, mutually exclusive fields', () => {
   const name = {mode:'requestName'}
+  const exact = {mode:'requestAuthority'}
   const fixed = {mode:'fixed',value:'origin.example.org'}
-  for (const hostHeader of [name,fixed]) {
+  for (const hostHeader of [name,exact,fixed]) {
     for (const protocol of ['http','https','h2c'])
       assert.equal(check({protocol,serverName:'',preserveHost:false,hostHeader}), '')
     for (const protocol of ['tcp','udp'])
       assert.match(check({protocol,llm:false,healthPath:'',serverName:'',preserveHost:false,hostHeader}), /回源 Host/)
     assert.match(check({hostHeader}), /回源 Host/)
   }
-  for (const hostHeader of [null,{},false,'fixed',{mode:'requestname'},{...name,value:''},{...fixed,extra:true}])
+  for (const hostHeader of [null,{},false,'fixed',{mode:'requestname'},{mode:'requestauthority'},
+    {...name,value:''},{...exact,value:''},{...exact,value:'host.test'},{...exact,extra:true},{...fixed,extra:true}])
     assert.match(check({preserveHost:false,hostHeader}), /Host/)
 })
 

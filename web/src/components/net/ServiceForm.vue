@@ -236,11 +236,11 @@ function save() {
         <input v-model.trim="value.serverName" placeholder="origin.example.com" spellcheck="false">
       </label>
       <template v-if="http">
-        <div :class="{'net-grid':host.mode === 'fixed'}">
+        <div :class="{'net-grid':host.mode === 'fixed' || host.mode === 'preserve'}">
           <label>回源 Host
             <select v-model="host.mode" aria-label="回源 Host" aria-describedby="host-rule" :disabled="nodeOnly && host.mode === 'node'">
               <option value="node">目标节点</option>
-              <option value="preserve" :disabled="nodeOnly">客户端原始 Host</option>
+              <option value="preserve" :disabled="nodeOnly">客户端 Host</option>
               <option value="requestName" :disabled="nodeOnly">客户端主机名</option>
               <option value="fixed" :disabled="nodeOnly">指定 Host</option>
             </select>
@@ -250,13 +250,20 @@ function save() {
               :disabled="nodeOnly" autocapitalize="off" autocomplete="off" aria-describedby="host-rule"
               :aria-invalid="error.startsWith('指定 Host')">
           </label>
+          <label v-else-if="host.mode === 'preserve'" class="net-check">
+            <input v-model="host.keepDefaultPort" type="checkbox" :disabled="nodeOnly" aria-describedby="host-rule">
+            保留显式默认端口
+          </label>
         </div>
         <p id="host-rule" class="net-note limits-note" aria-live="polite">
           <template v-if="nodeOnly">
             {{ nodeHint }}
             <template v-if="host.mode !== 'node'">请手动切换后再保存。</template>
           </template>
-          <template v-else-if="host.mode === 'preserve'">转发客户端原始 Host，保留显式端口。请确认上游接受客户端传入的主机。</template>
+          <template v-else-if="host.mode === 'preserve'">
+            <template v-if="host.keepDefaultPort">保留大小写、末尾的点和端口原写法。未带端口时不补写。格式无效时返回 400。</template>
+            <template v-else>沿用兼容设置，HTTP/1.1 回源可能省略默认端口（HTTP 的 :80、HTTPS 的 :443）。</template>
+          </template>
           <template v-else-if="host.mode === 'requestName'">使用客户端主机名，转为小写并去掉端口和末尾的点，保留 IPv6 方括号。</template>
           <template v-else-if="host.mode === 'fixed'">仅填主机和可选端口，例如 [2001:db8::1]:8443。不会修改连接地址、探活主机或 TLS 校验名。</template>
           <template v-else>按选中的上游节点发送 Host。探活主机独立配置。</template>

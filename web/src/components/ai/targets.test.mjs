@@ -37,7 +37,7 @@ test('empty provider key requires every endpoint to be literal loopback', () => 
 })
 
 test('AI deployments keep the endpoint authority even without a provider key', () => {
-  for (const hostHeader of [{mode:'requestName'},{mode:'fixed',value:'llm.example.org'}]) {
+  for (const hostHeader of [{mode:'requestName'},{mode:'requestAuthority'},{mode:'fixed',value:'llm.example.org'}]) {
     assert.match(serviceIssue({...remote,hostHeader},key),/回源 Host.*目标节点/)
     assert.match(deploymentIssue(target,{...config,services:[{...local,hostHeader}]}),/回源 Host.*目标节点/)
   }

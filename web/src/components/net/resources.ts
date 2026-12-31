@@ -355,11 +355,11 @@ export function checkService(value: Service, config: Config, original?: string) 
   if (!httpService(value) && (value.preserveHost || header !== undefined))
     return '回源 Host 仅适用于 HTTP、HTTPS 和 H2C 服务。'
   if (header !== undefined) {
-    if (value.preserveHost) return '回源 Host 不能同时保留客户端原始值并设置改写。'
+    if (value.preserveHost) return '回源 Host 不能同时设置 preserveHost 和 hostHeader。'
     if (header?.mode === 'fixed') {
       if (Object.keys(header).length !== 2 || !validAuthority(header.value,'fixed'))
         return '指定 Host 须为域名或 IP，可附加 1–65535 端口。IPv6 请使用方括号。'
-    } else if (header?.mode !== 'requestName' || Object.keys(header).length !== 1) {
+    } else if ((header?.mode !== 'requestName' && header?.mode !== 'requestAuthority') || Object.keys(header).length !== 1) {
       return '回源 Host 设置无效，请重新选择。'
     }
   }

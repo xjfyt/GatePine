@@ -61,7 +61,8 @@ test('only enabled services need fixed unicast addresses, distinct TCP ports and
 })
 
 test('custom Host requires withdrawing aggregate permissions before switching', () => {
-  for (const change of [{preserveHost:true},{hostHeader:{mode:'requestName'}},{hostHeader:{mode:'fixed',value:'shop.example.org'}}]) {
+  for (const change of [{preserveHost:true},{hostHeader:{mode:'requestName'}},{hostHeader:{mode:'requestAuthority'}},
+    {hostHeader:{mode:'fixed',value:'shop.example.org'}}]) {
     assert.match(check(change),/回源 Host.*目标节点/)
     assert.equal(check({...change,aggregatePaths:undefined}),'')
     assert.throws(()=>aggregateOptions(value,[{...service,...change}]),/回源 Host.*目标节点/)
