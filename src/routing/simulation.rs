@@ -1,5 +1,5 @@
 //! Explain a proposed route using the same selection as the live data plane.
-use super::{normalize_path, rewrite, select, validate};
+use super::{normalize_path, redirect_code, rewrite, select, validate};
 use crate::model::Config;
 use anyhow::{Context, Result, ensure};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, uri::Authority};
@@ -107,15 +107,25 @@ pub fn simulate(input: Value) -> Result<Value> {
     };
     if web && route.strip_prefix {
         reasons.push("移除匹配的路径前缀".into());
+    } else if !route.rewrite_prefix.is_empty() {
+        reasons.push(format!(
+            "将匹配的路径前缀替换为 {}，保留查询参数",
+            route.rewrite_prefix
+        ));
+    }
+    if route.action == "redirect" {
+        reasons.push(format!("返回 HTTP {} 重定向", redirect_code(route)));
     }
     let path = if web {
         rewrite(route, &path)
     } else {
         String::new()
     };
-    Ok(
-        json!({"routeId":route.id,"action":route.action,"target":target,"path":path,"reasons":reasons}),
-    )
+    let mut result = json!({"routeId":route.id,"action":route.action,"target":target,"path":path,"reasons":reasons});
+    if route.action == "redirect" {
+        result["redirectCode"] = redirect_code(route).into();
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -143,6 +153,43 @@ mod tests {
         assert_eq!(result["path"], "/orders");
         assert!(!result.to_string().contains("hidden"));
         assert!(!result.to_string().contains("west"));
+        assert!(result.get("redirectCode").is_none());
+    }
+
+    #[test]
+    fn replacement_simulates_forwarded_path_and_keeps_query_private() {
+        let mut req = example();
+        let route = &mut req["config"]["routes"][0];
+        route["stripPrefix"] = json!(false);
+        route["rewritePrefix"] = json!("/private/v2");
+        let result = simulate(req).unwrap();
+        assert_eq!(result["path"], "/private/v2/orders");
+        assert!(!result.to_string().contains("hidden"));
+        assert!(result.get("redirectCode").is_none());
+    }
+
+    #[test]
+    fn redirect_includes_effective_code_without_target_credentials() {
+        for (code, effective) in [
+            (0, 307),
+            (301, 301),
+            (302, 302),
+            (303, 303),
+            (307, 307),
+            (308, 308),
+        ] {
+            let mut req = example();
+            req["config"]["routes"][0] = json!({
+                "id":"redirect","listenerId":"web","host":"demo.example.org",
+                "pathPrefix":"/api","action":"redirect","redirectCode":code,
+                "redirect":"https://www.example.org/app?private=hidden#state"
+            });
+            let result = simulate(req).unwrap();
+            assert_eq!(result["target"], "https://www.example.org/app");
+            assert_eq!(result["redirectCode"], effective);
+            assert!(!result.to_string().contains("hidden"));
+            assert!(!result.to_string().contains("#state"));
+        }
     }
 
     #[test]
@@ -152,6 +199,7 @@ mod tests {
         let result = simulate(req).unwrap();
         assert_eq!(result["action"], "noMatch");
         assert_eq!(result["routeId"], "");
+        assert!(result.get("redirectCode").is_none());
     }
 
     #[test]

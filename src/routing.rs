@@ -70,19 +70,37 @@ pub fn normalize_path(path: &str) -> Result<String> {
     Ok(result)
 }
 
+/// Replace only a complete path prefix. Query strings are passed separately
+/// by the HTTP adapter and are never re-encoded or included in the simulation.
 pub fn rewrite(route: &Route, path: &str) -> String {
-    if route.strip_prefix && route.path_prefix != "/" {
-        if path == route.path_prefix {
-            return "/".into();
-        }
-        if let Some(tail) = path
-            .strip_prefix(&route.path_prefix)
-            .filter(|s| s.starts_with('/'))
-        {
-            return tail.to_owned();
-        }
+    let replacement = if route.strip_prefix {
+        "/"
+    } else if route.rewrite_prefix.is_empty() {
+        return path.to_owned();
+    } else {
+        &route.rewrite_prefix
+    };
+    if path == route.path_prefix {
+        return replacement.to_owned();
     }
-    path.to_owned()
+    // A root match is a prefix of every absolute path. Keep the initial
+    // slash on its suffix, just as for a non-root match.
+    let prefix = route.path_prefix.trim_end_matches('/');
+    let Some(tail) = path.strip_prefix(prefix).filter(|s| s.starts_with('/')) else {
+        return path.to_owned();
+    };
+    if replacement == "/" {
+        tail.to_owned()
+    } else {
+        format!("{replacement}{tail}")
+    }
+}
+
+pub fn redirect_code(route: &Route) -> u16 {
+    match route.redirect_code {
+        0 => 307,
+        code => code,
+    }
 }
 
 fn specificity(route: &Route) -> usize {
@@ -207,10 +225,9 @@ pub(crate) fn choose<'a>(
         }
         let cors = preflight.filter(|_| {
             route.policy_ids.iter().any(|id| {
-                config
-                    .policies
-                    .iter()
-                    .any(|p| p.id == *id && !p.cors_origin.is_empty())
+                config.policies.iter().any(|p| {
+                    p.id == *id && (!p.cors_origin.is_empty() || !p.cors_origins.is_empty())
+                })
             })
         });
         let m = cors.unwrap_or(method);

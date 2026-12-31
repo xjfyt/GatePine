@@ -49,8 +49,23 @@ fn site(host: &str) -> bool {
         }
 }
 
+fn valid_note(note: &str) -> bool {
+    note.chars().count() <= 512
+        && !note.contains(char::is_control)
+        && !note.contains(['\u{2028}', '\u{2029}'])
+}
+
 fn check_service(service: &Service) -> Result<()> {
     let id = &service.id;
+    ensure!(
+        valid_note(&service.note),
+        "服务 {id} 备注须为单行且不超过 512 个字符"
+    );
+    crate::acl::validate(service)?;
+    ensure!(
+        !service.llm || matches!(service.protocol.as_str(), "http" | "https" | "h2c"),
+        "服务 {id} 的 LLM 统计仅适用于 HTTP、HTTPS 或 h2c"
+    );
     let health = &service.health_path;
     let valid = match service.protocol.as_str() {
         "http" | "h2c" | "https" => {
@@ -101,12 +116,15 @@ fn check_service(service: &Service) -> Result<()> {
     Ok(())
 }
 
+fn valid_prefix(prefix: &str) -> bool {
+    (prefix == "/" || !prefix.ends_with('/'))
+        && normalize_path(prefix).is_ok_and(|p| p == prefix)
+        && prefix.parse::<PathAndQuery>().is_ok()
+}
+
 fn http_conditions(r: &Route) -> Result<()> {
-    let prefix = &r.path_prefix;
     ensure!(
-        (prefix == "/" || !prefix.ends_with('/'))
-            && normalize_path(prefix).is_ok_and(|p| p == *prefix)
-            && prefix.parse::<PathAndQuery>().is_ok(),
+        valid_prefix(&r.path_prefix),
         "路由 {} 的 pathPrefix 必须是规范路径，除根外不能以 / 结尾",
         r.id
     );
@@ -180,6 +198,25 @@ fn mount(path: &str) -> bool {
 fn check_route(r: &Route, proto: &str, services: &HashMap<&str, &str>) -> Result<()> {
     let id = &r.id;
     let web = matches!(proto, "http" | "https");
+    ensure!(
+        valid_note(&r.note),
+        "路由 {id} 备注须为单行且不超过 512 个字符"
+    );
+    if !r.rewrite_prefix.is_empty() {
+        ensure!(
+            web && r.action == "proxy" && !r.strip_prefix,
+            "路由 {id} 的 rewritePrefix 仅用于 HTTP 代理，不能与 stripPrefix 同时启用"
+        );
+        ensure!(
+            valid_prefix(&r.rewrite_prefix),
+            "路由 {id} 的 rewritePrefix 必须是规范路径，除根外不能以 / 结尾"
+        );
+    }
+    ensure!(
+        r.redirect_code == 0
+            || (r.action == "redirect" && matches!(r.redirect_code, 301 | 302 | 303 | 307 | 308)),
+        "路由 {id} 的 redirectCode 仅用于重定向，支持 301、302、303、307 或 308"
+    );
     if web || proto == "tls" {
         ensure!(site(&r.host), "路由 {id} 需要明确的域名、单标签泛域名或 *");
     } else {

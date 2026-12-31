@@ -1,9 +1,9 @@
 export interface Listener {id:string;bind:string;port:number;protocol:string;certificateIds:string[];maxConnections:number}
 export interface Endpoint {host:string;port:number;weight:number;backup:boolean}
-export interface Service {id:string;protocol:string;endpoints:Endpoint[];healthPath:string;timeoutMs:number;retries:number;preserveHost:boolean;serverName:string}
-export interface Route {id:string;listenerId:string;host:string;pathPrefix:string;methods:string[];headers:Record<string,string>;query:Record<string,string>;priority:number;action:string;serviceId:string;stripPrefix:boolean;mount:string;spa:boolean;redirect:string;policyIds:string[];idleSeconds:number}
+export interface Service {note?:string;allowIps?:string[];denyIps?:string[];llm?:boolean;id:string;protocol:string;endpoints:Endpoint[];healthPath:string;timeoutMs:number;retries:number;preserveHost:boolean;serverName:string}
+export interface Route {note?:string;rewritePrefix?:string;redirectCode?:number;id:string;listenerId:string;host:string;pathPrefix:string;methods:string[];headers:Record<string,string>;query:Record<string,string>;priority:number;action:string;serviceId:string;stripPrefix:boolean;mount:string;spa:boolean;redirect:string;policyIds:string[];idleSeconds:number}
 export interface Certificate {id:string;certFile:string;keyFile:string}
-export interface Policy {id:string;allowIps:string[];ratePerSecond:number;maxBodyBytes:number;apiKeyEnv:string;corsOrigin:string;requestHeaders:Record<string,string>;responseHeaders:Record<string,string>}
+export interface Policy {denyIps?:string[];corsOrigins?:string[];corsCredentials?:boolean;corsMaxAge?:number;corsHeaders?:string[];id:string;allowIps:string[];ratePerSecond:number;maxBodyBytes:number;apiKeyEnv:string;corsOrigin:string;requestHeaders:Record<string,string>;responseHeaders:Record<string,string>}
 export interface Config {listeners:Listener[];services:Service[];routes:Route[];certificates:Certificate[];policies:Policy[]}
 export type Role = 'admin'|'operator'|'viewer'
 export interface Context {
@@ -20,7 +20,13 @@ export interface Revision { ready?:boolean; revision: number; config: Config }
 export interface Preview { config?: Config; changes: string[]; warnings: string[] }
 export interface LogEntry { time: string; route: string; method: string; status: number; durationMs: number; upstream: string }
 interface Counters { requests: number; errors: number; bytesIn: number; bytesOut: number }
+export interface LlmCounters extends Counters {
+  inputTokens:number; outputTokens:number; usageSamples:number; streams:number; firstByteMs:number|null
+}
 export interface GatewayMetrics extends Counters {
+  services?:Array<Counters & {id:string;p95Ms:number}>
+  apis?:Array<Counters & {route:string;method:string;p95Ms:number}>
+  llm?:LlmCounters & {services:Array<LlmCounters & {id:string}>}
   ready?: boolean
   active: number; startedAt?: string; uptimeSeconds: number; p95Ms: number; p99Ms: number; rssBytes: number
   p50Ms?: number; p90Ms?: number; avgMs?: number; rps?: number

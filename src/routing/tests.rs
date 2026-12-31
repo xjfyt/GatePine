@@ -78,6 +78,92 @@ fn full_segments_rank_before_priority_and_strip_only_the_match() {
 }
 
 #[test]
+fn prefix_replacement_keeps_segment_boundaries_and_one_slash() {
+    for (prefix, replacement, path, expected) in [
+        ("/api", "/v2", "/api", "/v2"),
+        ("/api", "/v2", "/api/", "/v2/"),
+        ("/api", "/v2", "/api/users", "/v2/users"),
+        ("/api", "/v2", "/apix", "/apix"),
+        ("/api", "/", "/api", "/"),
+        ("/api", "/", "/api/", "/"),
+        ("/api", "/", "/api/%E6%9D%BE", "/%E6%9D%BE"),
+        ("/", "/v2", "/", "/v2"),
+        ("/", "/v2", "/users/", "/v2/users/"),
+        ("/", "/", "/users", "/users"),
+    ] {
+        let mut route = site("rewrite", "*", prefix);
+        route.rewrite_prefix = replacement.to_owned();
+        validate(&web(vec![route.clone()])).unwrap();
+        assert_eq!(rewrite(&route, path), expected, "{prefix} → {replacement}");
+    }
+}
+
+#[test]
+fn rewrite_and_redirect_constraints_are_enforced_on_publish() {
+    let mut cfg = web(vec![site("app", "*", "/")]);
+    for prefix in [
+        "v2", "/v2/", "//v2", "/../", "/v2?x", "/v2#x", "/%2F", "/%61pi",
+    ] {
+        cfg.routes[0].rewrite_prefix = prefix.to_owned();
+        assert!(validate(&cfg).is_err(), "{prefix}");
+    }
+    cfg.routes[0].rewrite_prefix = "/v2".into();
+    cfg.routes[0].strip_prefix = true;
+    assert!(validate(&cfg).is_err());
+    cfg.routes[0].strip_prefix = false;
+    cfg.routes[0].action = "static".into();
+    cfg.routes[0].mount = "site".into();
+    cfg.routes[0].service_id.clear();
+    assert!(validate(&cfg).is_err());
+    cfg.routes[0].rewrite_prefix.clear();
+    validate(&cfg).unwrap();
+    cfg.routes[0].redirect_code = 308;
+    assert!(validate(&cfg).is_err());
+    cfg.routes[0].mount.clear();
+    cfg.routes[0].action = "redirect".into();
+    cfg.routes[0].redirect = "/app".into();
+    validate(&cfg).unwrap();
+    for code in [200, 300, 304, 305, 306, 400] {
+        cfg.routes[0].redirect_code = code;
+        assert!(validate(&cfg).is_err(), "{code}");
+    }
+}
+
+#[test]
+fn service_and_route_notes_are_single_line_unicode_and_bounded() {
+    let mut cfg = web(vec![site("app", "*", "/")]);
+    let note = "订单".repeat(256);
+    cfg.routes[0].note = note.clone();
+    cfg.services[0].note = note.clone();
+    validate(&cfg).unwrap();
+    for invalid in ["注\n释", "注\t释", "注\u{2028}释", &"松".repeat(513)] {
+        let mut copy = cfg.clone();
+        copy.routes[0].note = invalid.into();
+        assert!(validate(&copy).is_err());
+        copy.routes[0].note = note.clone();
+        copy.services[0].note = invalid.into();
+        assert!(validate(&copy).is_err());
+    }
+}
+
+#[test]
+fn llm_metrics_require_an_http_service_and_valid_service_networks() {
+    let mut cfg = web(vec![]);
+    cfg.services[0].llm = true;
+    for protocol in ["http", "https", "h2c", "tcp", "udp"] {
+        cfg.services[0].protocol = protocol.to_owned();
+        assert_eq!(
+            validate(&cfg).is_ok(),
+            matches!(protocol, "http" | "https" | "h2c")
+        );
+    }
+    cfg.services[0].llm = false;
+    validate(&cfg).unwrap();
+    cfg.services[0].deny_ips.push("invalid".into());
+    assert!(validate(&cfg).is_err());
+}
+
+#[test]
 fn conditions_are_conjunctive_and_more_specific_than_priority() {
     let mut plain = site("plain", "*", "/");
     plain.priority = 100;
@@ -229,6 +315,9 @@ fn tcp_and_udp_share_numeric_ports_tls_routes_by_sni() {
     let mut broken = cfg.clone();
     broken.routes[0].methods.push("GET".into());
     assert!(validate(&broken).is_err());
+    let mut broken = cfg.clone();
+    broken.routes[0].rewrite_prefix = "/internal".into();
+    assert!(validate(&broken).is_err());
     cfg.listeners[2].port = 9000;
     assert!(validate(&cfg).is_err());
 }
@@ -251,6 +340,9 @@ fn preflight_uses_only_a_cors_routes_declared_method() {
     let matches = |c: &Config, h: &HeaderMap| {
         select(c, "web", "example.org", "/", "OPTIONS", h, "").is_some()
     };
+    assert!(matches(&cfg, &headers));
+    cfg.policies[0].cors_origin.clear();
+    cfg.policies[0].cors_origins = vec!["https://app.example.org".into()];
     assert!(matches(&cfg, &headers));
     headers.insert("access-control-request-method", "DELETE".parse().unwrap());
     assert!(!matches(&cfg, &headers));

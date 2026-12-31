@@ -24,6 +24,10 @@ pub struct Listener {
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Service {
+    pub note: String,
+    pub allow_ips: Vec<String>,
+    pub deny_ips: Vec<String>,
+    pub llm: bool,
     pub id: String,
     pub protocol: String,
     pub endpoints: Vec<Endpoint>,
@@ -46,6 +50,9 @@ pub struct Endpoint {
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Route {
+    pub note: String,
+    pub rewrite_prefix: String,
+    pub redirect_code: u16,
     pub id: String,
     pub listener_id: String,
     pub host: String,
@@ -75,6 +82,11 @@ pub struct Certificate {
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Policy {
+    pub deny_ips: Vec<String>,
+    pub cors_origins: Vec<String>,
+    pub cors_credentials: bool,
+    pub cors_max_age: u32,
+    pub cors_headers: Vec<String>,
     pub id: String,
     pub allow_ips: Vec<String>,
     pub rate_per_second: u32,
