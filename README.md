@@ -16,6 +16,7 @@ GatePine 是面向自托管网站、API 和内网端口的 Rust 网关。一个�
 - 代理 HTTP/1.1、HTTP/2、HTTPS、WebSocket、SSE、gRPC、TCP、UDP 和基于 SNI 的 TLS 透传。
 - 给服务和路由添加中文备注，配置 IP 与 CIDR 黑白名单、跨域、前缀重写与重定向。按权重和主备调度上游。
 - 按服务、接口和路由查看流量与错误。显式标记推理服务后，可查看 JSON 和 SSE 响应上报的 Token 用量与首帧耗时。
+- 可按路由启用 [AI 网关](./docs/03-config/03-ai-gateway.md)，同一模型别名跨多家供应商分流。内置 OpenAI 兼容、Anthropic 和 Gemini 协议转换，支持 SSE、用量观测和部署限额。
 - 用预览检查配置依赖和端口，通过草案发布、历史回滚、角色、访问密钥与审计控制变更。
 - 在“用户与权限”绑定 OIDC 身份，在“访问密钥”按用途给 MCP、Skill 和自动化客户端授予管理 API 权限。当前提供 HTTP 管理接口，MCP 服务端及 Skill 连接器留待后续接入。
 

@@ -14,6 +14,7 @@
 | 02 | [快速开始](./02-getting-started/01-quick-start.md) | 从首次启动到站点发布 |
 | 03 | [配置说明](./03-config/01-configuration.md) | 字段、默认值、依赖关系与校验 |
 | 03 | [单点登录](./03-config/02-single-sign-on.md) | OIDC 配置、本地账号绑定与故障恢复 |
+| 03 | [AI 网关接入](./03-config/03-ai-gateway.md) | 部署、协议和模型别名、回环示例与限制 |
 | 04 | [流量处理](./04-modules/01-data-plane.md) | 路由、反代、静态文件、四层转发与资源限制 |
 | 05 | [运维手册](./05-maintenance/01-operations.md) | 运行检查、权限边界、数据保护与故障恢复 |
 | 05 | [迁移工具](./05-maintenance/02-migration.md) | 现有配置的分析范围、操作命令与人工复核项 |
@@ -25,6 +26,7 @@
 | 09 | [历史归档](./09-archive/00-overview.md) | 日期计划、设计与核验记录 |
 | 10 | [管理 API](./10-developer-api/01-management-api.md) | 鉴权、请求与响应、配置发布及回滚 |
 | 10 | [访问密钥](./10-developer-api/02-access-keys.md) | 客户端授权范围、有效期、轮换与撤销 |
+| 10 | [模型调用 API](./10-developer-api/03-ai-api.md) | 业务路由鉴权和数据面契约 |
 | 11 | [控制台](./11-hosts/01-console.md) | 导航、管理操作与界面状态 |
 
 ## 二、核对当前状态

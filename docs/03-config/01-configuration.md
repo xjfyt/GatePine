@@ -21,9 +21,10 @@
 |---|---|---|
 | `listeners` | 入口地址、端口、协议和连接上限 | HTTPS 的 `certificateIds` 指向证书 |
 | `services` | 上游协议、节点、访问名单、超时、探活与可选推理统计 | 每个 `endpoints` 节点提供 `host` 与 `port` |
-| `routes` | 选择入口、匹配请求，执行代理、静态文件或重定向动作 | `listenerId` 指向入口，代理的 `serviceId` 指向服务，`policyIds` 绑定策略 |
+| `routes` | 选择入口、匹配请求，执行代理、静态文件、重定向或 AI 动作 | `listenerId` 指向入口，代理的 `serviceId` 指向服务，`policyIds` 绑定策略 |
 | `certificates` | 已导入的证书及私钥文件引用 | `certFile` 和 `keyFile` 相对数据目录的 `certs/` 解析 |
 | `policies` | 内置访问控制、配额、请求与响应处理 | 多条 HTTP 路由可以复用一个策略 ID |
+| `aiTargets` | 可选模型部署，空数组在输出中省略。上限 512 条 | `routeId` 绑定 AI 路由，`serviceId` 绑定 HTTP(S) 服务 |
 
 同类资源的 `id` 需唯一，限 1 至 64 个 ASCII 字母、数字、点、下划线或连字符，不能单独使用 `.` 或 `..`。重命名要在同一份配置内修改所有引用。准备发布时检查字段、重复项、协议兼容性、目录、证书及新增监听端口。即使预览成功，也要分别确认上游可用性与容器端口映射。
 
@@ -35,7 +36,7 @@
 
 | `listeners[].protocol` | 可用动作与上游 | 配置重点 |
 |---|---|---|
-| `http`、`https` | `proxy` 到 `http`、`https`、`h2c`，或 `static`、`redirect` | `https` 在网关终止 TLS，需要 `certificateIds`，其他协议不得绑定入口证书。明文 HTTP/2 上游选 `h2c` |
+| `http`、`https` | `proxy` 到 `http`、`https`、`h2c`，或 `static`、`redirect`、`ai` | `https` 在网关终止 TLS，需要 `certificateIds`，其他协议不得绑定入口证书。明文 HTTP/2 上游选 `h2c` |
 | `tcp` | `proxy` 到 `tcp` | 按监听入口选定目标，不填域名、HTTP 路径或方法 |
 | `tls` | `proxy` 到 `tcp` | 透传 TLS，必须填写 `host`，按可见 SNI 匹配或使用 `*`。实际握手和证书由上游负责 |
 | `udp` | `proxy` 到 `udp` | 按来源保留回包映射。同一地址的 TCP 和 UDP 可用相同数字端口 |
@@ -86,6 +87,7 @@ SSH、数据库和缓存使用 `tcp` 服务。为每个独立入口建立监听�
 | `proxy` | 使用 `serviceId` 选择服务。后端返回的 404 会传给客户端，不会再转到前端首页 |
 | `static` | `mount` 是数据目录中 `sites/` 下的相对目录。Unix 上只读访问，禁止隐藏目录和符号链接，仅接受 GET 与 HEAD |
 | `redirect` | `redirect` 指定站内绝对路径或 HTTP(S) 网址，`redirectCode` 指定状态码。缺省或 0 使用 307 |
+| `ai` | 挂载[模型接口](./03-ai-gateway.md)，自动移除入口前缀。需绑定业务密钥策略和至少一个部署，在部署里选择服务。禁用其他动作、查询条件和路径改写 |
 
 开启 `spa` 后，文件缺失、末段不含点号且 `Accept` 显式接受 `text/html` 时可返回挂载根目录的 `index.html`。给资源目录单独配置更长前缀并关闭 `spa`，可以让浏览器正确收到资源缺失错误。
 

@@ -20,6 +20,7 @@
 | TCP、UDP 与证书 | `src/stream.rs`、`src/tls.rs` | 半关闭、同号端口双协议、多响应、证书握手和透传 |
 | 身份与策略 | `src/auth.rs`、`src/policy.rs` | 初始化约束、角色限制、吊销、路由引用和策略组合 |
 | 控制台 | `web/src/types.ts`、`web/src/pages/` | 配置表单与 API 一致，试算与实际请求互相印证，错误提示可操作 |
+| AI 网关 | `tests/test_ai_gateway.py`、`scripts/ai-console-smoke.mjs` | 本地供应商协议、流式传输、部署切换、凭据和用量、真实浏览器发布 |
 
 ## 二、复现验证
 
@@ -43,6 +44,7 @@ uv run --script scripts/protocols.py --reloads 100
 npm ci
 node_modules/.bin/playwright-core install --only-shell chromium
 node scripts/console-smoke.mjs target/debug/gatepine
+node scripts/ai-console-smoke.mjs target/debug/gatepine
 node scripts/oidc-smoke.mjs target/debug/gatepine
 ```
 
