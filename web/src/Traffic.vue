@@ -57,6 +57,10 @@ function track(event: PointerEvent) {
   const ratio = (event.clientX - rect.left) / rect.width
   hover.value = Math.round(Math.min(1, Math.max(0, ratio)) * last.value)
 }
+function leave(event: PointerEvent) {
+  // Taps fire pointerleave immediately. Keep the selected sample until blur.
+  if (event.pointerType !== 'touch') hover.value = null
+}
 function move(delta: number) {
   hover.value = Math.min(last.value, Math.max(0, selected.value + delta))
 }
@@ -118,7 +122,7 @@ const description = computed(() => [clock(selected.value), ...lines.value.map(c 
         </template>
         <div class="target" tabindex="0" role="slider" aria-label="按分钟查看流量"
              :aria-valuemin="0" :aria-valuemax="last" :aria-valuenow="selected" :aria-valuetext="description"
-             @pointermove="track" @pointerdown="track" @pointerleave="hover = null" @blur="hover = null"
+             @pointermove="track" @pointerdown="track" @pointerleave="leave" @blur="hover = null"
              @focus="hover ??= last" @keydown.left.prevent="move(-1)" @keydown.right.prevent="move(1)"
              @keydown.home.prevent="hover = 0" @keydown.end.prevent="hover = last" @keydown.esc="hover = null">
           <div class="focus" :class="{ visible: hover !== null }" :style="{ left: x(selected) + '%' }">

@@ -111,8 +111,10 @@ function loadPage(){
   window.scrollTo(0,0)
 }
 function navigate(page:string){
-  location.hash = page
-  loadPage()
+  // Changing the hash already schedules loadPage. Running it twice could
+  // close a command palette that was reopened on the destination page.
+  if (location.hash === '#' + page) loadPage()
+  else location.hash = page
 }
 watch([title,signedIn],()=>{document.title = (signedIn.value ? title.value : '管理登录') + ' · GatePine'})
 function sync(current:Revision) {
