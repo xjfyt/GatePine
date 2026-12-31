@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 
 #[cfg(test)]
 mod affinity_tests;
+#[cfg(test)]
+mod aggregate_tests;
 mod comparison;
 mod decisions;
 pub use comparison::compare;
@@ -177,7 +179,15 @@ fn explain(cfg: &Config, listener: &Listener, req: &Sample) -> Result<Value> {
     if route.action == "redirect" {
         reasons.push(format!("重定向动作配置为 HTTP {}", redirect_code(route)));
     }
-    let decision = decisions::evaluate(cfg, listener, route, peer, &request)?;
+    // The synthetic request carries headers only. Even a trailing '?' is a query.
+    let has_query = !query.is_empty() || req.path.contains('?');
+    let decision = decisions::evaluate(cfg, listener, route, peer, &request, has_query)?;
+    if let Some(plan) = &route.aggregate {
+        reasons.push(format!(
+            "聚合 {} 个源，所有源都须允许此来源，包括可选源",
+            plan.sources.len()
+        ));
+    }
     if route.canary_percent > 0 {
         let split = if route.affinity.is_none() {
             "实际请求按比例分流，试算不抽样"
@@ -214,6 +224,9 @@ fn explain(cfg: &Config, listener: &Listener, req: &Sample) -> Result<Value> {
         "routeId":route.id, "action":route.action, "target":target, "path":path, "reasons":reasons,
         "peerSource":decision.source, "policyIds":route.policy_ids, "branches":decision.branches
     });
+    if let Some(plan) = &route.aggregate {
+        result["aggregate"] = json!({"timeoutMs":plan.timeout_ms,"sources":decision.sources});
+    }
     if let Some(affinity) = route.affinity {
         result["affinity"] = json!({"source":affinity.source,"sticky":affinity.sticky});
         if let Some(id) = decision.candidate_service_id {

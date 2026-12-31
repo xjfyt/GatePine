@@ -88,34 +88,56 @@ impl<'a> Changes<'a> {
         listeners: (Option<&Listener>, Option<&Listener>),
         before: &Value,
         after: &Value,
-    ) -> Vec<&'static str> {
+    ) -> Vec<String> {
         let mut reasons = Vec::new();
         if listeners.0 != listeners.1 {
-            reasons.push("监听器配置有变化");
+            reasons.push("监听器配置有变化".into());
         }
         if listeners.1.is_some_and(|l| {
             l.certificate_ids
                 .iter()
                 .any(|c| self.certs.contains(c.as_str()))
         }) {
-            reasons.push("绑定的证书配置有变化");
+            reasons.push("绑定的证书配置有变化".into());
         }
         if before != after {
-            reasons.push("匹配、来源或分支结果有变化");
+            reasons.push("匹配、来源或分支结果有变化".into());
         }
         let id = after["routeId"].as_str().unwrap_or_default();
         let Some(route) = next.routes.iter().find(|r| r.id == id) else {
             return reasons;
         };
         if self.routes.contains(id) {
-            reasons.push("命中路由的配置有变化");
+            reasons.push("命中路由的配置有变化".into());
         }
         if route
             .policy_ids
             .iter()
             .any(|p| self.policies.contains(p.as_str()))
         {
-            reasons.push("绑定的策略有变化");
+            reasons.push("绑定的策略有变化".into());
+        }
+        if let Some(plan) = &route.aggregate {
+            // A source can keep the same verdict for this sample even though
+            // a path grant, ACL, node or limit changed. Never echo those values.
+            for source in &plan.sources {
+                let service = source.service_id.as_str();
+                if !self.services.contains(service) {
+                    continue;
+                }
+                let mut reason = format!("聚合源 {} 引用的服务 {service} 配置有变化", source.name);
+                let old = current.services.iter().find(|s| s.id == service);
+                let new = next.services.iter().find(|s| s.id == service);
+                if let Some((old, new)) = old.zip(new) {
+                    if old.aggregate_paths != new.aggregate_paths {
+                        reason.push_str("，聚合路径许可已调整");
+                    }
+                    if old.allow_ips != new.allow_ips || old.deny_ips != new.deny_ips {
+                        reason.push_str("，来源限制已调整");
+                    }
+                }
+                reasons.push(reason);
+            }
         }
         let mut service_change = self.services.contains(route.service_id.as_str())
             || self.services.contains(route.canary_service_id.as_str());
@@ -126,11 +148,11 @@ impl<'a> Changes<'a> {
                 .clone()
                 .any(|t| self.services.contains(t.service_id.as_str()));
             if !old.eq(new) {
-                reasons.push("关联的模型部署有变化");
+                reasons.push("关联的模型部署有变化".into());
             }
         }
         if service_change {
-            reasons.push("关联的服务配置有变化");
+            reasons.push("关联的服务配置有变化".into());
         }
         reasons
     }

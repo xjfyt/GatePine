@@ -14,6 +14,24 @@ use axum::{
 use serde::Serialize;
 use std::net::{IpAddr, SocketAddr};
 
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Access {
+    Allow,
+    Deny,
+    Unknown,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Source<'a> {
+    name: &'a str,
+    service_id: &'a str,
+    path: &'a str,
+    required: bool,
+    access: Access,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Branch<'a> {
@@ -44,23 +62,27 @@ impl Branch<'_> {
         label: &str,
         allow: &[String],
         deny: &[String],
-    ) -> Result<()> {
+    ) -> Result<Access> {
         if allow.is_empty() && deny.is_empty() {
-            return Ok(());
+            return Ok(Access::Allow);
         }
         let Some(ip) = peer else {
-            self.unknown();
-            return Ok(());
+            // A failed trusted chain already has a definitive HTTP status.
+            if self.outcome == "pass" {
+                self.unknown();
+            }
+            return Ok(Access::Unknown);
         };
         if Acl::from_rules(allow, deny)
             .context("来源规则无效")?
             .allows(ip)
         {
             self.reasons.push(format!("{label} 的来源检查通过"));
+            Ok(Access::Allow)
         } else {
             self.stop("deny", web.then_some(403), format!("{label} 拒绝此来源"));
+            Ok(Access::Deny)
         }
-        Ok(())
     }
 
     fn check_service(
@@ -69,7 +91,7 @@ impl Branch<'_> {
         peer: Option<IpAddr>,
         web: bool,
         id: &str,
-    ) -> Result<()> {
+    ) -> Result<Access> {
         let service = cfg
             .services
             .iter()
@@ -177,6 +199,7 @@ pub(super) struct Decision<'a> {
     pub source: &'static str,
     pub branches: Vec<Branch<'a>>,
     pub candidate_service_id: Option<&'a str>,
+    pub sources: Vec<Source<'a>>,
 }
 
 // Use only the peer resolved for this sample. The candidate precedes the
@@ -201,6 +224,7 @@ pub(super) fn evaluate<'a>(
     route: &'a Route,
     mut peer: Option<IpAddr>,
     req: &Request,
+    has_query: bool,
 ) -> Result<Decision<'a>> {
     let web = matches!(listener.protocol.as_str(), "http" | "https");
     let mut primary = Branch {
@@ -238,6 +262,7 @@ pub(super) fn evaluate<'a>(
                     "forwarded"
                 }
                 Err(status) => {
+                    peer = None;
                     primary.stop(
                         "deny",
                         Some(status.as_u16()),
@@ -258,6 +283,27 @@ pub(super) fn evaluate<'a>(
     };
     if primary.outcome == "pass" && route.action == "proxy" {
         primary.check_service(cfg, peer, web, &route.service_id)?;
+    }
+    let mut sources = Vec::new();
+    if let Some(plan) = &route.aggregate {
+        // Explain all source ACLs independently, even after the parent is denied.
+        // An optional source can be unavailable, but cannot bypass its ACL.
+        for item in &plan.sources {
+            sources.push(Source {
+                name: &item.name,
+                service_id: &item.service_id,
+                path: &item.path,
+                required: item.required,
+                access: primary.check_service(cfg, peer, web, &item.service_id)?,
+            });
+        }
+        if primary.outcome == "pass" && crate::aggregate::invalid_request(req, has_query) {
+            primary.stop(
+                "deny",
+                Some(400),
+                "聚合 GET 仅允许空请求体，不接受查询串、升级、范围或条件请求",
+            );
+        }
     }
     let candidate_service_id = if primary.outcome == "pass" {
         candidate(route, peer)
@@ -302,6 +348,9 @@ pub(super) fn evaluate<'a>(
             "ai" => branch
                 .online_checks
                 .push("模型任务、可见部署、服务来源限制、实时额度与响应"),
+            "aggregate" => branch
+                .online_checks
+                .push("实际请求体是否为空、聚合名额、总时限、各源节点健康与 JSON 响应"),
             _ if route.affinity.is_some_and(|a| a.sticky) => branch
                 .online_checks
                 .push("节点保持、健康状态、连接与上游响应"),
@@ -314,5 +363,6 @@ pub(super) fn evaluate<'a>(
         source,
         branches,
         candidate_service_id,
+        sources,
     })
 }
