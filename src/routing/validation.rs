@@ -1,0 +1,377 @@
+//! Validate a whole candidate together, including cross-resource conflicts.
+use super::{bare, normalize_path, specificity};
+use crate::model::{Config, Route, Service};
+use anyhow::{Context, Result, bail, ensure};
+use axum::http::{HeaderName, HeaderValue, Method, uri::PathAndQuery};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+};
+
+fn identifier(id: &str, max: usize) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id.len() <= max
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+fn unique<'a>(kind: &str, ids: impl Iterator<Item = &'a str>) -> Result<HashSet<&'a str>> {
+    let mut seen = HashSet::new();
+    for id in ids {
+        ensure!(
+            identifier(id, 64),
+            "{kind}标识符须为 1 到 64 个字母、数字、点、连字符或下划线，不能为 . 或 .."
+        );
+        ensure!(seen.insert(id), "{kind}标识符 {id} 重复");
+    }
+    Ok(seen)
+}
+fn hostname(host: &str, allow_underscore: bool) -> bool {
+    host.parse::<IpAddr>().is_ok()
+        || (host.len() <= 253
+            && host.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.bytes().all(|c| {
+                        c.is_ascii_alphanumeric() || c == b'-' || (c == b'_' && allow_underscore)
+                    })
+            }))
+}
+fn site(host: &str) -> bool {
+    host == "*"
+        || (host.starts_with('[')
+            && host.ends_with(']')
+            && bare(host).parse::<std::net::Ipv6Addr>().is_ok())
+        || match host.strip_prefix("*.") {
+            Some(suffix) => hostname(suffix, false) && suffix.parse::<IpAddr>().is_err(),
+            None => hostname(host, false),
+        }
+}
+
+fn check_service(service: &Service) -> Result<()> {
+    let id = &service.id;
+    let health = &service.health_path;
+    let valid = match service.protocol.as_str() {
+        "http" | "h2c" | "https" => {
+            health.is_empty()
+                || (normalize_path(health).is_ok_and(|p| p == *health)
+                    && health.parse::<PathAndQuery>().is_ok())
+        }
+        "tcp" => health.is_empty() || health == "tcp",
+        "udp" => health.is_empty(),
+        _ => bail!("服务 {id} 协议无效"),
+    };
+    ensure!(valid, "服务 {id} 探活配置与协议不兼容或路径无效");
+    ensure!(
+        service.server_name.is_empty()
+            || (service.protocol == "https" && hostname(&service.server_name, false)),
+        "服务 {id} 的 serverName 必须用于 HTTPS 且为合法主机名或 IP"
+    );
+    ensure!(
+        !service.preserve_host || matches!(service.protocol.as_str(), "http" | "https" | "h2c"),
+        "服务 {id} 的 preserveHost 仅适用于 HTTP 服务"
+    );
+    ensure!(
+        service.timeout_ms <= 3_600_000 && service.retries <= 5,
+        "服务 {id} 超时上限为 3600000 毫秒，重试次数上限为 5"
+    );
+    ensure!(
+        (1..=256).contains(&service.endpoints.len()),
+        "服务 {id} 需要 1 到 256 个节点"
+    );
+    let mut nodes = HashSet::new();
+    for (n, ep) in service.endpoints.iter().enumerate() {
+        ensure!(
+            hostname(&ep.host, true) && ep.port != 0 && ep.weight <= 1000,
+            "服务 {id} 第 {} 个节点的主机、端口或权重无效",
+            n + 1
+        );
+        let host = ep
+            .host
+            .parse::<IpAddr>()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|_| ep.host.to_ascii_lowercase());
+        ensure!(
+            nodes.insert((host, ep.port)),
+            "服务 {id} 第 {} 个节点重复",
+            n + 1
+        );
+    }
+    Ok(())
+}
+
+fn http_conditions(r: &Route) -> Result<()> {
+    let prefix = &r.path_prefix;
+    ensure!(
+        (prefix == "/" || !prefix.ends_with('/'))
+            && normalize_path(prefix).is_ok_and(|p| p == *prefix)
+            && prefix.parse::<PathAndQuery>().is_ok(),
+        "路由 {} 的 pathPrefix 必须是规范路径，除根外不能以 / 结尾",
+        r.id
+    );
+    ensure!(
+        r.methods.len() <= 32 && r.headers.len() <= 32 && r.query.len() <= 32,
+        "路由 {} 的条件过多",
+        r.id
+    );
+    let mut methods = HashSet::new();
+    for method in &r.methods {
+        ensure!(
+            method.len() <= 32
+                && method.parse::<Method>().is_ok()
+                && !method.bytes().any(|b| b.is_ascii_lowercase())
+                && methods.insert(method),
+            "路由 {} 的 HTTP 方法须大写且不能重复",
+            r.id
+        );
+    }
+    let mut headers = HashSet::new();
+    for (key, value) in &r.headers {
+        ensure!(
+            key.len() <= 128
+                && HeaderName::from_bytes(key.as_bytes()).is_ok_and(|name| headers.insert(name))
+                && value.len() <= 4096
+                && HeaderValue::from_str(value).is_ok(),
+            "路由 {} 的 Header 条件无效或重复",
+            r.id
+        );
+    }
+    for (key, value) in &r.query {
+        ensure!(
+            !key.is_empty()
+                && key.len() <= 512
+                && value.len() <= 4096
+                && !key.contains(char::is_control)
+                && !value.contains(char::is_control),
+            "路由 {} 的查询条件无效",
+            r.id
+        );
+    }
+    Ok(())
+}
+
+fn redirect(target: &str) -> bool {
+    if target.is_empty()
+        || target.len() > 8192
+        || target.contains('\\')
+        || !target.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return false;
+    }
+    if target.starts_with('/') {
+        return !target.starts_with("//")
+            && normalize_path(target.split(['?', '#']).next().unwrap_or_default()).is_ok();
+    }
+    (target.starts_with("https://") || target.starts_with("http://"))
+        && url::Url::parse(target).is_ok_and(|url| {
+            url.has_host() && url.username().is_empty() && url.password().is_none()
+        })
+}
+fn mount(path: &str) -> bool {
+    path.len() <= 1024
+        && !path.contains(['\\', ':'])
+        && !path.contains(char::is_control)
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && part.len() <= 255)
+}
+
+fn check_route(r: &Route, proto: &str, services: &HashMap<&str, &str>) -> Result<()> {
+    let id = &r.id;
+    let web = matches!(proto, "http" | "https");
+    if web || proto == "tls" {
+        ensure!(site(&r.host), "路由 {id} 需要明确的域名、单标签泛域名或 *");
+    } else {
+        ensure!(
+            matches!(r.host.as_str(), "" | "*"),
+            "路由 {id} 不能为 TCP 或 UDP 指定域名"
+        );
+    }
+    if web {
+        http_conditions(r)?;
+    } else {
+        ensure!(
+            r.action == "proxy"
+                && matches!(r.path_prefix.as_str(), "" | "/")
+                && !r.strip_prefix
+                && r.methods.is_empty()
+                && r.headers.is_empty()
+                && r.query.is_empty()
+                && r.policy_ids.is_empty(),
+            "四层路由 {id} 仅支持直接代理，不能使用 HTTP 条件、改写或策略"
+        );
+    }
+    ensure!(
+        r.idle_seconds <= 31_536_000,
+        "路由 {id} 的会话空闲时限不能超过一年"
+    );
+    match r.action.as_str() {
+        "proxy" => {
+            ensure!(
+                r.mount.is_empty() && !r.spa && r.redirect.is_empty(),
+                "路由 {id} 不能同时配置代理与其他动作"
+            );
+            let upstream = services
+                .get(r.service_id.as_str())
+                .context(format!("路由 {id} 引用的服务 {} 不存在", r.service_id))?;
+            ensure!(
+                match proto {
+                    "http" | "https" => matches!(*upstream, "http" | "https" | "h2c"),
+                    "udp" => *upstream == "udp",
+                    _ => *upstream == "tcp",
+                },
+                "路由 {id} 的监听器和上游服务协议不兼容"
+            );
+        }
+        "static" => ensure!(
+            web && mount(&r.mount) && r.service_id.is_empty() && r.redirect.is_empty(),
+            "路由 {id} 静态目录必须在站点根目录下，且不能同时指定代理或重定向"
+        ),
+        "redirect" => ensure!(
+            web && redirect(&r.redirect)
+                && r.service_id.is_empty()
+                && r.mount.is_empty()
+                && !r.spa
+                && !r.strip_prefix,
+            "路由 {id} 需要合法的 HTTP(S) 地址或站内绝对路径，不能混用其他动作"
+        ),
+        _ => bail!("路由 {id} 的动作不受支持"),
+    }
+    Ok(())
+}
+
+// Equal-ranked rules can coexist only if some condition excludes one of them.
+fn overlaps(a: &Route, b: &Route) -> bool {
+    (a.methods.is_empty()
+        || b.methods.is_empty()
+        || a.methods.iter().any(|m| b.methods.contains(m)))
+        && !a
+            .query
+            .iter()
+            .any(|(k, v)| b.query.get(k).is_some_and(|other| other != v))
+        && !a.headers.iter().any(|(k, v)| {
+            b.headers
+                .iter()
+                .any(|(key, value)| key.eq_ignore_ascii_case(k) && value != v)
+        })
+}
+
+pub fn validate(config: &Config) -> Result<()> {
+    ensure!(
+        config.listeners.len() <= 1024
+            && config.services.len() <= 4096
+            && config.routes.len() <= 32768
+            && config.certificates.len() <= 4096
+            && config.policies.len() <= 4096,
+        "配置资源超限，请减少监听器、服务、路由、策略或证书数量"
+    );
+    unique("监听器", config.listeners.iter().map(|l| l.id.as_str()))?;
+    unique("服务", config.services.iter().map(|s| s.id.as_str()))?;
+    unique("路由", config.routes.iter().map(|r| r.id.as_str()))?;
+    let certificates = unique("证书", config.certificates.iter().map(|c| c.id.as_str()))?;
+    let policies = unique("策略", config.policies.iter().map(|p| p.id.as_str()))?;
+
+    for cert in &config.certificates {
+        ensure!(
+            cert.cert_file != cert.key_file
+                && [&cert.cert_file, &cert.key_file]
+                    .iter()
+                    .all(|file| identifier(file, 255) && !file.starts_with('.')),
+            "证书 {} 只能引用证书根目录下的两个独立文件名",
+            cert.id
+        );
+    }
+    let mut listeners = HashMap::new();
+    let mut sockets: Vec<(bool, u16, IpAddr, &str)> = vec![];
+    for l in &config.listeners {
+        let id = &l.id;
+        ensure!(
+            matches!(
+                l.protocol.as_str(),
+                "http" | "https" | "tcp" | "udp" | "tls"
+            ),
+            "监听器 {id} 协议无效"
+        );
+        ensure!(
+            l.port != 0 && l.max_connections <= 1_000_000,
+            "监听器 {id} 端口或连接上限无效"
+        );
+        let bind = l
+            .bind
+            .parse::<IpAddr>()
+            .with_context(|| format!("监听器 {id} 必须绑定 IPv4 或 IPv6 地址"))?
+            .to_canonical();
+        let udp = l.protocol == "udp";
+        for &(prev_udp, port, prev, other) in &sockets {
+            if prev_udp != udp || port != l.port {
+                continue;
+            }
+            let conflict = bind == prev
+                || (bind.is_unspecified() && (bind.is_ipv6() || prev.is_ipv4()))
+                || (prev.is_unspecified() && (prev.is_ipv6() || bind.is_ipv4()));
+            ensure!(!conflict, "监听器 {id} 与 {other} 在端口 {port} 冲突");
+        }
+        sockets.push((udp, l.port, bind, id));
+        ensure!(
+            (l.protocol == "https") != l.certificate_ids.is_empty(),
+            "监听器 {id} 只有 HTTPS 必须绑定证书"
+        );
+        for cert in unique("证书引用", l.certificate_ids.iter().map(String::as_str))? {
+            ensure!(
+                certificates.contains(cert),
+                "监听器 {id} 引用了不存在的证书 {cert}"
+            );
+        }
+        listeners.insert(id.as_str(), l.protocol.as_str());
+    }
+
+    let mut services = HashMap::new();
+    for s in &config.services {
+        check_service(s)?;
+        services.insert(s.id.as_str(), s.protocol.as_str());
+    }
+
+    let mut groups = HashMap::new();
+    for r in &config.routes {
+        let proto = listeners
+            .get(r.listener_id.as_str())
+            .with_context(|| format!("路由 {} 引用的监听器 {} 不存在", r.id, r.listener_id))?;
+        check_route(r, proto, &services)?;
+        for policy in unique("策略引用", r.policy_ids.iter().map(String::as_str))? {
+            ensure!(
+                policies.contains(policy),
+                "路由 {} 引用的策略 {policy} 不存在",
+                r.id
+            );
+        }
+        let mut host = bare(&r.host).to_ascii_lowercase();
+        if host.is_empty() {
+            host.push('*');
+        }
+        let web = matches!(*proto, "http" | "https");
+        let key = (
+            &r.listener_id,
+            host,
+            if web { r.path_prefix.as_str() } else { "/" },
+            specificity(r),
+            if web { r.priority } else { 0 },
+        );
+        let peers = groups.entry(key).or_insert_with(Vec::<&Route>::new);
+        ensure!(
+            peers.len() < 256,
+            "路由 {} 同级条件过多，请拆分路径或指定优先级",
+            r.id
+        );
+        for peer in peers.iter() {
+            ensure!(
+                !overlaps(peer, r),
+                "路由 {} 与 {} 的匹配条件重叠，请调整条件或优先级",
+                r.id,
+                peer.id
+            );
+        }
+        peers.push(r);
+    }
+    Ok(())
+}

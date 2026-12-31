@@ -1,0 +1,249 @@
+//! The simulator and data plane use precisely the same routing rules.
+use crate::model::{Config, Route};
+use anyhow::{Result, ensure};
+use axum::http::{HeaderMap, header};
+use std::{borrow::Cow, collections::HashMap};
+
+mod simulation;
+mod validation;
+pub use simulation::simulate;
+pub use validation::validate;
+#[cfg(test)]
+mod tests;
+
+/// Unescape unreserved octets before matching. The result is still a URI path,
+/// not a filesystem path. Keep escaped reserved characters and UTF-8 encoded.
+pub fn normalize_path(path: &str) -> Result<String> {
+    ensure!(
+        path.len() <= 16384 && path.starts_with('/'),
+        "路径必须以 / 开头且不超过 16384 字节"
+    );
+    ensure!(
+        path.is_ascii()
+            && !path.bytes().any(|c| c <= 32 || c == 127)
+            && !path.contains(['?', '#', '\\'])
+            && !path.contains("//"),
+        "路径包含非法字符或重复分隔符"
+    );
+    let result = if path.contains('%') {
+        let mut out = String::with_capacity(path.len());
+        let mut bytes = path.bytes();
+        const HEX: &[u8] = b"0123456789ABCDEF";
+        while let Some(c) = bytes.next() {
+            if c != b'%' {
+                out.push(char::from(c));
+                continue;
+            }
+            let mut nibble = || {
+                bytes
+                    .next()
+                    .and_then(|n| char::from(n).to_digit(16))
+                    .ok_or_else(|| anyhow::anyhow!("路径百分号编码无效"))
+            };
+            let n = ((nibble()? << 4) + nibble()?) as u8;
+            ensure!(
+                !n.is_ascii_control() && !matches!(n, b'/' | b'\\' | b'%'),
+                "拒绝含编码分隔符、控制符或重复编码的路径"
+            );
+            if n.is_ascii_alphanumeric() || matches!(n, b'.' | b'-' | b'_' | b'~') {
+                out.push(char::from(n));
+            } else {
+                out.push('%');
+                out.push(char::from(HEX[usize::from(n / 16)]));
+                out.push(char::from(HEX[usize::from(n % 16)]));
+            }
+        }
+        ensure!(
+            percent_encoding::percent_decode_str(&out)
+                .decode_utf8()
+                .is_ok(),
+            "路径编码必须为合法 UTF-8"
+        );
+        out
+    } else {
+        path.to_owned()
+    };
+    ensure!(
+        !result.split('/').any(|p| matches!(p, "." | "..")),
+        "路径不能包含 . 或 .. 段"
+    );
+    Ok(result)
+}
+
+pub fn rewrite(route: &Route, path: &str) -> String {
+    if route.strip_prefix && route.path_prefix != "/" {
+        if path == route.path_prefix {
+            return "/".into();
+        }
+        if let Some(tail) = path
+            .strip_prefix(&route.path_prefix)
+            .filter(|s| s.starts_with('/'))
+        {
+            return tail.to_owned();
+        }
+    }
+    path.to_owned()
+}
+
+fn specificity(route: &Route) -> usize {
+    route.headers.len() + route.query.len() + usize::from(!route.methods.is_empty())
+}
+
+pub(crate) fn bare(host: &str) -> &str {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn site_rank(pattern: &str, host: &str) -> u8 {
+    match pattern {
+        "" | "*" => 1,
+        _ if pattern.starts_with("*.") => {
+            if host.split_once('.').is_some_and(|(label, suffix)| {
+                !label.is_empty() && suffix.eq_ignore_ascii_case(&pattern[2..])
+            }) {
+                2
+            } else {
+                0
+            }
+        }
+        _ if bare(pattern).eq_ignore_ascii_case(host) => 3,
+        _ => 0,
+    }
+}
+
+type Query<'a> = HashMap<Cow<'a, str>, Option<Cow<'a, str>>>;
+fn parse_query(query: &str) -> Query<'_> {
+    let mut parsed = HashMap::new();
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        // Do not let route order pick a value when a key occurs twice.
+        parsed
+            .entry(k)
+            .and_modify(|value| *value = None)
+            .or_insert(Some(v));
+    }
+    parsed
+}
+
+fn header_matches(headers: &HeaderMap, name: &str, value: &str) -> bool {
+    let mut values = headers.get_all(name).iter();
+    values
+        .next()
+        .is_some_and(|v| v.as_bytes() == value.as_bytes())
+        && values.next().is_none()
+}
+
+fn path_matches(prefix: &str, path: &str) -> bool {
+    prefix.is_empty()
+        || prefix == "/"
+        || prefix == path
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|s| s.starts_with('/'))
+}
+
+/// First select a site, then a route *within that site*. An explicit site
+/// without a matching path or condition must never fall through to another site.
+pub fn select<'a>(
+    config: &'a Config,
+    listener_id: &str,
+    host: &str,
+    path: &str,
+    method: &str,
+    headers: &HeaderMap,
+    query: &str,
+) -> Option<&'a Route> {
+    choose(
+        config,
+        listener_id,
+        host,
+        path,
+        method,
+        headers,
+        query,
+        config.routes.iter(),
+    )
+}
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Reference and indexed matchers use the same selection rules"
+)]
+pub(crate) fn choose<'a>(
+    config: &'a Config,
+    listener_id: &str,
+    host: &str,
+    path: &str,
+    method: &str,
+    headers: &HeaderMap,
+    query: &str,
+    candidates: impl Iterator<Item = &'a Route>,
+) -> Option<&'a Route> {
+    let host = bare(host);
+    let preflight = if method == "OPTIONS" && headers.contains_key(header::ORIGIN) {
+        headers
+            .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+            .and_then(|v| v.to_str().ok())
+    } else {
+        None
+    };
+    let mut site = 0;
+    let mut best = None;
+    let mut parsed = None;
+    for route in candidates {
+        if route.listener_id != listener_id {
+            continue;
+        }
+        let rank = site_rank(&route.host, host);
+        if rank == 0 || rank < site {
+            continue;
+        }
+        if rank > site {
+            site = rank;
+            best = None;
+        }
+        if !path_matches(&route.path_prefix, path) {
+            continue;
+        }
+        let cors = preflight.filter(|_| {
+            route.policy_ids.iter().any(|id| {
+                config
+                    .policies
+                    .iter()
+                    .any(|p| p.id == *id && !p.cors_origin.is_empty())
+            })
+        });
+        let m = cors.unwrap_or(method);
+        if !route.methods.is_empty() && !route.methods.iter().any(|item| item == m) {
+            continue;
+        }
+        let score = (
+            cors.is_some(),
+            route.path_prefix.len(),
+            specificity(route),
+            route.priority,
+        );
+        if best.is_some_and(|(prev, _)| score <= prev) {
+            continue;
+        }
+        if !route
+            .headers
+            .iter()
+            .all(|(key, v)| header_matches(headers, key, v))
+        {
+            continue;
+        }
+        if !route.query.is_empty() {
+            let values = parsed.get_or_insert_with(|| parse_query(query));
+            if !route
+                .query
+                .iter()
+                .all(|(k, v)| values.get(k.as_str()).and_then(Option::as_deref) == Some(v.as_str()))
+            {
+                continue;
+            }
+        }
+        best = Some((score, route));
+    }
+    best.map(|(_, route)| route)
+}

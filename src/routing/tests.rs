@@ -1,0 +1,272 @@
+use super::{normalize_path, rewrite, select, validate};
+use crate::model::{Config, Route};
+use axum::http::HeaderMap;
+use serde_json::json;
+
+fn site(id: &str, host: &str, prefix: &str) -> Route {
+    Route {
+        id: id.into(),
+        listener_id: "web".into(),
+        host: host.into(),
+        path_prefix: prefix.into(),
+        action: "proxy".into(),
+        service_id: "origin".into(),
+        ..Default::default()
+    }
+}
+
+fn web(routes: Vec<Route>) -> Config {
+    serde_json::from_value(json!({
+        "listeners": [{"id":"web","bind":"127.0.0.1","port":8080,"protocol":"http"}],
+        "services": [{"id":"origin","protocol":"http",
+                      "endpoints":[{"host":"127.0.0.1","port":3000}]}],
+        "routes": routes
+    }))
+    .unwrap()
+}
+
+fn http<'a>(cfg: &'a Config, host: &str, path: &str) -> Option<&'a str> {
+    select(cfg, "web", host, path, "GET", &HeaderMap::new(), "").map(|r| r.id.as_str())
+}
+
+#[test]
+fn listener_then_site_then_path_without_cross_site_fallback() {
+    let mut cfg = web(vec![
+        site("fallback", "*", "/"),
+        site("tenant", "*.example.org", "/"),
+        site("api", "api.example.org", "/v1"),
+    ]);
+    let mut other = cfg.listeners[0].clone();
+    other.id = "internal".into();
+    other.port = 8081;
+    cfg.listeners.push(other);
+    let mut internal = site("private", "api.example.org", "/");
+    internal.listener_id = "internal".into();
+    cfg.routes.push(internal);
+    validate(&cfg).unwrap();
+    assert_eq!(http(&cfg, "API.EXAMPLE.ORG", "/v1"), Some("api"));
+    assert_eq!(http(&cfg, "api.example.org", "/"), None);
+    assert_eq!(http(&cfg, "a.example.org", "/"), Some("tenant"));
+    assert_eq!(http(&cfg, "a.b.example.org", "/"), Some("fallback"));
+    assert_eq!(http(&cfg, "example.org", "/"), Some("fallback"));
+    assert_eq!(http(&cfg, "other.test", "/"), Some("fallback"));
+}
+
+#[test]
+fn full_segments_rank_before_priority_and_strip_only_the_match() {
+    let mut low = site("low", "*", "/api");
+    low.priority = 1;
+    let mut high = site("high", "*", "/api");
+    high.priority = 2;
+    high.strip_prefix = true;
+    let deep = site("deep", "*", "/api/v1");
+    let cfg = web(vec![low, high, deep]);
+    validate(&cfg).unwrap();
+    for (path, expected) in [
+        ("/api", Some("high")),
+        ("/api/", Some("high")),
+        ("/api/v1/users", Some("deep")),
+        ("/api/v10", Some("high")),
+        ("/apix", None),
+        ("/", None),
+    ] {
+        assert_eq!(http(&cfg, "example.org", path), expected, "{path}");
+    }
+    assert_eq!(rewrite(&cfg.routes[1], "/api"), "/");
+    assert_eq!(rewrite(&cfg.routes[1], "/api/v10"), "/v10");
+    assert_eq!(rewrite(&cfg.routes[0], "/api/v10"), "/api/v10");
+}
+
+#[test]
+fn conditions_are_conjunctive_and_more_specific_than_priority() {
+    let mut plain = site("plain", "*", "/");
+    plain.priority = 100;
+    let mut scoped = site("scoped", "*", "/");
+    scoped.methods.push("POST".into());
+    scoped.headers.insert("X-Plan".into(), "Gold".into());
+    scoped.query.insert("lang".into(), "zh".into());
+    let cfg = web(vec![plain, scoped]);
+    validate(&cfg).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-plan", "Gold".parse().unwrap());
+    let choose = |method: &str, h: &HeaderMap, query: &str| {
+        select(&cfg, "web", "example.org", "/", method, h, query)
+            .unwrap()
+            .id
+            .as_str()
+    };
+    assert_eq!(choose("POST", &headers, "lang=zh"), "scoped");
+    assert_eq!(choose("GET", &headers, "lang=zh"), "plain");
+    assert_eq!(choose("POST", &headers, "lang=zh&lang=en"), "plain");
+    assert_eq!(choose("POST", &headers, ""), "plain");
+    headers.append("x-plan", "Gold".parse().unwrap());
+    assert_eq!(choose("POST", &headers, "lang=zh"), "plain");
+    headers.insert("x-plan", "gold".parse().unwrap());
+    assert_eq!(choose("POST", &headers, "lang=zh"), "plain");
+}
+
+#[test]
+fn equivalent_overlapping_conditions_block_publish_but_disjoint_methods_are_ok() {
+    let mut get = site("read", "*", "/");
+    get.methods = vec!["GET".into()];
+    let mut post = site("write", "*", "/");
+    post.methods = vec!["POST".into()];
+    let mut cfg = web(vec![get, post]);
+    validate(&cfg).unwrap();
+    cfg.routes[1].methods = vec!["GET".into()];
+    assert!(validate(&cfg).is_err());
+    cfg.routes[1].methods.clear();
+    cfg.routes[0].methods.clear();
+    assert!(validate(&cfg).is_err());
+}
+
+#[test]
+fn paths_decode_unreserved_preserve_utf8_and_reject_ambiguity() {
+    assert_eq!(normalize_path("/%61pi/%7Euser").unwrap(), "/api/~user");
+    assert_eq!(normalize_path("/%E6%9D%BE").unwrap(), "/%E6%9D%BE");
+    assert_eq!(normalize_path("/api/").unwrap(), "/api/");
+    for path in [
+        "",
+        "relative",
+        "/../",
+        "/api/.",
+        "/x/%2e%2e",
+        "/x%2Fy",
+        "/x%5cy",
+        "/x%00",
+        "/x//y",
+        "/x\\y",
+        "/x%",
+        "/x%GG",
+        "/x%252Fy",
+    ] {
+        assert!(normalize_path(path).is_err(), "{path}");
+    }
+}
+
+#[test]
+fn empty_configuration_is_valid_but_broken_references_are_not() {
+    validate(&Config::default()).unwrap();
+    let valid = web(vec![site("orders", "*", "/")]);
+    for key in ["listenerId", "serviceId", "policyIds"] {
+        let mut data = serde_json::to_value(&valid).unwrap();
+        data["routes"][0][key] = if key == "policyIds" {
+            json!(["missing"])
+        } else {
+            json!("missing")
+        };
+        assert!(
+            validate(&serde_json::from_value(data).unwrap()).is_err(),
+            "{key}"
+        );
+    }
+    let mut cfg = valid.clone();
+    cfg.services[0].protocol = "tcp".into();
+    assert!(validate(&cfg).is_err());
+    let mut cfg = valid;
+    cfg.services.push(cfg.services[0].clone());
+    assert!(validate(&cfg).is_err());
+}
+
+#[test]
+fn static_mount_and_certificate_files_stay_relative_to_managed_roots() {
+    let mut cfg: Config = serde_json::from_value(json!({
+        "listeners":[{"id":"https","protocol":"https","bind":"127.0.0.1","port":8443,
+                      "certificateIds":["cert"]}],
+        "routes":[{"id":"assets","listenerId":"https","host":"example.org","pathPrefix":"/",
+                   "action":"static","mount":"site"}],
+        "certificates":[{"id":"cert","certFile":"chain.pem","keyFile":"key.pem"}]
+    }))
+    .unwrap();
+    validate(&cfg).unwrap();
+    for invalid in ["/absolute", "../other", "dir/../name"] {
+        let mut broken = cfg.clone();
+        broken.routes[0].mount = invalid.into();
+        assert!(validate(&broken).is_err());
+        let mut broken = cfg.clone();
+        broken.certificates[0].key_file = invalid.into();
+        assert!(validate(&broken).is_err());
+    }
+    cfg.certificates.clear();
+    assert!(validate(&cfg).is_err());
+    cfg.listeners[0].certificate_ids.clear();
+    assert!(validate(&cfg).is_err());
+}
+
+#[test]
+fn tcp_and_udp_share_numeric_ports_tls_routes_by_sni() {
+    let mut cfg: Config = serde_json::from_value(json!({
+        "listeners":[
+            {"id":"tcp","protocol":"tcp","bind":"127.0.0.1","port":9000},
+            {"id":"udp","protocol":"udp","bind":"127.0.0.1","port":9000},
+            {"id":"tls","protocol":"tls","bind":"127.0.0.1","port":9443}
+        ],
+        "services":[
+            {"id":"stream","protocol":"tcp","endpoints":[{"host":"localhost","port":9200}]},
+            {"id":"datagrams","protocol":"udp","endpoints":[{"host":"localhost","port":9100}]}
+        ],
+        "routes":[
+            {"id":"t","listenerId":"tcp","action":"proxy","serviceId":"stream"},
+            {"id":"u","listenerId":"udp","action":"proxy","serviceId":"datagrams"},
+            {"id":"s","listenerId":"tls","action":"proxy","host":"*.example.org","serviceId":"stream"},
+            {"id":"x","listenerId":"tls","action":"proxy","host":"x.example.org","serviceId":"stream"}
+        ]
+    })).unwrap();
+    validate(&cfg).unwrap();
+    for (listener, host, expected) in [
+        ("tcp", "", Some("t")),
+        ("udp", "", Some("u")),
+        ("tls", "a.example.org", Some("s")),
+        ("tls", "x.example.org", Some("x")),
+        ("tls", "other.test", None),
+    ] {
+        let route = select(&cfg, listener, host, "", "", &HeaderMap::new(), "");
+        assert_eq!(route.map(|r| r.id.as_str()), expected);
+    }
+    let mut broken = cfg.clone();
+    broken.routes[1].service_id = "stream".into();
+    assert!(validate(&broken).is_err());
+    let mut broken = cfg.clone();
+    broken.routes[0].methods.push("GET".into());
+    assert!(validate(&broken).is_err());
+    cfg.listeners[2].port = 9000;
+    assert!(validate(&cfg).is_err());
+}
+
+#[test]
+fn preflight_uses_only_a_cors_routes_declared_method() {
+    let mut endpoint = site("endpoint", "*", "/");
+    endpoint.methods.push("PUT".into());
+    endpoint.policy_ids.push("browser".into());
+    let mut cfg = web(vec![endpoint]);
+    cfg.policies.push(crate::model::Policy {
+        id: "browser".into(),
+        cors_origin: "https://app.example.org".into(),
+        ..Default::default()
+    });
+    validate(&cfg).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("origin", "https://app.example.org".parse().unwrap());
+    headers.insert("access-control-request-method", "PUT".parse().unwrap());
+    let matches = |c: &Config, h: &HeaderMap| {
+        select(c, "web", "example.org", "/", "OPTIONS", h, "").is_some()
+    };
+    assert!(matches(&cfg, &headers));
+    headers.insert("access-control-request-method", "DELETE".parse().unwrap());
+    assert!(!matches(&cfg, &headers));
+    headers.insert("access-control-request-method", "PUT".parse().unwrap());
+    cfg.routes[0].policy_ids.clear();
+    assert!(!matches(&cfg, &headers));
+}
+
+#[test]
+fn documented_mixed_site_passes_validation() {
+    let cfg: Config = serde_json::from_str(include_str!("../../examples/mixed-site.json")).unwrap();
+    validate(&cfg).unwrap();
+    assert_eq!(http(&cfg, "demo.example.com", "/api/orders"), Some("api"));
+    assert_eq!(
+        http(&cfg, "demo.example.com", "/assets/main.css"),
+        Some("assets")
+    );
+    assert_eq!(http(&cfg, "demo.example.com", "/apix"), Some("site"));
+}
