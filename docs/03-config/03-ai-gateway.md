@@ -3,6 +3,7 @@
 > **对应代码**
 > - `src/model.rs`、`src/ai/validation.rs` — 模型部署和跨资源校验
 > - `src/web.rs`、`src/policy.rs`、`src/ai/request.rs` — 入口鉴权、请求限制和供应商凭据
+> - `src/policy/consumer.rs`、`src/pool/limits.rs` — 调用方请求窗口和服务级并发
 > - `src/ai.rs`、`src/ai/stats.rs`、`src/llm.rs` — 选择部署、限制配额和统计用量
 > - `src/ai/adapters.rs`、`src/ai/responses.rs`、`web/src/components/ai/presets.ts` — 协议适配和控制台预设
 > - `examples/ai-loopback.json`、`scripts/smoke.py` — 单路由、单部署回环示例和演示进程管理
@@ -18,7 +19,7 @@
 
 | 客户端调用 | 行为 |
 |---|---|
-| `GET /ai/v1/models` | 列出当前路由对该来源开放的模型别名，用于核对配置。网关在本地生成列表，上游可用性需另行验证 |
+| `GET /ai/v1/models` | 列出当前路由对该来源和调用方都开放的模型别名。网关在本地生成列表，上游可用性需另行验证 |
 | `POST /ai/v1/chat/completions` | 按 JSON 正文的 `model` 选择部署。普通请求返回 JSON，`stream: true` 使用 SSE |
 | `POST /ai/v1/embeddings` | 仅使用允许向量任务的 `openai` 部署，返回 JSON。需确认后端模型支持向量化 |
 | `POST /ai/v1/responses` | 仅使用明确设置 `task: "responses"` 的 `openai` 部署，接受无状态文本请求，支持 JSON 和 SSE |
@@ -30,7 +31,7 @@
 先准备服务、策略和路由，最后在“AI 网关”中绑定部署。使用供应商预设时也可在创建部署时一并创建服务。所有引用需在同一份草案中齐全后再预览。
 
 1. 在“上游服务”中创建 `http` 或 `https` 服务，关闭 `preserveHost` 并留空 `serverName`。除回环测试外，使用 HTTPS、单一节点和供应商密钥。按实际客户端来源设置服务的 IP 名单。
-2. 在“访问策略”中创建含 `apiKeyEnv` 的客户端鉴权策略，可同时设置每秒速率、正文大小和来源限制。多个路由共用同一策略 ID 时，共享该策略的速率窗口。
+2. 在“访问策略”中选择单密钥 `apiKeyEnv` 或配置业务调用方 `consumers`，可同时设置每秒速率、正文大小和来源限制。多个路由共用同一策略 ID 时，共享该策略的速率窗口。
 3. 在“路由规则”中选择 HTTP(S) 监听器、域名和路径前缀，选择“AI 网关”动作并绑定上述策略。需要同时提供模型列表和推理接口时，允许 GET 和 POST。路由的 `serviceId`、`query`、`mount`、`redirect`、`rewritePrefix` 留空，关闭精确路径、普通代理灰度、`stripPrefix` 和 `spa`。模型分流在部署上配置。
 4. 为该路由建立至少一个部署。在同一路由上复用同一别名可配置多组目标。移除最后一个部署时同时移除该 AI 路由，或先绑定替代部署。
 
@@ -69,13 +70,21 @@
 
 | 用途 | 配置与传递方式 |
 |---|---|
-| 客户端调用网关 | 策略的 `apiKeyEnv` 例如 `GATEPINE_KEY_DEMO`。客户端在 `Authorization: Bearer …` 和 `X-API-Key` 中任选一种，每个请求只发送一次 |
+| 客户端调用网关 | 策略的 `apiKeyEnv` 或调用方的 `keyEnvs`，例如 `GATEPINE_KEY_DEMO`。客户端在 `Authorization: Bearer …` 和 `X-API-Key` 中任选一种，每个请求只发送一次 |
 | 网关调用供应商 | 部署的 `keyEnv` 例如 `GATEPINE_AI_CHAT`。另设同名加 `_ORIGIN` 的环境变量，值必须精确匹配网关配置的协议、节点与端口 |
 | 管理配置与统计 | 使用独立的管理会话或[管理访问密钥](../10-developer-api/02-access-keys.md)。预览与读取配置需要 `config:read`，发布与回滚需要 `config:write`，读取统计需要 `metrics:read` |
 
 例如，节点是 `models.example.org` 的 443 端口，协议为 `https`。配置 `keyEnv` 为 `GATEPINE_AI_CHAT`，由运行环境注入该名称对应的密钥，并设置 `GATEPINE_AI_CHAT_ORIGIN=https://models.example.org:443`。端口即使是默认值也要保留，结尾不加斜杠或路径。IPv6 地址使用方括号。每个带凭据的服务只能有一个节点。多个主机分别建服务和部署，分别绑定凭据与地址。
 
 `keyEnv` 以 `GATEPINE_AI_` 开头，后缀仅允许大写字母、数字与下划线，名称总长不超过 128 字节。密钥值须为 1 至 8192 个非空白 ASCII 可见字符。预览校验配置关系，实际转发时才检查进程中的凭据。调用方的认证头和自定义头不会直接传给供应商。不要在策略、备注、发布原因中写入密钥正文。
+
+### 1、限制调用方可用的模型
+
+在同一入口向多个应用提供不同模型时，按[业务调用方配置](./01-configuration.md)填写 `consumers`，不要同时保留单密钥字段。每个调用方的 `models` 填公开别名，例如 `["chat"]`。空数组允许该调用方使用路由和来源规则放行的所有别名。若同一别名提供多种任务，授权覆盖这个别名下的所有任务。希望分别授权时，使用不同的别名或不同的入口策略。
+
+模型列表与实际调用都按别名授权。调用方请求未获授权的模型时返回 403，错误码为 `model_forbidden`。服务 IP 名单仍会生效。若启用可信代理，使用业务监听器解析出的客户端地址。设置路由 `requestId: true` 后，供应商收到网关生成的 `X-Request-ID`，同一次请求切换部署时沿用该值。
+
+调用方的 `rpm` 对共享该策略的所有入口生效。查询模型列表、已通过入口准入但随后被拒绝的模型调用都计一次。切换部署时不重复占用调用方额度。管理员可通过 `GET /admin/v1/metrics` 的 `consumers` 按 `policy` 和 `consumer` 查找当前窗口的 `windowRequests`、累计准入数 `requests` 与累计额度拒绝数 `rejected`。调用方限流发生在模型协议处理之前，遇到 429 应先检查状态码及 `Retry-After`，不能假定总有 JSON 错误体。
 
 ## 四、按协议选择上游
 
@@ -128,11 +137,11 @@
 
 ### 1、预览、试算、发布和请求
 
-以下命令从仓库根目录运行，需要 Python 3 和已构建的 `target/release/gatepine`。脚本使用临时目录和回环端口，将示例中的两个端口替换为空闲端口，并在进程内生成临时账号与客户端凭据。临时配置只允许对话，将每分钟 Token 上限设为 4。模拟服务只接受上游模型名 `demo-chat-v1`，并返回固定的测试用量。脚本结束时停止进程并释放临时目录，无需连接外部模型。
+以下命令从仓库根目录运行，需要 Python 3 和已构建的 `target/release/gatepine`。脚本使用临时目录和回环端口，将示例中的两个端口替换为空闲端口，并在进程内生成临时账号与客户端凭据。脚本只修改内存中的配置，为调用方开放 `chat`，另设一个未授权的 `internal` 别名。两个部署都使用同一回环服务。模拟服务只接受上游模型名 `demo-chat-v1`，并返回固定的测试用量。脚本结束时停止进程并释放临时目录，无需连接外部模型。
 
 ```bash
 python3 -B - <<'PYTHON'
-import contextlib, http.client, http.server, json, pathlib, secrets, tempfile
+import contextlib, http.client, http.server, json, pathlib, secrets, tempfile, uuid
 from scripts.smoke import LOCAL, fixture_ports, gateway, random_password, running_server
 
 class Origin(http.server.BaseHTTPRequestHandler):
@@ -144,6 +153,8 @@ class Origin(http.server.BaseHTTPRequestHandler):
         assert self.path == "/v1/chat/completions"
         assert req["model"] == "demo-chat-v1"
         assert not self.headers.get("Authorization") and not self.headers.get("X-API-Key")
+        self.server.request_id = self.headers["X-Request-ID"]
+        assert uuid.UUID(self.server.request_id).version == 4
         data = json.dumps({
             "id": "demo", "object": "chat.completion", "created": 1, "model": req["model"],
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
@@ -167,7 +178,12 @@ with contextlib.ExitStack() as stack:
     cfg = json.loads(pathlib.Path("examples/ai-loopback.json").read_text(encoding="utf-8"))
     cfg["listeners"][0]["port"] = ports["web"]
     cfg["services"][0]["endpoints"][0]["port"] = origin.server_port
+    cfg["routes"][0]["requestId"] = True
+    policy = cfg["policies"][0]
+    policy["consumers"] = [{"id": "portal", "keyEnvs": [policy.pop("apiKeyEnv")],
+                            "models": ["chat"], "rpm": 4}]
     cfg["aiTargets"][0].update(task="chat", tpm=4)
+    cfg["aiTargets"].append(dict(cfg["aiTargets"][0], id="internal-only", alias="internal"))
     assert admin.call("/config")["revision"] == 0
     change = {"baseRevision": 0, "config": cfg, "reason": "本机 AI 路由验证"}
     print(admin.call("/preview", change)["changes"])
@@ -184,22 +200,35 @@ with contextlib.ExitStack() as stack:
             conn.request("POST" if payload else "GET", "/ai/v1/" + path, body, headers)
             res = conn.getresponse()
             assert res.status == expected, res.status
+            if path == "chat/completions" and expected == 200:
+                assert res.getheader("X-Request-ID") == origin.request_id
+            if path == "models" and expected == 429:
+                assert int(res.getheader("Retry-After")) > 0
+                res.read()
+                return None
             return json.loads(res.read())
 
     assert [item["id"] for item in call("models")["data"]] == ["chat"]
     message = {"model": "chat", "messages": [{"role": "user", "content": "ping"}]}
+    blocked = call("chat/completions", dict(message, model="internal"), expected=403)
+    assert blocked["error"]["code"] == "model_forbidden"
     reply = call("chat/completions", message)
     assert reply["model"] == "chat" and reply["choices"][0]["message"]["content"] == "ok"
     denied = call("chat/completions", message, expected=429)
     assert denied["error"]["code"] == "target_unavailable"
-    row = admin.call("/metrics")["ai"]["targets"][0]
+    assert call("models", expected=429) is None
+    metrics = admin.call("/metrics")
+    caller, = metrics["consumers"]
+    assert (caller["consumer"], caller["windowRequests"], caller["rejected"]) == ("portal", 4, 1)
+    assert any(log.get("requestId") == origin.request_id for log in metrics["logs"])
+    row = next(t for t in metrics["ai"]["targets"] if t["id"] == "demo-chat")
     assert (row["id"], row["usageSamples"], row["inputTokens"], row["outputTokens"]) == ("demo-chat", 1, 3, 1)
     assert (row["windowRequests"], row["windowTokens"], row["quotaLimited"]) == (1, 4, 1)
-    print(row)
+    print(caller, row)
 PYTHON
 ```
 
-应先看到资源变更清单，再看到部署 `demo-chat` 的统计。第一条对话消耗 3 个输入和 1 个输出 Token。第二条在同一窗口内被网关以 429 拒绝，`quotaLimited` 增至 1，`windowRequests` 保持 1。该结果只代表本机模拟响应。
+应先看到资源变更清单，再看到 `portal` 与 `demo-chat` 的统计。模型列表只含 `chat`，请求 `internal` 返回 403。首条已授权的对话消耗 3 个输入和 1 个输出 Token。下一条对话触发部署的 Token 上限，返回 429，部署的 `windowRequests` 保持 1。至此调用方已获准 4 次请求，再次列出模型触发调用方额度，返回带 `Retry-After` 的 429。该结果只代表本机模拟响应。
 
 ### 2、验证更多协议
 
@@ -208,6 +237,8 @@ PYTHON
 ```bash
 GATEPINE_TEST_BINARY="$PWD/target/release/gatepine" \
   python3 -B -m unittest discover -s tests -p 'test_ai_*.py'
+GATEPINE_TEST_BINARY="$PWD/target/release/gatepine" \
+  python3 -B -m unittest discover -s tests -p 'test_consumers.py'
 ```
 
 ## 六、限制流量与处理切换
@@ -226,6 +257,8 @@ GATEPINE_TEST_BINARY="$PWD/target/release/gatepine" \
 - 已发出推理请求后，只有上游明确返回 429 或 503 且尚未向客户端发送内容时，才尝试其他部署。一次客户端请求最多发起 3 次上游调用。超时、连接异常、解析失败和已开始的流都不会触发重新发送。客户端处理不确定结果时应先核对上游是否已执行请求。
 - 全实例的 AI 推理请求默认最多同时在途 32 个。进程环境变量 `GATEPINE_AI_MAX_INFLIGHT` 可将总上限设为 1 至 1024 的整数，修改后重启生效。请勿将该变量作为密钥名，留空或数值超限会导致启动失败。网关在读取正文前检查总上限，流式响应持续占用名额直至结束或取消。单个部署同时受实例上限和 `maxConcurrency` 限制，调高前需估算并发缓冲占用。模型列表在本地处理，不占用该名额。
 - 网关收到可切换的 429 或 503 响应头后立即让该部署冷却。上游只提供一个十进制整数形式的 `Retry-After` 时，按秒计算，最短 1 秒，最长 300 秒。缺失、重复、HTTP 日期或其他格式使用默认 10 秒。并发请求只延长现有冷却，不缩短。冷却期间其他部署仍可提供服务。
+- 同一服务上的不同部署与普通代理共享服务的 `maxInFlight`。服务并发已满时网关返回 503 和 `service_busy`。已通过入口的请求计入调用方额度。服务满载或没有健康节点时，未发出的尝试不会消耗部署配额，也不触发供应商冷却或切换。
+- 服务的 `responseIdleMs` 另行限制等待上游正文的时间，设置时考虑模型生成首段和事件间隔。非流式响应在转换过程中超时可能返回 502。流式响应已经开始时，网关中断传输，客户端需检查正常结束事件。排查时核对 `serviceLimits[].idleTimeouts` 和访问日志的 `idle_timeout`。
 - 推理正文最大 2 MiB，读取时限 15 秒。路由绑定的策略可进一步限制体积。网关还限制 JSON 结构复杂度，避免大量细碎元素占用过多内存。等待上游响应头的时限由服务的 `timeoutMs` 控制。非流式响应须为未压缩的 `application/json`，读取正文上限 8 MiB、时限 120 秒。流式响应使用未压缩的 `text/event-stream`，单个上游事件最多 256 KiB，每次等待下一条可输出事件或结束标记的时限为 120 秒。
 
 ### 1、每分钟请求数与 Token 用量

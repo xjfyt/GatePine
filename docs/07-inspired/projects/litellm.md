@@ -13,7 +13,7 @@
 
 | 问题 | 参考资料和核对范围 | GatePine 的选择 |
 |---|---|---|
-| 多个后端如何共同服务一个别名 | [LiteLLM Router](https://docs.litellm.ai/docs/routing) 的用量路由和共享计数，[Higress 令牌限流](https://higress.cn/docs/ai/scene-guide/token-management) 的消费者配额和按请求头限流示例 | 单实例内按部署计量。按任务与来源筛选，再按优先级与权重选取。遇到已达限额或冷却中的目标时继续选取，不依赖外部计数服务 |
+| 多个后端如何共同服务一个别名 | [LiteLLM Router](https://docs.litellm.ai/docs/routing) 的用量路由和共享计数，[Higress 令牌限流](https://higress.cn/docs/ai/scene-guide/token-management) 的消费者配额和按请求头限流示例 | 调用方按策略共享请求额度，部署独立计量。按公开别名权限、任务与来源筛选，再按优先级与权重选取。遇到已达限额或冷却中的目标时继续选取，不依赖外部计数服务 |
 | 上游要求等待时如何处理其他流量 | [HTTP 语义 RFC 9110 第 10.2.3 节](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) 定义了日期和延迟秒数两种 `Retry-After` 格式 | 只采纳单个十进制秒值。将冷却限制在 1 至 300 秒，其他情况取 10 秒。并发响应不会提前结束冷却 |
 | 共用供应商账号时如何隔离会话 | [OpenAI 会话状态指南](https://developers.openai.com/api/docs/guides/conversation-state) 说明自行携带历史消息和引用既有响应的方式 | 显式启用 `responses` 任务，仅接收无状态文本，强制 `store: false`。客户端自行传上下文，拒绝复用上游响应 ID、会话引用和工具资源 |
 | 流式连接何时算完成 | [Responses 流式事件参考](https://developers.openai.com/api/reference/resources/responses/streaming-events) 与[流式处理指南](https://developers.openai.com/api/docs/guides/streaming-responses) 的增量和终止事件 | 保留按类型区分的文字和拒答事件，响应与消息标识由网关生成。区分完成、未完成和中途断开，不合成 Chat 的 `[DONE]` 标记 |

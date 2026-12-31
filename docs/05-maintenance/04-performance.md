@@ -82,6 +82,12 @@ done
 
 比较两组的 `gatewayErrors`、每轮发布数、`sampling.peakSampledRssMiB` 和各轮 `idleRssMiB`。这两组未选长期观测预设，不生成 `assessment`。保持相同的进程资源限制，避免同机同时运行吞吐对照。
 
+Linux 上可给上述命令加 `--sample-fds`，通过 `/proc/<pid>/fd` 统计网关子进程打开的文件描述符，只计数，不读取链接目标。需要能够读取该进程的 procfs 目录。没有访问权限时测试失败并保留已完成的轮次，不能把缺失样本当成零。
+
+- `sampling.baselineOpenFds`、`peakSampledOpenFds` 和 `lastOpenFds` 分别对应基线末次、全程最高和最后一次采样。
+- 每轮的 `revision` 标记结束时的配置版本。`idleEndOpenFds` 是最后一次空闲采样的描述符数，与 `idleRssMiB` 的空闲阶段中位数口径不同。预设模式的逐次采样还包含 `openFds`。
+- 对照相同负载下有无热发布的空闲窗口，结合 RSS 和连接复用记录判断增长阶段。描述符也包括文件、管道及事件通知，不能直接作为回源连接总数。
+
 ### 2、检查采样与判定
 
 运行中可以用 `tail -f work/soak-24h.log` 查看每次采样的轮次、阶段、累计秒数和 RSS，以及每轮结束的汇总。向脚本发送 SIGINT 或 SIGTERM 会停止工作线程、关闭临时网关并清理测试目录。报告保留已完成轮次和采样摘要，分别以 130 或 143 退出。
@@ -188,3 +194,12 @@ python3 -B scripts/native-comparison/run.py \
 `baseline` 为 `nginx` 或 `reference`，对应 `median` 中的同名记录。旧网关模式另有 `referenceMetrics`、`referenceVersion` 和 `medianAtLeastReference`。先检查两侧的 `measuredErrors`、`errorFree`、`originConnectionsAdded` 和直连容量。旧版镜像无法接受候选配置时，修正配置或选择可比版本后重测。
 
 `medianAtLeastBaseline` 以两侧各自的有效吞吐中位数和正确性判定门槛。`roundRatios` 表示同一轮内两次相邻窗口的吞吐比，`pairedMedianThroughputRatio` 对这些比值取中位数。两种算法在机器负载变化较大时可能方向相反。应保留各个窗口，说明异常轮次并在独立机器上复测。跨批、跨包长和跨并发的数据不混作一次验收。
+
+
+### 3、排查高并发下的重复建连
+
+原生对照使用 HTTP/1.1，一个回源连接同时处理一次请求。并发提高时，对照 `originConnectionsAdded`、每轮成功请求、直连速率和 P99。每轮预热后仍反复新建连接时，应检查工作线程数量、每线程活跃的连接池和上游主动关闭的情况。配额按池计算，多个不同上游不能简单共用同一批连接。
+
+默认明文 HTTP/1.1 每池基础空闲额度为 32 条，每池最多再借 32 条，全实例额外额度合计 256 条。借用不排队，余量耗尽时关闭放不下的空闲连接。取用、过期、移除或销毁连接池都会释放对应借用额度。设置 `GATEPINE_POOL_IDLE` 时使用指定的固定上限，不再借用。此参数不限制业务并发，限制在途请求使用服务的 `maxInFlight`。
+
+脚本中的 Nginx 回源 `keepalive` 设为 64。压测前确认网关镜像所用的默认值和显式参数。使用 `--concurrency 4,16,64` 分别检查低并发、基础额度内和高峰情况。保留未通过的场景，不把不同并发的吞吐比平均。

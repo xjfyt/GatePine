@@ -341,11 +341,15 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [changes, warnings, config]
+                required: [changes, warnings, trustedProxyChanges, config]
                 properties:
                   config: {$ref: '#/components/schemas/Config', description: 按配置模型补全默认字段的候选快照}
                   changes: {$ref: '#/components/schemas/Strings'}
                   warnings: {$ref: '#/components/schemas/Strings'}
+                  trustedProxyChanges:
+                    type: array
+                    items: {$ref: '#/components/schemas/Id'}
+                    description: 候选配置中可信代理列表有变化的监听器 ID，包含新配置和清空列表。无变化时为空数组
         '409': {$ref: '#/components/responses/Error'}
         '422': {$ref: '#/components/responses/Error'}
         '403': {$ref: '#/components/responses/Error'}
@@ -778,7 +782,10 @@ components:
         properties:
           services: {minItems: 1}
           policies:
-            contains: {required: [apiKeyEnv], properties: {apiKeyEnv: {minLength: 1}}}
+            contains:
+              anyOf:
+                - {required: [apiKeyEnv], properties: {apiKeyEnv: {minLength: 1}}}
+                - {required: [consumers], properties: {consumers: {minItems: 1}}}
           aiTargets: {minItems: 1}
       else: {properties: {aiTargets: {maxItems: 0}}}
     AiModelName:
@@ -838,6 +845,18 @@ components:
         protocol: {type: string, enum: [http, https, tcp, udp, tls], description: tls 表示 SNI 透传}
         certificateIds: {type: array, uniqueItems: true, items: {$ref: '#/components/schemas/Id'}}
         maxConnections: {type: integer, minimum: 0, maximum: 1000000, default: 0, description: 单监听并发上限。0 时 TCP 类由实例总上限约束，UDP 默认 1024 个会话}
+        trustedProxies:
+          type: array
+          default: []
+          maxItems: 64
+          items: {type: string, minLength: 1}
+          description: |
+            仅 HTTP(S) 监听可设可信代理 IP 或 CIDR，禁止覆盖全部 IPv4 或全部 IPv6。空列表时按直连地址判断。
+            仅可信对端须提交 X-Forwarded-For，按从右到左首个非可信 IP 判断来源，全部可信时取最左项。
+            缺失或格式不符返回 400，超过 16 跳或字段值累计超过 1024 字节返回 431。
+      allOf:
+        - if: {properties: {protocol: {enum: [tcp, udp, tls]}}}
+          then: {properties: {trustedProxies: {maxItems: 0}}}
       if: {properties: {protocol: {const: https}}}
       then: {required: [certificateIds], properties: {certificateIds: {minItems: 1}}}
       else: {properties: {certificateIds: {maxItems: 0}}}
@@ -852,7 +871,7 @@ components:
       maxItems: 256
       default: []
       items: {type: string, minLength: 1}
-      description: IPv4、IPv6 或 CIDR，按实际连接对端地址判断，拒绝优先
+      description: IPv4、IPv6 或 CIDR，拒绝优先。HTTP(S) 来源由监听器可信代理配置决定，四层按连接对端判断
     Service:
       type: object
       additionalProperties: false
@@ -867,11 +886,13 @@ components:
         endpoints: {type: array, minItems: 1, maxItems: 256, items: {$ref: '#/components/schemas/Endpoint'}}
         healthPath: {type: string, description: HTTP 使用规范路径，TCP 使用 tcp，UDP 留空}
         timeoutMs: {type: integer, minimum: 0, maximum: 3600000, default: 0}
+        maxInFlight: {type: integer, minimum: 0, maximum: 1000000, default: 0, description: 单服务在途回源上限。0 关闭，已满时立即返回 503。升级后的 WebSocket 仍占用名额}
+        responseIdleMs: {type: integer, minimum: 0, maximum: 86400000, default: 0, description: 等待上游响应正文的空闲上限，单位毫秒。0 关闭，不含下游背压及升级后的 WebSocket}
         retries: {type: integer, minimum: 0, maximum: 5, default: 0}
         preserveHost: {type: boolean, default: false}
         serverName: {type: string, description: 仅 HTTPS 上游可指定}
       if: {properties: {protocol: {enum: [tcp, udp]}}}
-      then: {properties: {llm: {const: false}}}
+      then: {properties: {llm: {const: false}, maxInFlight: {const: 0}, responseIdleMs: {const: 0}}}
     Endpoint:
       type: object
       additionalProperties: false
@@ -892,6 +913,7 @@ components:
         listenerId: {$ref: '#/components/schemas/Id'}
         host: {type: string}
         pathPrefix: {type: string}
+        requestId: {type: boolean, default: false, description: 仅 HTTP(S) 监听可开启。命中后生成 UUID v4，写入回源请求和业务响应的 X-Request-ID 及近期日志}
         exactPath: {type: boolean, default: false, description: 仅 HTTP(S) 代理、静态和重定向可开启。按规范化路径精确匹配 pathPrefix，不包含查询串}
         methods: {type: array, maxItems: 32, uniqueItems: true, items: {type: string, maxLength: 32}}
         headers: {$ref: '#/components/schemas/Fields', maxProperties: 32}
@@ -934,7 +956,7 @@ components:
         - required: [redirect]
           properties: {action: {const: redirect}, redirect: {minLength: 1}, serviceId: {const: ''}, mount: {const: ''}, spa: {const: false}, stripPrefix: {const: false}}
         - required: [host, pathPrefix, policyIds]
-          description: AI 路由要求 HTTP(S) 监听和至少一个含 apiKeyEnv 的策略。入口前缀后接 /v1，部署通过 aiTargets 绑定
+          description: AI 路由要求 HTTP(S) 监听和业务鉴权策略，通过非空 apiKeyEnv 或 consumers 授权。入口前缀后接 /v1，部署通过 aiTargets 绑定
           properties:
             action: {const: ai}
             exactPath: {const: false}
@@ -960,6 +982,28 @@ components:
       uniqueItems: true
       description: 按名称移除全部同名值。忽略大小写，禁止重复、受保护名称或同一策略同方向的设置项
       items: {type: string, minLength: 1, maxLength: 128, pattern: '^[!#$%&''*+.^_`|~0-9A-Za-z-]+$'}
+    Consumer:
+      type: object
+      additionalProperties: false
+      required: [id, keyEnvs]
+      properties:
+        id: {$ref: '#/components/schemas/Id', description: 策略内唯一的调用方 ID}
+        note: {$ref: '#/components/schemas/Note'}
+        keyEnvs:
+          type: array
+          minItems: 1
+          maxItems: 4
+          uniqueItems: true
+          items: {type: string, maxLength: 128, pattern: '^GATEPINE_KEY_[A-Z0-9_]+$'}
+          description: 策略内唯一的环境变量名。轮换时可同时启用新旧引用，所有凭据共用该调用方的请求额度
+        models:
+          type: array
+          default: []
+          maxItems: 128
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/AiModelName'}
+          description: 允许使用的公开模型别名。空列表不额外收窄范围，仅对 AI 路由生效
+        rpm: {type: integer, minimum: 0, maximum: 1000000, default: 0, description: 每个实例中该策略与调用方共享的 60 秒请求上限。0 不限制，仍计量}
     Policy:
       type: object
       additionalProperties: false
@@ -972,6 +1016,12 @@ components:
         ratePerSecond: {type: integer, minimum: 0, maximum: 1000000}
         maxBodyBytes: {type: integer, minimum: 0, maximum: 17179869184}
         apiKeyEnv: {type: string, maxLength: 128, pattern: '^(GATEPINE_KEY_[A-Z0-9_]+)?$'}
+        consumers:
+          type: array
+          default: []
+          maxItems: 64
+          items: {$ref: '#/components/schemas/Consumer'}
+          description: 单份配置最多 1024 个调用方。同一路由最多绑定一个非空调用方列表，不可与非空 apiKeyEnv 混用
         corsOrigin: {type: string, maxLength: 512, default: '', description: 兼容单来源写法，与非空 corsOrigins 互斥}
         corsOrigins:
           type: array
@@ -996,6 +1046,8 @@ components:
         removeRequestHeaders: {$ref: '#/components/schemas/RemovedHeaders'}
         removeResponseHeaders: {$ref: '#/components/schemas/RemovedHeaders'}
       allOf:
+        - if: {required: [consumers], properties: {consumers: {minItems: 1}}}
+          then: {properties: {apiKeyEnv: {maxLength: 0}}}
         - if: {required: [corsOrigin], properties: {corsOrigin: {minLength: 1}}}
           then: {properties: {corsOrigins: {maxItems: 0}}}
         - if: {required: [corsCredentials], properties: {corsCredentials: {const: true}}}
@@ -1064,12 +1116,32 @@ components:
         inputTokens: {$ref: '#/components/schemas/UInt'}
         outputTokens: {$ref: '#/components/schemas/UInt'}
         usageSamples: {$ref: '#/components/schemas/UInt', description: 读到输入和输出用量的成功样本数}
+    ServiceLimit:
+      type: object
+      required: [service, maxInFlight, responseIdleMs, inFlight, rejected, idleTimeouts]
+      properties:
+        service: {$ref: '#/components/schemas/Id'}
+        maxInFlight: {$ref: '#/components/schemas/Service/properties/maxInFlight'}
+        responseIdleMs: {$ref: '#/components/schemas/Service/properties/responseIdleMs'}
+        inFlight: {$ref: '#/components/schemas/UInt', description: 当前服务仍占用的回源名额，含已升级的 WebSocket}
+        rejected: {$ref: '#/components/schemas/UInt', description: 该服务因在途上限而拒绝的累计次数}
+        idleTimeouts: {$ref: '#/components/schemas/UInt', description: 等待响应正文超时的累计次数}
+    ConsumerMetrics:
+      type: object
+      required: [policy, consumer, rpm, windowRequests, requests, rejected]
+      properties:
+        policy: {$ref: '#/components/schemas/Id'}
+        consumer: {$ref: '#/components/schemas/Id'}
+        rpm: {$ref: '#/components/schemas/Consumer/properties/rpm'}
+        windowRequests: {$ref: '#/components/schemas/UInt', description: 当前 60 秒窗口内已准入的请求数}
+        requests: {$ref: '#/components/schemas/UInt', description: 累计准入数，包括查询模型与后续处理失败的请求}
+        rejected: {$ref: '#/components/schemas/UInt', description: 因该调用方请求额度不足而拒绝的累计次数}
     Metrics:
       allOf:
         - {$ref: '#/components/schemas/Traffic'}
         - type: object
           required: [ready, active, startedAt, uptimeSeconds, p50Ms, p90Ms, p95Ms, p99Ms, avgMs, rssBytes, cpuPercent,
-            connections, rps, statusCodes, protocols, latencyBuckets, series, routes, services, apis, logs, health]
+            connections, serviceLimits, consumers, rps, statusCodes, protocols, latencyBuckets, series, routes, services, apis, logs, health]
           properties:
             ready: {type: boolean}
             active: {$ref: '#/components/schemas/UInt', description: 正在处理的 HTTP 请求和四层会话总数}
@@ -1088,6 +1160,16 @@ components:
               properties:
                 active: {$ref: '#/components/schemas/UInt', description: 已占用的业务 TCP 连接及 UDP 会话名额}
                 limit: {type: integer, minimum: 1, maximum: 1000000, description: 启动参数指定的实例业务并发上限，默认 8192}
+            serviceLimits:
+              type: array
+              maxItems: 4096
+              items: {$ref: '#/components/schemas/ServiceLimit'}
+              description: 启用了 maxInFlight 或 responseIdleMs 的服务，未启用时为空数组
+            consumers:
+              type: array
+              maxItems: 1024
+              items: {$ref: '#/components/schemas/ConsumerMetrics'}
+              description: 按策略和调用方分组的实例级请求统计。无调用方时为空数组
             rps: {type: number, minimum: 0, description: 上一个完整 UTC 分钟的每秒事件均值，窗口不足时按进程运行时长折算}
             statusCodes:
               type: object
@@ -1182,8 +1264,16 @@ components:
                   route: {type: string}
                   service: {type: string, description: 实际选择的服务 ID。来源受限时记录拒绝请求的服务，无服务时为空}
                   revision: {$ref: '#/components/schemas/UInt', description: HTTP 请求选路时的配置版本，未知时为 0}
+                  requestId: {type: string, format: uuid, description: 仅命中启用 requestId 的 HTTP 路由时出现}
+                  canary: {type: boolean, description: 记录启用灰度时的选路结果。true 为灰度服务，false 为主服务}
+                  reason:
+                    type: string
+                    description: HTTP 处理结果。upstream 表示收到上游响应，service_busy 表示本地服务并发已满，no_healthy 表示无可用节点
+                    enum: [upstream, idle_timeout, service_busy, no_healthy, upstream_timeout, upstream_error, shutdown,
+                      invalid_request, body_limit, forbidden, unmatched, policy, preflight, static, redirect, ai, cancelled,
+                      internal, invalid_source, stream_error]
                   method: {type: string}
-                  status: {type: integer}
+                  status: {type: integer, description: 结束状态。客户端取消可记 499，流错误可记 502，正文空闲超时可记 504，可能与先前发送的响应头不同}
                   durationMs: {type: number}
                   upstream: {type: string}
             health:

@@ -20,6 +20,9 @@
 | TCP、UDP 与证书 | `src/stream.rs`、`src/tls.rs` | 半关闭、同号端口双协议、多响应、证书握手和透传 |
 | 身份与策略 | `src/auth.rs`、`src/policy.rs` | 初始化约束、角色限制、吊销、路由引用和策略组合 |
 | 控制台 | `web/src/types.ts`、`web/src/pages/` | 配置表单与 API 一致，试算与实际请求互相印证，错误提示可操作 |
+| 前置代理与调用方 | `tests/test_trusted_proxies.py`、`tests/test_consumers.py` | 同一连接跨版本选取来源、轮换凭据、业务配额共享与模型授权 |
+| 服务保护 | `tests/test_upstream_limits.py`、`scripts/limiter-protocols.py` | 背压与无进度的差异、流取消释放、WebSocket 升级占用、gRPC 过载拒绝 |
+| 管理台联调 | `scripts/governance-console-smoke.mjs` | 双凭据和预览发布、区分两类 503、按 ID 查找、移动布局 |
 | 灰度与访问记录 | `tests/test_route_rollout.py`、`scripts/rollout-console-smoke.mjs` | 精确路由与前缀共存、灰度和切回、实际服务与配置版本、双向头删除 |
 | AI 网关 | `tests/test_ai_gateway.py`、`tests/test_ai_governance.py`、`scripts/ai-console-smoke.mjs` | 本地供应商协议、流式传输、部署切换、凭据和用量、真实浏览器发布 |
 
@@ -34,7 +37,9 @@ node --test web/src/components/*/*.test.mjs
 cargo test --locked
 cargo build --locked
 python3 scripts/smoke.py --require-tls
+GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" python3 -B -m unittest discover -s tests
 uv run --script scripts/protocols.py --reloads 100
+uv run --script scripts/limiter-protocols.py --binary target/debug/gatepine
 ```
 
 长连接脚本通过 uv 读取脚本内的 Python 依赖。首次安装需要访问依赖源。业务流量留在本地，检查 WebSocket 子协议、双向 gRPC、尾部状态、取消以及换版前后连接的去向。未执行对应脚本的环境须保留“未验证”状态。
@@ -47,6 +52,7 @@ node_modules/.bin/playwright-core install --only-shell chromium
 node scripts/console-smoke.mjs target/debug/gatepine
 node scripts/ai-console-smoke.mjs target/debug/gatepine
 node scripts/rollout-console-smoke.mjs target/debug/gatepine
+node scripts/governance-console-smoke.mjs target/debug/gatepine
 node scripts/oidc-smoke.mjs target/debug/gatepine
 ```
 

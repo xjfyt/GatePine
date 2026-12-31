@@ -7,6 +7,8 @@
 > - `src/oidc.rs`、`src/oidc/provider.rs`、`src/oidc/state.rs`、`src/auth/federation.rs` — OIDC 回调、短期凭据与本地账号绑定
 > - `src/model.rs`、`src/routing/simulation.rs` — 配置模型与路由试算
 > - `src/acl.rs`、`src/policy/validate.rs`、`src/policy/compiled.rs`、`src/policy/cors.rs`、`src/web.rs` — 服务访问限制、请求头与响应头、CORS 和灰度选路
+> - `src/acl/trusted.rs`、`src/policy/consumer.rs` — 来源解析、调用方身份与共享额度
+> - `src/pool/limits.rs`、`src/proxy/guarded.rs` — 服务回源并发和响应正文空闲限制
 > - `src/runtime.rs`、`src/history.rs` — 预览、发布、版本与审计
 > - `src/tls.rs`、`src/metrics.rs`、`src/metrics/dashboard.rs`、`src/metrics/targets.rs` — 证书和统计
 > - `src/llm.rs`、`src/llm/usage.rs` — 推理服务的响应与用量统计
@@ -14,7 +16,7 @@
 > - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
 >
 > **维护提示** — 调整路径、权限、字段、默认值或错误处理时，连同同目录的 OpenAPI 定义和控制台调用方一起核对
-> **最后验证** — 2026-12-31（macOS 下核对两份 OpenAPI 及示例，在隔离调试实例验证灰度试算、配置读取、日志和部署统计。未接入生产身份提供方或商业模型供应商）
+> **最后验证** — 2026-12-31（macOS 下核对两份 OpenAPI 及示例，用隔离调试实例核对可信代理预览、调用方鉴权、灰度、关联标识与服务统计。未接入生产身份提供方或商业模型供应商）
 
 ## 一、确认管理入口
 
@@ -101,7 +103,7 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 
 一次发布替换实例的完整配置。先读取 `GET /config` 的 `revision`、`config` 和 `ready`，再复制并修改整个 `config`。**省略的资源集合会变为空数组，提交空对象会清空所有配置资源。** 资源字段和协议组合见[配置说明](../03-config/01-configuration.md)。
 
-1. 将读取到的 `revision` 写入 `baseRevision`，连同候选 `config` 交给 `POST /preview`。响应包含 `changes`、`warnings` 和按模型补全默认字段的 `config`。预览会检查文件、证书和引用，临时预绑定新增或变化的监听端口。预览结束后释放临时端口，Docker 宿主机映射及外部可达性仍需单独验证。
+1. 将读取到的 `revision` 写入 `baseRevision`，连同候选 `config` 交给 `POST /preview`。响应包含 `changes`、`warnings`、`trustedProxyChanges` 和按模型补全默认字段的 `config`。预览会检查文件、证书和引用，临时预绑定新增或变化的监听端口。预览结束后释放临时端口，Docker 宿主机映射及外部可达性仍需单独验证。
 2. 调用 `POST /simulate` 时提交候选 `config` 与 `listenerId`。HTTP(S) 需要 `host`，默认方法为 `GET`，默认路径为 `/`，可附加 `headers` 和 `query`。TLS 透传用 `host` 表示 SNI。试算仅判断路由，无法证明策略放行或上游连通。未命中也返回 `200`，此时 `action` 为 `noMatch`，`routeId` 为空。
 3. 核对差异后向 `POST /publish` 提交相同基线、完整候选配置及 `reason`。原因须含非空白字符，最多 300 个字符。服务端再次校验并创建新版本，成功返回 `revision`、`config` 和 `ready`。
 4. 收到 `409` 时重新读取当前配置，合并并重新预览。连接中断时发布任务可能仍在执行，先核对 `GET /config` 和 `GET /revisions`，确认结果后再决定是否重试。
@@ -112,7 +114,7 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 
 以下字段放在 `config` 内的资源对象上。服务、路由和策略可各自填写 `note`，最多 512 个字符，支持中文单行文字，禁止控制字符、行分隔符和段落分隔符。
 
-- `services[].allowIps` 和 `services[].denyIps` 各接受最多 256 个 IPv4、IPv6 地址或 CIDR。以实际连接对端为准，拒绝名单优先，允许名单为空时放行其余来源。前置代理或容器网络可能改变网关看到的来源地址。HTTP 拒绝返回 `403`，四层规则在建立新会话时检查，TCP 和 TLS 拒绝时关闭连接，UDP 拒绝时丢弃数据。
+- `services[].allowIps` 和 `services[].denyIps` 各接受最多 256 个 IPv4、IPv6 地址或 CIDR。默认按实际连接对端判断，拒绝名单优先，允许名单为空时放行其余来源。HTTP 拒绝返回 `403`，四层规则在建立新会话时检查，TCP 和 TLS 拒绝时关闭连接，UDP 拒绝时丢弃数据。
 - `policies[].denyIps` 与原有 `allowIps` 用于 HTTP 路由策略，单个名单最多 256 项，同样优先拒绝。代理请求先检查服务来源，再检查路由策略，两层限制都需通过。
 - `policies[].corsOrigins` 最多列出 64 个不重复的规范 HTTP(S) 来源，每项最长 512 字节，不含路径、尾斜杠或默认端口。兼容旧字段 `corsOrigin`，二者不能同时非空。`*` 只能单独使用，启用 `corsCredentials` 时须列出具体来源。
 - `corsMaxAge` 以秒为单位，范围 0 至 86400。0 表示不发送预检缓存时间。`corsHeaders` 至多列出 64 个预检允许的请求头名称，每项最长 128 字节，忽略大小写去重，禁止 `*`，空列表沿用默认处理。
@@ -126,7 +128,15 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 
 每个删除列表最多 32 个 HTTP 字段名，每个名称最多 128 字节。名称忽略大小写，删除会清除全部同名值。禁止重复，也不能在同一策略同一方向同时设置和删除同名字段。多个策略依照路由绑定顺序生效。受保护字段包括认证、Cookie、来源转发、逐跳头、跨域字段和 `Vary`。删除时额外保护 `Content-Encoding`、`Content-Range`、`Content-Type`、`Grpc-Status`、`Grpc-Message`、`Grpc-Status-Details-Bin`、`Location`、`Cache-Control`、`WWW-Authenticate` 及 `Retry-After`。
 
-### 2、核对路径匹配、改写与灰度分流
+### 2、核对可信代理与来源变化
+
+`listeners[].trustedProxies` 默认空数组。只有 HTTP(S) 监听可配置，最多 64 个 IP 或 CIDR。禁止覆盖全部 IPv4 或全部 IPv6，包括合并多条规则后覆盖全部地址。只填入实际负责覆盖或追加来源信息的前置代理地址。预览响应的 `trustedProxyChanges` 列出候选配置中启用、修改或清空此列表的监听器 ID，未变化时返回空数组。发布后对新请求生效，已建立的长连接也使用新请求对应的配置版本。
+
+直连对端不在可信列表时，网关忽略其 `X-Forwarded-For` 对来源的声明。若直连对端可信，则按接收顺序合并多行 `X-Forwarded-For`，从右向左寻找首个非可信地址。全链可信时采用最左项。每项必须是纯 IPv4 或 IPv6 地址，不附带端口、括号或网段长度。IPv4 映射地址按 IPv4 处理。缺失、空项或格式异常返回 `400`，超过 16 项或字段值累计超过 1024 字节返回 `431`。
+
+例如可信地址为 `192.0.2.10` 和 `192.0.2.11`，对端为 `192.0.2.11`，来源链为 `198.51.100.9, 192.0.2.10`，实际采用 `198.51.100.9`。服务、访问策略、AI 模型可见性及调用的来源判断使用同一结果。普通代理重建的 `X-Real-IP` 与 `X-Forwarded-For` 只写入选定地址。管理入口和四层转发仍按原有规则处理。路由的请求头条件匹配发生在来源解析前，不能将对原始转发头的匹配作为可信身份。
+
+### 3、核对路径匹配、改写与灰度分流
 
 HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `pathPrefix` 匹配整个规范化路径。默认仍按分段前缀匹配。精确路径 `/api` 能匹配 `/api?page=2`，不能匹配 `/api/items`。查询条件由 `query` 单独判断。同一站点、相同预检优先级与路径长度下，精确匹配优先于前缀匹配。
 
@@ -144,11 +154,42 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 - 主服务来源限制始终生效，即使比例为 100%。选中灰度时还要通过灰度服务的来源限制。拒绝时返回 `403`，不会改投另一服务。重试仅限本次选定服务内部的节点。
 - `POST /simulate` 不进行随机抽样。命中该路由时，`target` 固定为 `app`，另返回 `canaryServiceId=trial` 和 `canaryPercent=10`。未启用灰度时省略这两项。用近期日志核对每次请求选中的服务，不能用短时间内的样本数推断配置比例。
 
-### 3、随完整配置发布 AI 部署
+`routes[].requestId` 默认关闭，仅适用于 HTTP(S) 监听。启用后，请求命中路由时生成 UUID v4，并在回源请求、业务响应的 `X-Request-ID` 与近期日志中使用同一值。既有同名头会被覆盖。命中后在本地拒绝的请求也会返回该标识。未命中路由时不生成。管理 API 使用独立的请求标识。
+
+### 4、绑定调用方与请求额度
+
+在 `policies` 中加入下列策略，再将其 ID 放进允许访问的路由的 `policyIds`。示例中的调用方可以在同一策略绑定的多个路由间共用额度，访问 AI 路由时只允许公开别名 `chat`。普通 HTTP 路由使用 `X-API-Key`，认证后移除此头，业务自己的 `Authorization` 仍按代理规则处理。AI 路由还接受 Bearer 形式的业务密钥，不能同时提交两种凭据。
+
+```json
+{
+  "id": "clients",
+  "consumers": [{
+    "id": "reports",
+    "note": "日报生成任务",
+    "keyEnvs": ["GATEPINE_KEY_REPORTS_A", "GATEPINE_KEY_REPORTS_B"],
+    "models": ["chat"],
+    "rpm": 60
+  }]
+}
+```
+
+| 字段 | 默认值和限制 |
+|---|---|
+| `consumers` | 默认空数组。每个策略至多 64 个，整份配置至多 1024 个。同一路由最多绑定一个含调用方的策略，且不能同时使用非空 `apiKeyEnv` |
+| `id`、`note` | ID 在策略内唯一，必填，1 至 64 个 ASCII 字母、数字、点、下划线或连字符，不能为 `.` 或 `..`。备注可选，规则与策略备注相同 |
+| `keyEnvs` | 必填 1 至 4 个环境变量名，同策略内不可重复。以 `GATEPINE_KEY_` 开头，后接大写字母、数字或下划线，总长不超过 128 字节 |
+| `models` | 默认空数组，不额外限制模型。最多 128 个不重复的公开别名，格式同 `aiTargets[].alias`。仅 AI 路由检查 |
+| `rpm` | 0 至 1,000,000，默认 0 只计量。按策略 ID 与调用方 ID 在单实例内共享，从首次准入起算 60 秒固定窗口 |
+
+配置只写变量名。激活配置时，从进程环境读取凭据，值须为 1 至 4096 个不含空格的可见 ASCII 字节。轮换时先确保进程能读取新旧变量，再发布双引用。用新凭据验证后移除旧引用并重新发布。只修改外部环境文件不能改变运行进程的环境。若整组都无可用凭据，或提交的值同时对应不同调用方，返回 `503`。存在可用凭据但认证未通过时返回 `401`。
+
+调用方额度在鉴权后判断。预检提前返回不消耗调用方额度。模型列表查询、准入后的业务错误均计一次，同一业务请求切换部署不重复计数。超限返回 `429`，`Retry-After` 为剩余秒数向上取整。凭据轮换、同 ID 变更与调额保留当前窗口，删除调用方或重启进程会清空对应计数。
+
+### 5、随完整配置发布 AI 部署
 
 `config.aiTargets` 是可选部署列表，最多 512 项。没有部署时响应省略此字段，读取方可按空数组处理。更新已有网关时应原样保留未知资源，避免旧版客户端回写配置时移除部署。字段、来源约束和凭据绑定见[接入 AI 网关](../03-config/03-ai-gateway.md)。
 
-1. 在同一份候选快照中加入 HTTP(S) 服务、含 `apiKeyEnv` 的策略、绑定该策略的 `action=ai` 路由和至少一个通过 `routeId` 引用它的部署。部署的 `serviceId` 负责选择服务，路由上的 `serviceId` 留空。预览、试算和读取配置使用 `config:read`，发布与回滚使用 `config:write`。
+1. 在同一份候选快照中加入 HTTP(S) 服务、含非空 `apiKeyEnv` 或 `consumers` 的策略、绑定该策略的 `action=ai` 路由和至少一个通过 `routeId` 引用它的部署。部署的 `serviceId` 负责选择服务，路由上的 `serviceId` 留空。预览、试算和读取配置使用 `config:read`，发布与回滚使用 `config:write`。
 2. 以[回环示例](../../examples/ai-loopback.json)为 `config`，试算时传入 `listenerId=demo-web`、`host=127.0.0.1`、`method=POST`、`path=/ai/v1/chat/completions`。命中后 `action` 为 `ai`，`routeId` 和 `target` 均为 `demo-ai`，`path` 为 `/v1/chat/completions`。试算不接收推理请求体，也不决定具体部署。
 3. 发布后用业务密钥调用模型列表，再发起实际推理。预览会核对引用和配置约束，运行时才检查环境变量中的凭据和供应商地址。管理快照只应包含环境变量名。
 
@@ -205,7 +246,32 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 | `services` | 按事件发生时选定的服务 `id` 分组，覆盖各协议。路由改指其他服务后，旧计数仍归原服务。最多保留 1024 个服务 ID，后续新 ID 合并为 `<other>` |
 | `apis` | 按 HTTP 路由 ID `route` 与方法 `method` 分组。命中的静态路由或被拒绝的请求也可计入，未匹配和四层流量不计入。最多保留 2048 个组合，后续新组合汇入 `route=<other>`、`method=*` |
 
-### 2、读取推理服务统计
+`logs[].canary` 仅在配置灰度且已进入服务选择时返回。值为 `true` 时，记录对应灰度服务。值为 `false` 时，记录对应主服务，包括主服务拒绝来源的情况。`logs[].requestId` 仅在命中已开启关联标识的路由后返回。以上字段反映请求当时的配置。
+
+HTTP 记录可读取 `logs[].reason`。四层事件可以省略该字段。排查同为 `503` 的请求时，先区分服务并发占满、没有健康节点还是后端主动返回，再关联当时的服务和配置版本。
+
+| `reason` | 处理结果 |
+|---|---|
+| `upstream` | 普通代理取得上游响应，包括上游返回的 `4xx` 和 `5xx` |
+| `service_busy`、`no_healthy` | 服务在途名额已满、没有可用回源节点 |
+| `upstream_timeout`、`upstream_error` | 等待响应头超时、回源交换失败 |
+| `idle_timeout`、`stream_error`、`cancelled` | 等待正文空闲超时、流处理出错或取消。客户端可能已收到响应头，结束记录可分别为 `504`、`502`、`499`。AI 非流式响应在完成 JSON 解析前空闲超时可记录 `502 idle_timeout` |
+| `invalid_request`、`invalid_source`、`unmatched` | 请求不符合要求、可信代理来源链无效、没有匹配路由 |
+| `forbidden`、`policy`、`body_limit`、`preflight` | 普通代理服务的来源拒绝、策略返回、请求体超限、跨域预检响应 |
+| `static`、`redirect`、`ai` | 静态资源、重定向或 AI 路由处理。结合状态码判断是否成功 |
+| `internal`、`shutdown` | 内部处理失败、服务停机 |
+
+### 2、区分服务容量与调用方额度
+
+`GET /metrics` 始终返回 `serviceLimits` 和 `consumers` 数组，未启用相关配置时为空。两者均只反映当前进程，跨版本客户端应兼容旧版省略字段。
+
+- `serviceLimits[]` 仅列出启用以下任一项的 HTTP、HTTPS 或 h2c 服务，按 `service` 对应服务 ID。相同 ID 的普通转发与 AI 回源共享限制。健康探测不占用名额，单次回源内部重试不另占名额。
+- `services[].maxInFlight` 为 0 至 1,000,000，默认 0 关闭。达到上限时立即拒绝新回源并返回 `503`，不等待队列，也不把节点标为故障。名额持续至上游正文结束、取消或升级后的 WebSocket 连接结束。原生 gRPC 的本地并发拒绝在客户端表现为 `UNAVAILABLE`，日志仍保留 503 和 `service_busy`。
+- `services[].responseIdleMs` 为 0 至 86,400,000 毫秒，默认 0 关闭。收到响应头后，仅在等待下一段上游正文时计时，收到数据后重新计时。下游背压和升级后的 WebSocket 不使用该定时器。超时不重放请求，不改写已发出的响应头，不作为健康检查失败。
+- 每行带有上述两个阈值、当前占用 `inFlight`、累计并发拒绝数 `rejected` 和累计正文超时数 `idleTimeouts`。同 ID 调额或变更地址保留状态。两项均关闭时不追溯这段时间内新接入的流。移除服务后再添加会重新计数。
+- `consumers[]` 以 `policy` 和 `consumer` 标识调用方，包含当前 `rpm`、本窗口准入数 `windowRequests`、累计准入数 `requests` 和累计因该调用方超额而拒绝的次数 `rejected`。这组计数不含凭据明文，也不统计鉴权未通过的请求。部署的限额和尝试次数另见 `ai.targets`。
+
+### 3、读取推理服务统计
 
 普通代理仅在上游服务设置 `llm=true` 时采集推理统计，支持 `http`、`https`、`h2c`，默认关闭。AI 路由自动观察实际选中服务返回的推理响应。模型列表由网关本地生成，不计入推理统计。首条记录前 `GET /metrics` 省略 `llm`。有记录时 `llm` 返回进程累计值，`llm.services` 按服务 `id` 拆分，最多保留 256 个服务 ID，其余汇入 `<other>`。
 
@@ -221,13 +287,13 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 
 AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出用量，大向量响应也能纳入样本。AI 路由的流式适配器在成功结束时提交最后一对完整数字，不需要再次解析或占用被动观察名额。中断、错误或缺少用量时不补算。
 
-### 3、核对 AI 部署统计
+### 4、核对 AI 部署统计
 
 已配置部署时，具备 `metrics:read` 的访问密钥或登录会话可从 `GET /metrics` 读取 `ai.targets`。按 `id` 与当前快照中的 `aiTargets` 关联，查询别名、路由和服务。未配置部署时省略 `ai`。读取部署配置另需 `config:read`。
 
 | 字段 | 含义 |
 |---|---|
-| `requests`、`errors` | 请求通过参数转换并获准使用部署时计一次尝试。以非 2xx 结束的尝试计入错误。一次业务请求可能从主部署切换到备用部署，跨部署求和会重复计入同一业务请求 |
+| `requests`、`errors` | 按部署尝试计数，以非 2xx 结束的尝试计入错误。未发出请求就遇到本地服务并发满或无可用节点时，不消耗部署请求额度，仍保留调用方计数。跨部署重试会计为多次尝试 |
 | `active` | 当前占用的部署并发名额，含流式传输 |
 | `limited` | 当前部署因并发上限、每分钟额度或冷却拒绝尝试的次数。触发全局 AI 限制时尚未选部署，不计入此项 |
 | `quotaLimited` | 因 RPM 或 TPM 达限拒绝的累计次数，包含在 `limited` 中 |

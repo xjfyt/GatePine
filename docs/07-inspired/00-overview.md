@@ -10,6 +10,8 @@
 | 设计问题 | 参考项目 | GatePine 的落点 |
 |---|---|---|
 | 如何减少首次建站操作 | [1Panel](./projects/1panel.md) | 向导复用监听器和服务，保存后可逐条编辑路由 |
+| 如何在多层反代中识别来源 | [Caddy](./projects/caddy.md) | 每个 HTTP 监听器单独声明可信代理，发布前检查来源变化 |
+| 如何保护慢服务与共享额度 | [Higress](./projects/higress.md) | 服务限制在途请求，业务策略按调用方计数，模型部署单独计量 |
 | 同一条策略如何跨路由使用 | [Higress](./projects/higress.md) | 按标识引用命名策略，应用顺序可追踪 |
 | 前缀差异如何影响回源地址 | [NGINX](./projects/nginx.md) | 显式去除路径段前缀，保留查询串 |
 | 前端页面与后端 API 如何共存 | [Caddy](./projects/caddy.md) | 分开处理 SPA 回退、静态资源与接口 |

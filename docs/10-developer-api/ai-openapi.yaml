@@ -5,6 +5,8 @@ info:
   description: |
     仅适用于 action=ai 的业务路由。替换 servers 中的源地址和路由前缀，根路由省略前缀。
     使用路由策略指定的业务密钥，两个认证头只能选择一种。请求不能携带查询参数。
+    启用调用方授权后，模型列表与实际请求共享公开别名限制。每次准入占用一次调用方请求额度，重试其他部署不重复计数。
+    业务监听按 trustedProxies 判定来源。可信前置代理必须追加或重建 X-Forwarded-For，客户端无需填写。
     POST 使用未压缩的 JSON，正文上限 2 MiB，上传时限 15 秒。访问策略或 JSON 复杂度校验可能提前拒绝请求。
     这里描述兼容调用的公共字段，额外模型参数受部署协议限制。管理操作请另用 openapi.yaml。
 servers:
@@ -17,11 +19,13 @@ paths:
   /v1/models:
     get:
       operationId: listModels
-      summary: 列出当前路由上来源地址可访问的模型别名
-      description: 由本地配置及来源规则生成。列表不标记部署支持的任务，也不探测上游可用性或剩余额度
+      summary: 列出当前路由上调用方和来源地址均可访问的模型别名
+      description: 本地生成，不访问供应商。此操作计入调用方 RPM。列表不标记部署支持的任务，也不探测上游可用性或剩余额度
       responses:
         '200':
           description: 去重后的模型别名列表
+          headers: &correlation
+            X-Request-ID: {$ref: '#/components/headers/RequestId'}
           content:
             application/json:
               schema:
@@ -58,6 +62,7 @@ paths:
       responses:
         '200':
           description: 默认返回 JSON，stream 为 true 时返回逐事件发送的 SSE 流
+          headers: *correlation
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ChatResponse'}
@@ -86,6 +91,7 @@ paths:
       responses:
         '200':
           description: 先检查 status 或 SSE 终止事件，incomplete 表示输出不完整
+          headers: *correlation
           content:
             application/json:
               schema:
@@ -127,6 +133,7 @@ paths:
       responses:
         '200':
           description: 向量及上游可提供的用量
+          headers: *correlation
           content:
             application/json:
               schema:
@@ -151,6 +158,10 @@ paths:
                   usage: {$ref: '#/components/schemas/Usage'}
         default: {$ref: '#/components/responses/Failure'}
 components:
+  headers:
+    RequestId:
+      description: 路由开启 requestId 后由网关生成 UUID v4，与上游请求及近期日志中的值相同。选路前已拒绝的请求不生成
+      schema: {type: string, format: uuid}
   securitySchemes:
     consumerBearer:
       type: http
@@ -164,9 +175,16 @@ components:
   responses:
     Failure:
       description: |
-        400 请求无效或协议不支持，401 业务密钥无效，403 来源受限，404 路径或模型不存在，
-        405 方法不匹配，408 读取超时，413 请求超限，415 媒体类型不受支持，429 额度或并发受限。
-        5xx 表示配置或服务暂不可用。路由和策略拒绝时响应体可能为空。上游错误请查看 error.code 是否为 provider_error。
+        400 请求无效、可信代理来源缺失或格式异常，401 业务密钥无效，
+        403 来源受限或模型别名未获授权（model_forbidden），404 路径或模型不存在，
+        405 方法不匹配，408 读取超时，413 请求超限，415 媒体类型不受支持，429 额度或并发受限，
+        431 可信代理来源链超过 16 项或 1024 字节。503 可能表示未能取得有效业务凭据、服务并发已满（service_busy）或上游不可用。
+        路由和策略拒绝时响应体可能为空。上游错误通常返回 provider_error。
+      headers:
+        X-Request-ID: {$ref: '#/components/headers/RequestId'}
+        Retry-After:
+          description: 因调用方 RPM 触顶返回 429 时，给出到窗口结束所需的整数秒数，向上取整。其他 429 可能省略
+          schema: {type: integer, minimum: 1}
       content:
         application/json:
           schema:
