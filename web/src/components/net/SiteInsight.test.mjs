@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { collectSites, copySiteDraft, planSiteCopy } from './resources.ts'
 import { siteCoverage, siteReadings, siteResources } from './siteInsight.ts'
+import { failed } from '../overview/logFilter.ts'
 
 const listener = { id:'web', protocol:'https', certificateIds:['default','exact'] }
 const other = { ...listener, id:'internal', protocol:'http' }
@@ -93,10 +94,10 @@ test('receipt samples and service scheduling reflect only the selected published
     ],
     serviceLimits:[{service:'api',maxInFlight:3},{service:'unrelated',maxInFlight:5}],
   }
-  assert.equal(siteReadings(source,cfg,7,metrics),undefined)
-  assert.equal(siteReadings(source,cfg,8,{...metrics,ready:false}),undefined)
-  assert.equal(siteReadings(source,cfg,8,{...metrics,revision:undefined}),undefined)
-  const result = siteReadings(source,cfg,8,metrics)
+  assert.equal(siteReadings(source,cfg,7,metrics,failed),undefined)
+  assert.equal(siteReadings(source,cfg,8,{...metrics,ready:false},failed),undefined)
+  assert.equal(siteReadings(source,cfg,8,{...metrics,revision:undefined},failed),undefined)
+  const result = siteReadings(source,cfg,8,metrics,failed)
   assert.equal(result.count,2)
   assert.equal(result.errors,1)
   assert.equal(result.latestError.status,429)
@@ -105,7 +106,22 @@ test('receipt samples and service scheduling reflect only the selected published
   assert.equal(result.nodes[0].inFlight,2)
   assert.equal(result.nodes.length,3)
   assert.equal(result.limits.length,1)
-  assert.equal(siteReadings(source,cfg,8,{...metrics,logs:[]}).slowestMs,null)
+  assert.equal(siteReadings(source,cfg,8,{...metrics,logs:[]},failed).slowestMs,null)
+})
+
+test('site error sample includes gRPC failures once, with status-only fallback for legacy logs', () => {
+  const row = {route:'main',revision:8,status:200,durationMs:8}
+  const rpcError = {...row,grpcStatus:'14'}
+  const logs = [
+    {...row,revision:7,grpcStatus:'3'}, {...row,route:'private',grpcStatus:'7'},
+    row, {...row,grpcStatus:'0'}, rpcError, {...row,status:503,grpcStatus:'14'},
+    {...row,grpcStatus:'missing'}, {...row,grpcStatus:'invalid'}, {...row,grpcStatus:'cancelled'},
+    {...row,status:204,grpcStatus:'0'}, {...row,status:404},
+  ]
+  const result = siteReadings(source,cfg,8,{revision:8,logs,health:[]},failed)
+  assert.equal(result.count,9)
+  assert.equal(result.errors,7)
+  assert.equal(result.latestError,rpcError)
 })
 
 const certs = [

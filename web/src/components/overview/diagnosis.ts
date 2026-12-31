@@ -6,6 +6,12 @@ export function advice(row:LogEntry) {
   const { status, reason } = row
   switch (reason) {
     case 'upstream':
+      if (row.grpcStatus === 'missing') return '未取得 gRPC 最终状态。核对上游的响应尾部和调用是否完整结束。'
+      if (row.grpcStatus === 'invalid') return 'gRPC 最终状态格式或位置异常。核对响应头和尾部是否重复、缺失或包含非标准码。'
+      if (row.grpcStatus === 'cancelled') return '客户端在 gRPC 调用结束前离开。检查调用时限和客户端断开记录。'
+      if (row.grpcStatus && (row.grpcStatus !== '0' || status !== 200)) {
+        return '网关取得了响应，但 gRPC 调用失败。请结合最终状态、请求 ID 和服务端记录核对原因。'
+      }
       return status >= 400
         ? '上游返回了该错误。按时间、上游地址和请求 ID 核对后端访问记录。'
         : '网关取得了上游响应。需要进一步定位时，可用请求 ID 在上游关联同一次调用。'

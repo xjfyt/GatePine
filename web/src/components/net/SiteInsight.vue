@@ -5,7 +5,8 @@ import {
   Network, Pencil, Plus, RefreshCw, Route as RouteIcon, Server,
 } from 'lucide-vue-next'
 import type { Config, Context, GatewayMetrics, Route } from '../../types'
-import { reasonLabel } from '../overview/logFilter'
+import { sessionDuration } from '../overview/display'
+import { failed, grpcLabel, reasonLabel } from '../overview/logFilter'
 import { address, collectSites, describeTarget, routeBehavior, type Site } from './resources'
 import { siteCoverage, siteReadings, siteResources, type CertificateInfo } from './siteInsight'
 import SiteCopy from './SiteCopy.vue'
@@ -28,7 +29,7 @@ const refreshing = ref(false)
 const request = ref(0)
 const sampled = ref('')
 const readings = computed(() => metrics.value && liveSite.value && published.value &&
-  siteReadings(liveSite.value, published.value, props.ctx.revision, metrics.value))
+  siteReadings(liveSite.value, published.value, props.ctx.revision, metrics.value, failed))
 const failure = computed(() => readings.value?.latestError)
 const coverage = computed(() => siteCoverage(props.site.host, props.site.listener, props.ctx.config,
   published.value, props.ctx.revision, certs.value))
@@ -85,14 +86,14 @@ watch([() => props.site.id, () => props.ctx.revision, request], async (_, __, on
         <template v-else-if="readings">
           <div class="stats">
             <div>请求样本<b>{{ readings.count }}</b></div>
-            <div>4xx / 5xx<b :class="{danger:readings.errors}">{{ readings.count ? readings.errors : '—' }}</b></div>
-            <div>最慢耗时<b>{{ readings.slowestMs == null ? '—' : readings.slowestMs }}<small v-if="readings.slowestMs != null"> ms</small></b></div>
+            <div>错误样本<b :class="{danger:readings.errors}">{{ readings.count ? readings.errors : '—' }}</b></div>
+            <div>最慢耗时<b :title="readings.slowestMs == null ? undefined : readings.slowestMs + ' ms'">{{ sessionDuration(readings.slowestMs ?? 0, readings.count) }}</b></div>
             <div>可调度节点<b :class="{danger:readings.nodes.length && !readings.serving}">{{ readings.nodes.length ? readings.serving + ' / ' + readings.nodes.length : '—' }}</b></div>
           </div>
           <p>只统计网关最近 100 条记录中命中本站已发布路由的请求。</p>
           <div v-if="failure" class="incident">
             <span>最近错误</span>
-            <b>{{ failure.status }} · {{ reasonLabel(failure.reason) || '原因未记录' }}</b>
+            <b>{{ failure.status }}<template v-if="failure.grpcStatus"> · gRPC {{ grpcLabel(failure.grpcStatus) }}</template> · {{ reasonLabel(failure.reason) || '原因未记录' }}</b>
             <span>{{ failure.route }}{{ failure.upstream && failure.upstream !== '-' ? ' → ' + failure.upstream : '' }}</span>
             <code v-if="failure.requestId">ID {{ failure.requestId }}</code>
             <button type="button" @click="ctx.navigate('logs')">全部日志 <ArrowRight :size="13"/></button>
@@ -213,8 +214,7 @@ h3 small { color:var(--blue) }
 .live p,.rule p,.net-rail p,.pager { color:var(--muted);font-size:12px;line-height:1.7 }
 .live .message { margin-top:12px }
 .stats { display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:14px 0 10px;font-size:12px;color:#4c6387 }
-.stats b { display:block;color:var(--navy);font-size:20px;line-height:1.4;font-weight:620 }
-.stats small { font-weight:500;font-size:12px }
+.stats b { display:block;color:var(--navy);font-size:20px;line-height:1.4;font-weight:620;font-variant-numeric:tabular-nums }
 .incident,.live details { border-top:1px solid #dce7fb;margin-top:12px;padding-top:11px }
 .incident { display:flex;align-items:center;gap:5px 10px;flex-wrap:wrap;font-size:12px }
 .incident button { margin-left:auto }

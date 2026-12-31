@@ -3,9 +3,9 @@ import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { Activity, ChartColumn, ChartSpline, ChevronDown, Pin } from 'lucide-vue-next'
 import { axisStep, minuteTicks, position, sampleAt } from './components/overview/chart'
 import type { GatewayMetrics } from './types'
-import { bytes, compact, count, curves, precise, type TrendKind } from './components/overview/display'
+import { bytes, compact, count, curves, minuteLatency, precise, type TrendKind } from './components/overview/display'
 
-const props = defineProps<{ series: GatewayMetrics['series'] }>()
+const props = defineProps<{ series: GatewayMetrics['series']; http?:boolean }>()
 const fields = {
   请求量: [{ field: 'requests', name: '请求', color: '#2667ef' }, { field: 'errors', name: '错误', color: '#e98438' }],
   流量: [{ field: 'bytesIn', name: '入站', color: '#745be1' }, { field: 'bytesOut', name: '出站', color: '#2271f8' }],
@@ -31,8 +31,9 @@ const selected = computed(() => {
 })
 const focused = computed(() => hover.value !== null || !!pinned.value)
 const columns = computed(() => fields[kind.value].map(c => {
-  const values = points.value.map(p => c.field === 'p95Ms' && !p.requests ? null : p[c.field] ?? null)
-  return { ...c, values, total: values.reduce<number>((a, b) => a + (b ?? 0), 0) }
+  const values = points.value.map(p => c.field === 'p95Ms' ? minuteLatency(p, !!props.http) : p[c.field])
+  const name = c.field === 'p95Ms' && props.http ? 'HTTP P95 峰值' : c.name
+  return { ...c, name, values, total: values.reduce<number>((a, b) => a + (b ?? 0), 0) }
 }))
 const visible = computed(() => columns.value.filter(c => c.field !== hidden.value))
 function toggle(field: string) {
@@ -51,6 +52,7 @@ const lines = computed(() => visible.value.map(c => ({
 })))
 const barLines = computed(() => lines.value.filter(line => line.total || line.field === 'p95Ms'))
 const empty = computed(() => {
+  if (kind.value === '延迟' && props.http) return '暂无 HTTP 耗时样本'
   if (!points.value.length || kind.value === '延迟') return '暂无采样数据'
   if (visible.value.length === 1) return '暂无' + visible.value[0].name + (kind.value === '流量' ? '流量' : '')
   return kind.value === '流量' ? '暂无流量' : '暂无请求'
@@ -128,7 +130,7 @@ const description = computed(() => [clock(selected.value), ...lines.value.map(c 
       </button>
       <small>{{ points.length && points.length < minutes ? '启动至今 · ' + points.length + ' 个采样点' : '每分钟采样' }}</small>
     </div>
-    <div ref="plot" class="plot" :class="{ wide: kind !== '请求量', first: points.length === 1 }">
+    <div ref="plot" class="plot" :class="{ wide: kind !== '请求量', first: points.length === 1, unsampled: !hasSamples && kind === '延迟' }">
       <div v-for="n in 5" :key="n" class="grid" :style="{ top: (n - 1) * 25 + '%' }">
         <span>{{ format((5 - n) * step) }}</span>
       </div>
@@ -216,6 +218,8 @@ const description = computed(() => [clock(selected.value), ...lines.value.map(c 
 .traffic i { display:block; border-radius:50%; width:7px; height:7px; flex:none }
 .plot { position:relative; flex:1; margin:22px 16px 27px 45px; color:var(--muted); font-size:11px }
 .plot.wide { margin-left:66px }
+.plot.unsampled { margin-left:16px }
+.unsampled .grid span { display:none }
 .grid { position:absolute; width:100%; border-top:1px dashed #e1e7f1 }
 .grid span { position:absolute; right:calc(100% + 10px); transform:translateY(-50%); white-space:nowrap }
 .tick { position:absolute; top:calc(100% + 11px); transform:translateX(-50%) }

@@ -3,16 +3,18 @@ import { computed, ref } from 'vue'
 import type { GatewayMetrics } from '../../types'
 import { compact, count, percent, precise } from './display'
 
-const props = defineProps<{ metrics: GatewayMetrics }>()
+const props = defineProps<{ metrics: GatewayMetrics; sessionOnly?:boolean }>()
 const selected = ref<number | null>(null)
+const latency = computed(() => props.metrics.http ?? props.metrics)
+const samples = computed(() => props.metrics.http?.samples ?? props.metrics.requests)
 const times = computed(() => [
-  { name: '平均', ms: props.metrics.avgMs },
-  { name: 'P50', ms: props.metrics.p50Ms },
-  { name: 'P90', ms: props.metrics.p90Ms },
-  { name: 'P99', ms: props.metrics.p99Ms },
+  { name: '平均', ms: latency.value.avgMs },
+  { name: 'P50', ms: latency.value.p50Ms },
+  { name: 'P90', ms: latency.value.p90Ms },
+  { name: 'P99', ms: latency.value.p99Ms },
 ])
 const buckets = computed(() => {
-  const data = props.metrics.latencyBuckets ?? []
+  const data = latency.value.latencyBuckets ?? []
   const max = Math.max(1, ...data.map(b => b.count))
   return data.map((b, i) => {
     const lower = data[i - 1]?.leMs ?? 0
@@ -26,7 +28,7 @@ function select(index:number) {
   selected.value = Math.min(buckets.value.length - 1, Math.max(0, index))
 }
 const protocolColors = ['#3477ef', '#40b2c8', '#8a7ae4', '#405880']
-const protocols = computed(() => (props.metrics.protocols ?? []).map((p, i) => ({
+const protocols = computed(() => (props.metrics.protocols ?? []).filter(p => p.requests).map((p, i) => ({
   ...p, color: protocolColors[i % protocolColors.length],
   share: percent(p.requests, props.metrics.requests),
   width: 100 * p.requests / (props.metrics.requests || 1),
@@ -34,14 +36,17 @@ const protocols = computed(() => (props.metrics.protocols ?? []).map((p, i) => (
 </script>
 
 <template>
-  <section class="panel insight latency">
-    <header><h2>耗时分布</h2><span>单位 ms</span></header>
+  <section v-if="!sessionOnly" class="panel insight latency">
+    <header>
+      <h2>{{ metrics.http ? 'HTTP 耗时分布' : '耗时分布' }}</h2>
+      <span :title="'启动至今 ' + count(samples) + ' 个完成样本'">{{ compact(samples) }} 次 · ms</span>
+    </header>
     <div class="times">
       <div v-for="row in times" :key="row.name">
-        {{ row.name }}<strong>{{ metrics.requests ? precise(row.ms) : '—' }}</strong>
+        {{ row.name }}<strong>{{ samples ? precise(row.ms) : '—' }}</strong>
       </div>
     </div>
-    <template v-if="metrics.requests && buckets.length">
+    <template v-if="samples && buckets.length">
       <div class="bars" role="slider" tabindex="0" aria-label="各耗时区间的请求量"
            :aria-valuemin="0" :aria-valuemax="buckets.length - 1" :aria-valuenow="selected ?? busiest"
            :aria-valuetext="current.range + '，' + count(current.count) + ' 次'"
@@ -58,7 +63,7 @@ const protocols = computed(() => (props.metrics.protocols ?? []).map((p, i) => (
         <b>{{ count(current.count) }} 次</b>
       </div>
     </template>
-    <div v-else class="missing">暂无耗时分布样本</div>
+    <div v-else class="missing">{{ metrics.http ? '暂无 HTTP 耗时样本' : '暂无耗时分布样本' }}</div>
   </section>
   <section class="panel insight">
     <header><h2>协议分布</h2><span>按累计请求量</span></header>
@@ -77,7 +82,7 @@ const protocols = computed(() => (props.metrics.protocols ?? []).map((p, i) => (
 <style scoped>
 .insight { display:flex; flex-direction:column; min-width:0; min-height:230px; padding:18px 20px 14px; color:var(--muted); font-size:12px; container-type:inline-size }
 header,.protocol,.axis { display:flex; justify-content:space-between; align-items:center; gap:9px }
-header { margin-bottom:12px }
+header { margin-bottom:12px; flex-wrap:wrap }
 h2 { font-size:15px; color:var(--text) }
 .times { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; margin:2px 0 14px }
 .times strong { display:block; margin-top:3px; color:var(--text); font-size:clamp(14px,5.6cqw,18px); line-height:1.25; letter-spacing:-.02em; overflow-wrap:anywhere }

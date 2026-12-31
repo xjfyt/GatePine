@@ -39,7 +39,7 @@ export interface Session extends Identity { token: string }
 export interface Status { initialized: boolean; version: string; requiresBootstrapToken?: boolean; oidc?: {issuer:string;label:string;loginUrl:string} }
 export interface Revision { ready?:boolean; revision: number; config: Config }
 export interface Preview { trustedProxyChanges?:string[]; config?: Config; changes: string[]; warnings: string[] }
-export interface LogEntry { requestId?:string;reason?:string;canary?:boolean; service?:string; revision?:number; time: string; route: string; method: string; status: number; durationMs: number; upstream: string }
+export interface LogEntry { requestId?:string;reason?:string;canary?:boolean; service?:string; revision?:number; time: string; route: string; method: string; status: number; grpcStatus?:string; durationMs: number; upstream: string }
 interface Counters { requests: number; errors: number; bytesIn: number; bytesOut: number }
 export interface LlmCounters extends Counters {
   activeStreams?:number; peakStreams?:number; completedStreams?:number; cancelledStreams?:number; failedStreams?:number
@@ -57,7 +57,20 @@ export interface PluginMetrics {
   concurrencyLimit:number; inFlight:number; allowed:number; denied:number; unavailable:number; busy:number
   reportCapacity:number; reportPending:number; reportAcknowledged:number; reportFailed:number; reportRetries:number
 }
+export interface SessionMetrics {
+  protocol:'TCP'|'TLS'|'UDP'|'WebSocket'; active:number; completed:number; avgMs:number; p95Ms:number
+}
+export interface GrpcMetrics {
+  requests:number; errors:number; statuses:Array<{status:string;requests:number}>
+}
+export interface HttpMetrics {
+  samples:number; avgMs:number; p50Ms:number; p90Ms:number; p95Ms:number; p99Ms:number
+  latencyBuckets:Array<{leMs:number|null;count:number}>
+}
 export interface GatewayMetrics extends Counters {
+  http?:HttpMetrics
+  sessions?:SessionMetrics[]
+  grpc?:GrpcMetrics
   revision?:number
   upstreamPools?:UpstreamPools
   plugins?:PluginMetrics
@@ -75,7 +88,7 @@ export interface GatewayMetrics extends Counters {
   latencyBuckets?: Array<{leMs:number|null;count:number}>
   cpuPercent?: number|null
   connections?: {active:number;limit:number}
-  series: Array<Counters & {time: string;p95Ms?:number}>
+  series: Array<Counters & {time: string;p95Ms?:number;httpSamples?:number;httpP95Ms?:number}>
   routes: Array<Counters & {id: string}>
   logs: LogEntry[]
   health: Array<{service: string; endpoint: string; healthy: boolean; drain?:boolean; inFlight?:number}>

@@ -33,7 +33,7 @@ const selected = computed(() => focused.value == null ? null : segments.value[fo
 
 <template>
   <section class="panel responses">
-    <header><h2 title="TCP、TLS 透传与 UDP 按网关内部的完成状态统计">响应状态</h2><span>启动至今</span></header>
+    <header><h2 title="TCP、TLS 透传与 UDP 按网关内部完成状态分组，gRPC 业务失败也会计入错误率">响应状态</h2><span>启动至今</span></header>
     <div class="breakdown" @mouseleave="focused = null">
       <div class="ring" aria-hidden="true">
         <svg viewBox="0 0 120 120">
@@ -67,6 +67,7 @@ const selected = computed(() => focused.value == null ? null : segments.value[fo
         </button>
       </div>
     </div>
+    <small v-if="metrics.grpc?.errors">错误率包含 gRPC 失败，分组保留网关状态。</small>
     <footer>
       <button :class="{ danger: metrics.errors }" :title="count(metrics.errors) + ' 次错误 · 查看最近错误日志'"
               @click="$emit('logs', 'error')">错误请求 <b>{{ count(metrics.errors) }}</b></button>
@@ -76,6 +77,7 @@ const selected = computed(() => focused.value == null ? null : segments.value[fo
 </template>
 
 <style scoped>
+small { font-size:11.5px; margin-bottom:10px }
 .responses { padding:20px 20px 16px; min-height:286px; container-type:inline-size; display:flex; flex-direction:column; font-size:12px; color:var(--muted) }
 header,footer,.breakdown,.legend button { display:flex; justify-content:space-between; align-items:center }
 h2 { color:var(--text); font-size:15px }

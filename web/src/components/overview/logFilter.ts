@@ -2,6 +2,7 @@ import type { LogEntry, Route } from '../../types'
 
 export type LogScope = {
   status?:string
+  grpcStatus?:string
   reason?:string
   route?:string
   method?:string
@@ -26,6 +27,25 @@ const reasons = new Map([
 
 export function reasonLabel(reason?:string) {
   return reason ? reasons.get(reason) ?? reason : ''
+}
+
+const grpcLabels = new Map([
+  ['0','正常'], ['1','已取消'], ['2','未知错误'], ['3','参数无效'],
+  ['4','超时'], ['5','未找到'], ['6','已存在'], ['7','权限不足'],
+  ['8','资源耗尽'], ['9','前置条件不满足'], ['10','操作中止'], ['11','超出范围'],
+  ['12','未实现'], ['13','内部错误'], ['14','服务不可用'], ['15','数据丢失'],
+  ['16','未认证'], ['missing','缺少状态'], ['invalid','状态无效'], ['cancelled','客户端中断'],
+])
+export function grpcLabel(code:string, short = false) {
+  const text = grpcLabels.get(code)
+  if (!text) return code
+  if (short) return /^\d+$/.test(code) ? code : text
+  return code + ' · ' + text
+}
+
+// A non-OK gRPC result can still be part of the 2xx gateway status group.
+export function failed(row:LogEntry) {
+  return row.grpcStatus == null ? row.status >= 400 : row.status !== 200 || row.grpcStatus !== '0'
 }
 type Filters = LogScope & {
   query:string
@@ -53,6 +73,7 @@ export function similarScope(row:LogEntry) {
   if (row.service) scope.service = row.service
   if (row.route) scope.route = row.route
   if (row.reason) scope.reason = row.reason
+  if (row.grpcStatus) scope.grpcStatus = row.grpcStatus
   return scope
 }
 
@@ -97,7 +118,7 @@ export function rollouts(rows:readonly LogEntry[], routes:readonly Route[], revi
     }
     group.total++
     group[side].requests++
-    if (row.status >= 400) group[side].errors++
+    if (failed(row)) group[side].errors++
     result.set(row.route,group)
   }
   return [...result.values()].sort((a,b) => a.route.localeCompare(b.route))
@@ -119,12 +140,13 @@ export function filterLogs(
     if (filters.revision && (version(row) || '0') !== filters.revision) return false
     if (filters.withUpstream && !hasUpstream(row)) return false
     if (row.durationMs < minimumMs) return false
-    if (status === 'error' && row.status < 400) return false
+    if (filters.grpcStatus && (!row.grpcStatus || (filters.grpcStatus !== 'all' && row.grpcStatus !== filters.grpcStatus))) return false
+    if (status === 'error' && !failed(row)) return false
     if (status !== 'all' && status !== 'error' && Math.floor(row.status / 100) !== Number(status)) return false
     if (!term) return true
     const showNote = revision == null || matchingRevision(row,revision)
     return [row.route, row.upstream, row.method, String(row.status), row.service, row.requestId,
-      row.reason, reasonLabel(row.reason),
+      row.reason, reasonLabel(row.reason), row.grpcStatus && 'gRPC ' + grpcLabel(row.grpcStatus),
       version(row) ? 'v' + version(row) : '', showNote ? notes.get(row.route) : '',
       showNote && row.service ? services?.get(row.service) : '']
       .some(field => field?.toLowerCase().includes(term))

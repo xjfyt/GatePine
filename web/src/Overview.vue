@@ -15,6 +15,8 @@ import AccessLog from './components/overview/AccessLog.vue'
 import Summary from './components/overview/Summary.vue'
 import Responses from './components/overview/Responses.vue'
 import Insights from './components/overview/Insights.vue'
+import SessionStats from './components/overview/SessionStats.vue'
+import GrpcCalls from './components/overview/GrpcCalls.vue'
 import Process from './components/overview/Process.vue'
 import FirstRoute from './components/overview/FirstRoute.vue'
 import Ranking from './components/overview/Ranking.vue'
@@ -30,9 +32,16 @@ const props = defineProps<{
   error: string
 }>()
 const emit = defineEmits<{ refresh: [] }>()
-const kind = ref<TrendKind>('请求量')
 const series = computed(() => props.metrics ? visibleSeries(props.metrics) : [])
-const firstRoute = computed(() => !props.published.routes.length && !props.published.listeners.length && !props.metrics?.requests)
+const sessions = computed(() => props.metrics?.sessions?.filter(row => row.active || row.completed) ?? [])
+const sessionOnly = computed(() => sessions.value.length > 0 && props.metrics?.http?.samples === 0)
+const activeOnly = computed(() => sessionOnly.value && !props.metrics?.requests)
+const preference = ref<TrendKind>()
+const kind = computed({
+  get:() => preference.value ?? (activeOnly.value ? '流量' : '请求量'),
+  set:(value:TrendKind) => { preference.value = value },
+})
+const firstRoute = computed(() => !props.published.routes.length && !props.published.listeners.length && !props.metrics?.requests && !sessions.value.length)
 const resources = computed(() => [
   { name: '监听器', icon: Network, page: 'listeners', total: props.published.listeners.length },
   { name: '服务', icon: Server, page: 'services', total: props.published.services.length },
@@ -69,20 +78,25 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
         <Process :metrics="metrics" />
       </div>
       <template v-else>
-        <div class="split">
-          <Traffic v-model="kind" :series="series" />
-          <Responses :metrics="metrics" @logs="openLogs" />
+        <div class="split" :class="{solo:activeOnly}">
+          <Traffic v-model="kind" :series="series" :http="!!metrics.http" />
+          <Responses v-if="!activeOnly" :metrics="metrics" @logs="openLogs" />
         </div>
-        <div class="insights">
-          <Insights :metrics="metrics" />
+        <div :class="activeOnly ? 'split' : 'insights'">
+          <SessionStats v-if="sessionOnly" :sessions="sessions" />
+          <Insights v-if="!activeOnly" :metrics="metrics" :session-only="sessionOnly" />
           <Process :metrics="metrics" />
+        </div>
+        <div v-if="(!sessionOnly && sessions.length) || metrics.grpc?.requests" class="transports">
+          <SessionStats v-if="!sessionOnly && sessions.length" :sessions="sessions" :paired="(metrics.grpc?.statuses.length ?? 0) > 2" />
+          <GrpcCalls v-if="metrics.grpc?.requests" :grpc="metrics.grpc" @logs="openLogs" />
         </div>
       </template>
       <RolloutTraffic v-if="!firstRoute && matching" :published="published" :revision="ctx.revision" :logs="metrics.logs" @logs="openLogs" />
       <FlowLimits v-if="metrics.serviceLimits?.length || metrics.consumers?.length" :metrics="metrics" @logs="openLogs" />
       <LlmPanel v-if="metrics.llm && (metrics.llm.requests > 0 || (metrics.llm.activeStreams ?? 0) > 0)" :llm="metrics.llm" :services="matching ? published.services : []" />
-      <div v-if="!firstRoute || health.rows.length" class="split">
-        <Ranking :metrics="metrics" :ctx="ctx" :published="published" @logs="openLogs" />
+      <div v-if="!firstRoute || health.rows.length" class="split" :class="{solo:activeOnly}">
+        <Ranking v-if="!activeOnly" :metrics="metrics" :ctx="ctx" :published="published" @logs="openLogs" />
         <section class="panel endpoints">
           <header>
             <h2 title="按网关调度器的摘除状态统计，未摘除不代表探测成功。">上游节点</h2>
@@ -140,7 +154,9 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
 .dashboard,.split,.insights { display:grid; gap:var(--gap); min-width:0 }
 .dashboard { grid-template-columns:minmax(0,1fr) }
 .split { grid-template-columns:minmax(0,1fr) max(310px,calc((100% - 2 * var(--gap)) / 3)) }
+.split.solo { grid-template-columns:minmax(0,1fr) }
 .insights { grid-template-columns:repeat(3,minmax(0,1fr)) }
+.transports { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,370px),1fr)); gap:var(--gap) }
 .endpoints { display:flex; flex-direction:column; overflow:hidden }
 .endpoints > header { padding:18px 20px 12px }
 .endpoints footer { padding:8px 20px; border-top:1px solid var(--subline); min-height:48px; font-size:12px; flex-wrap:wrap }

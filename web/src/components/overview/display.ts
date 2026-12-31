@@ -11,6 +11,22 @@ export const precise = (n?: number | null) => n == null ? '—' : n > 0 && n < .
 export const percent = (n: number, total: number) => !total ? '—' : n < total && n / total >= .99995
   ? '> 99.99%' : precise(100 * n / total) + '%'
 
+// Use the same population in the summary, minute series and histogram.
+// A zero-length HTTP request is a sample. A minute of TCP only is a gap.
+export function minuteLatency(point:GatewayMetrics['series'][number], http:boolean) {
+  if (http) return point.httpSamples ? point.httpP95Ms ?? null : null
+  return point.requests ? point.p95Ms ?? null : null
+}
+
+export function sessionDuration(ms:number, completed:number) {
+  if (!completed) return '—'
+  if (ms >= 86400000) return precise(ms / 86400000) + ' 天'
+  if (ms >= 3600000) return precise(ms / 3600000) + ' h'
+  if (ms >= 60000) return precise(ms / 60000) + ' min'
+  if (ms >= 1000) return precise(ms / 1000) + ' s'
+  return ms > 0 && ms < 1 ? precise(ms * 1000) + ' μs' : precise(ms) + ' ms'
+}
+
 export function bytes(n: number) {
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB']
   let i = 0

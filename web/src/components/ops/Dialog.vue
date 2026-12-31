@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { onMounted, onBeforeUnmount, ref, useId, type Component } from 'vue'
 import { CircleAlert, LoaderCircle, X } from 'lucide-vue-next'
+// Diagnostics can open this dialog before the lazy operations page is loaded.
+import './ops.css'
 
 const props = defineProps<{
   title:string; subtitle?:string; submit?:string; busy?:boolean

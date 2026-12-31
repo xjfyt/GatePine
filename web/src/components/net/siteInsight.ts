@@ -1,4 +1,4 @@
-import type { Config, GatewayMetrics, Listener, Route } from '../../types'
+import type { Config, GatewayMetrics, Listener, LogEntry, Route } from '../../types'
 import type { Site } from './resources'
 
 export interface CertificateInfo {
@@ -25,11 +25,13 @@ export function siteResources(routes: Route[], config: Config, withDeployments =
   return { ids, services, policies, folders, targets }
 }
 
-export function siteReadings(site: Site, published: Config, revision: number, metrics: GatewayMetrics) {
+export function siteReadings(
+  site: Site, published: Config, revision: number, metrics: GatewayMetrics, failed: (row: LogEntry) => boolean,
+) {
   if (!revision || revision !== metrics.revision || metrics.ready === false) return
   const { ids, services } = siteResources(site.routes, published)
   const logs = metrics.logs.filter(row => row.revision === revision && ids.has(row.route))
-  const failures = logs.filter(row => row.status >= 400)
+  const failures = logs.filter(failed)
   const nodes = metrics.health.filter(row => services.has(row.service))
   return {
     count: logs.length,

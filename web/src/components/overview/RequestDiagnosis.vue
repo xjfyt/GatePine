@@ -5,7 +5,7 @@ import type { AiDecision, LogEntry } from '../../types'
 import Dialog from '../ops/Dialog.vue'
 import { decisionLabel } from '../ai/diagnostics'
 import { advice } from './diagnosis'
-import { hasUpstream, reasonLabel, similarScope, version, type LogScope } from './logFilter'
+import { failed, grpcLabel, hasUpstream, reasonLabel, similarScope, version, type LogScope } from './logFilter'
 import { label } from './ranking'
 
 const props = defineProps<{
@@ -16,6 +16,7 @@ const scope = computed(() => similarScope(props.row))
 const fields = computed(() => [
   scope.value.revision && '版本', scope.value.route && '路由',
   scope.value.service && '服务', scope.value.reason && '原因',
+  scope.value.grpcStatus && 'gRPC 状态',
 ].filter(Boolean).join('、'))
 const copied = ref('')
 const code = ref<HTMLElement>()
@@ -40,11 +41,12 @@ async function copy() {
   <Dialog title="请求诊断" :icon="ScanSearch" :subtitle="time + ' · 本地时间'"
           :submit="fields ? '筛选同类记录' : undefined" @close="$emit('close')" @submit="$emit('scope',scope)">
     <div class="diagnosis">
-      <div class="outcome" :class="{failure:row.status >= 500, warn:row.status >= 400 && row.status < 500}">
+      <div class="outcome" :class="{failure:row.status >= 500, warn:failed(row) && row.status < 500}">
         <h3>
           <strong>{{ row.status }}</strong> {{ reasonLabel(row.reason) || '未记录原因' }}
           <code v-if="row.reason">{{ row.reason }}</code>
         </h3>
+        <p v-if="row.grpcStatus"><b>gRPC {{ grpcLabel(row.grpcStatus) }}</b> · {{ failed(row) ? '调用失败' : '调用成功' }}</p>
         <p>{{ advice(row) }}</p>
       </div>
       <dl>

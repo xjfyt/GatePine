@@ -2,12 +2,13 @@
 import { computed, useId } from 'vue'
 import { ArrowDownLeft, ArrowUpRight, Cable, ChartNoAxesCombined, MoveVertical, Timer } from 'lucide-vue-next'
 import type { GatewayMetrics } from '../../types'
-import { bytes, compact, count, curves, percent, precise, type TrendKind } from './display'
+import { bytes, compact, count, curves, minuteLatency, percent, precise, type TrendKind } from './display'
 
 const props = defineProps<{ metrics: GatewayMetrics; series: GatewayMetrics['series']; interactive:boolean }>()
 const kind = defineModel<TrendKind>({ required:true })
 const targets:TrendKind[] = ['请求量','流量','延迟']
 const id = useId()
+const samples = computed(() => props.metrics.http?.samples ?? props.metrics.requests)
 const cards = computed(() => {
   const m = props.metrics
   const points = props.series.slice(-30)
@@ -26,10 +27,10 @@ const cards = computed(() => {
       samples: points.map(p => p.bytesIn + p.bytesOut),
     },
     {
-      label: 'P95 延迟', icon: Timer, color: '#775adb',
-      value: m.requests ? precise(m.p95Ms) : '—', unit: 'ms',
-      detail: '根据启动至今的耗时直方图估算',
-      samples: points.map(p => p.requests ? p.p95Ms ?? null : null),
+      label: m.http ? 'HTTP P95' : 'P95 延迟', icon: Timer, color: '#775adb',
+      value: samples.value ? precise((m.http ?? m).p95Ms) : '—', unit: samples.value ? 'ms' : '',
+      detail: m.http ? '启动至今 ' + count(samples.value) + ' 个 HTTP 完成样本，含 gRPC 和 WebSocket 握手' : '根据启动至今的耗时直方图估算',
+      samples: points.map(p => minuteLatency(p, !!m.http)),
     },
     {
       label: m.connections ? '活跃连接' : '当前活跃', icon: Cable, color: '#2673c4',
@@ -84,7 +85,7 @@ const cards = computed(() => {
         <span title="入站"><ArrowDownLeft :size="13" />{{ bytes(metrics.bytesIn) }}</span>
         <span title="出站"><ArrowUpRight :size="13" />{{ bytes(metrics.bytesOut) }}</span>
       </footer>
-      <footer v-else-if="i === 2">P99 <em />{{ metrics.requests ? precise(metrics.p99Ms) + ' ms' : '暂无样本' }}</footer>
+      <footer v-else-if="i === 2">P99 <em />{{ samples ? precise((metrics.http ?? metrics).p99Ms) + ' ms' : '暂无样本' }}</footer>
       <footer v-else>
         <template v-if="metrics.connections"><span>上限 {{ count(metrics.connections.limit) }}</span><em /></template>
         <span>处理中 {{ count(metrics.active) }}</span>

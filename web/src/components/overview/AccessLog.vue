@@ -5,15 +5,17 @@ import type { AiDecision, Config, GatewayMetrics, LogEntry } from '../../types'
 import RequestDiagnosis from './RequestDiagnosis.vue'
 import { decisionFor } from './diagnosis'
 import { precise } from './display'
-import { branchLabel, filterLogs, matchingRevision, reasonLabel, version, type LogScope } from './logFilter'
+import { branchLabel, failed, filterLogs, grpcLabel, matchingRevision, reasonLabel, version, type LogScope } from './logFilter'
 import { label } from './ranking'
 
 const props = defineProps<{ metrics: GatewayMetrics; published: Config; revision:number; initial:LogScope }>()
-const defaults = { query:'', status:'all', method:'', service:'', revision:'', route:'', reason:'', withUpstream:false, minimumMs:0 }
+const defaults = { query:'', status:'all', grpcStatus:'', method:'', service:'', revision:'', route:'', reason:'', withUpstream:false, minimumMs:0 }
 const filters = reactive({ ...defaults, ...props.initial, slowestFirst:false })
-const hasFilters = computed(() => filters.query || filters.method || filters.status !== 'all' || filters.minimumMs || filters.service || filters.revision || filters.route || filters.reason || filters.withUpstream)
+const hasFilters = computed(() => filters.query || filters.method || filters.status !== 'all' || filters.grpcStatus || filters.minimumMs || filters.service || filters.revision || filters.route || filters.reason || filters.withUpstream)
 const frozen = shallowRef<LogEntry[] | null>(null)
 const logs = computed(() => frozen.value ?? props.metrics.logs)
+const grpcStatuses = computed(() => [...new Set([...logs.value.map(row => row.grpcStatus ?? ''), filters.grpcStatus])]
+  .filter(code => code && code !== 'all').sort((a,b) => a.localeCompare(b,'en',{numeric:true})))
 const methods = computed(() => [...new Set([...logs.value.map(row => row.method), filters.method].filter(Boolean))].sort())
 const services = computed(() => [...new Set([...logs.value.map(row => row.service ?? ''), filters.service].filter(Boolean))].sort())
 const reasons = computed(() => [...new Set([...logs.value.map(row => row.reason ?? ''), filters.reason].filter(Boolean))].sort())
@@ -23,7 +25,7 @@ const serviceNotes = computed(() => new Map(props.published.services.map(row => 
 const notes = computed(() => new Map(props.published.routes.map(row => [row.id, row.note?.trim() ?? ''])))
 const rows = computed(() => filterLogs(logs.value, notes.value, filters, serviceNotes.value, props.revision))
 const peak = computed(() => Math.max(0, ...rows.value.map(row => row.durationMs)))
-const errors = computed(() => rows.value.filter(row => row.status >= 400).length)
+const errors = computed(() => rows.value.filter(failed).length)
 const timestamp = new Intl.DateTimeFormat('zh-CN', {
   month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit',
   fractionalSecondDigits:3, hourCycle:'h23',
@@ -163,6 +165,11 @@ function download() {
       </span>
       <span>显示 <b>{{ rows.length }}</b> / {{ logs.length }} 条</span>
       <button v-if="errors" class="error-toggle" :aria-pressed="filters.status === 'error'" @click="filters.status = filters.status === 'error' ? 'all' : 'error'">错误 <b class="danger">{{ errors }}</b></button>
+      <select v-if="grpcStatuses.length || filters.grpcStatus" v-model="filters.grpcStatus" aria-label="按 gRPC 状态筛选">
+        <option value="">不限 gRPC 状态</option>
+        <option value="all">仅 gRPC 调用</option>
+        <option v-for="code in grpcStatuses" :key="code" :value="code">gRPC {{ grpcLabel(code) }}</option>
+      </select>
       <button v-if="hasFilters" class="link" @click="Object.assign(filters, defaults)"><X :size="13"/>清除筛选</button>
       <button class="order" :aria-pressed="filters.slowestFirst" :title="filters.slowestFirst ? '切换为最新优先' : '切换为耗时最长优先'"
               @click="filters.slowestFirst = !filters.slowestFirst">
@@ -200,9 +207,13 @@ function download() {
             <span v-else>—</span>
           </td>
           <td class="status">
-            <button class="badge mono" :class="row.status >= 500 ? 'bad' : row.status >= 400 ? 'warn' : 'ok'"
+            <button class="badge mono" :class="row.status >= 500 ? 'bad' : failed(row) ? 'warn' : 'ok'"
                     title="查看请求诊断" aria-haspopup="dialog" :aria-label="'诊断 '+row.status+' '+(row.requestId || displayTime(row.time))"
                     @click="inspect(row)">{{ row.status }}<ChevronRight :size="12"/></button>
+            <button v-if="row.grpcStatus" class="focus cause rpc" :class="{failure:failed(row)}"
+                    :title="'gRPC ' + grpcLabel(row.grpcStatus)" @click="filters.grpcStatus=row.grpcStatus">
+              gRPC {{ grpcLabel(row.grpcStatus,true) }}
+            </button>
             <button v-if="row.reason" class="focus cause" :title="row.reason" @click="filters.reason=row.reason">{{ reasonLabel(row.reason) }}</button>
           </td>
           <td class="elapsed" :title="row.durationMs + ' ms'">
@@ -240,6 +251,9 @@ function download() {
 .trace { display:flex; color:var(--blue) }
 .trace:hover { text-decoration:underline; text-underline-offset:3px }
 .constraints { padding:10px 20px 0; display:flex; flex-wrap:wrap; gap:6px }
+.caption select { max-width:100%; width:auto; height:30px; font-size:12px; padding:3px 8px; border-radius:6px }
+.status .rpc { color:var(--blue); font-weight:550 }
+.status .rpc.failure { color:#ac500d }
 .constraints button { font-size:12px; font-weight:550; max-width:100%; overflow-wrap:anywhere; color:var(--blue); border-radius:6px; padding:3px 8px; background:var(--soft) }
 .focus { display:block; max-width:100%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:500; text-align:left }
 .focus:hover,.error-toggle:hover { color:var(--blue); text-decoration:underline; text-underline-offset:3px }
