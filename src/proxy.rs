@@ -146,7 +146,7 @@ pub async fn forward(
             return failure(StatusCode::SERVICE_UNAVAILABLE, target);
         };
         let endpoint = selection.endpoint();
-        target = client::address(&endpoint.host, endpoint.port);
+        client::record_target(endpoint, &mut target);
         let next = if retries > 0 { replay(&req) } else { None };
         let request = exchange(client, shutdown, service, endpoint, req, peer, secure);
         let result = tokio::select! {

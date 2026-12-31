@@ -5,6 +5,13 @@ use axum::http::{
 };
 use std::net::{IpAddr, SocketAddr};
 
+// HeaderMap inserts an owned name for a custom &str key. These names never
+// change, so let every forwarded request share their static backing bytes.
+const REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
+const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+const FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+const FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+
 // Keep a single formatted address per worker. Always compare the socket IP
 // first, including its address family. No client header is used as a source.
 fn client_ip(peer: IpAddr) -> anyhow::Result<HeaderValue> {
@@ -33,7 +40,8 @@ fn has_token(headers: &HeaderMap, name: HeaderName, needle: &str) -> bool {
 }
 
 pub(super) fn is_websocket(headers: &HeaderMap) -> bool {
-    has_token(headers, CONNECTION, "upgrade") && has_token(headers, UPGRADE, "websocket")
+    // Ordinary keep-alive requests rarely have Upgrade.
+    has_token(headers, UPGRADE, "websocket") && has_token(headers, CONNECTION, "upgrade")
 }
 
 /// Remove each connection-scoped field, including names from repeated Connection headers.
@@ -97,14 +105,14 @@ pub(super) fn prepare(
         headers.insert(TE, HeaderValue::from_static("trailers"));
     }
     let ip = client_ip(peer.ip())?;
-    headers.insert("x-real-ip", ip.clone());
-    headers.insert("x-forwarded-for", ip);
+    headers.insert(REAL_IP, ip.clone());
+    headers.insert(FORWARDED_FOR, ip);
     headers.insert(
-        "x-forwarded-proto",
+        FORWARDED_PROTO,
         HeaderValue::from_static(if secure { "https" } else { "http" }),
     );
     if let Some(host) = host {
-        headers.insert("x-forwarded-host", host);
+        headers.insert(FORWARDED_HOST, host);
     }
     Ok(())
 }

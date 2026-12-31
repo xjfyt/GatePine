@@ -186,3 +186,45 @@ async fn body_limit_error_survives_client_error_chain() {
     );
     task.abort();
 }
+
+#[test]
+fn forwarded_names_replace_all_untrusted_values_and_preserve_upgrade_rules() {
+    let mut fields = HeaderMap::new();
+    for name in [
+        "x-real-ip",
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+    ] {
+        fields.append(name, HeaderValue::from_static("first"));
+        fields.append(name, HeaderValue::from_static("second"));
+    }
+    fields.insert(
+        "connection",
+        HeaderValue::from_static("keep-alive, Upgrade"),
+    );
+    assert!(!headers::is_websocket(&fields));
+    fields.append("upgrade", HeaderValue::from_static("h2c"));
+    fields.append("upgrade", HeaderValue::from_static("WebSocket"));
+    assert!(headers::is_websocket(&fields));
+    headers::prepare(
+        &mut fields,
+        Some(HeaderValue::from_static("app.test:8080")),
+        "127.0.0.2:5600".parse().unwrap(),
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(headers::is_websocket(&fields));
+    for (name, expected) in [
+        ("x-real-ip", "127.0.0.2"),
+        ("x-forwarded-for", "127.0.0.2"),
+        ("x-forwarded-proto", "http"),
+        ("x-forwarded-host", "app.test:8080"),
+        ("connection", "upgrade"),
+        ("upgrade", "websocket"),
+    ] {
+        assert_eq!(fields.get_all(name).iter().count(), 1);
+        assert_eq!(fields[name], expected);
+    }
+}

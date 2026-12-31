@@ -19,7 +19,7 @@ use hyper_util::{
 };
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::BufReader,
     path::Path,
     sync::{Arc, Mutex, Once, Weak},
@@ -63,16 +63,33 @@ struct Key {
     websocket: bool,
 }
 
-/// The registry owns pools. This single-entry hint only holds weak references,
-/// never a connection, request buffer or an additional origin.
+/// Keep alternating weighted backends and canaries off the registry lock.
+/// Hints never own a socket, retain a downstream buffer or extend a pool's life.
+const HINTS: usize = 4;
 struct Recent {
     registry: Weak<Mutex<Registry>>,
     until: Instant,
     key: Key,
+    label: String,
     upstream: Weak<Upstream>,
 }
 thread_local! {
-    static RECENT: std::cell::RefCell<Option<Recent>> = const { std::cell::RefCell::new(None) };
+    static RECENT: std::cell::RefCell<VecDeque<Recent>> = const { std::cell::RefCell::new(VecDeque::new()) };
+}
+
+// Logs describe the configured endpoint, independent of TLS name, upstream
+// Host or protocol. This lookup never selects a connection or a destination.
+pub(super) fn record_target(endpoint: &Endpoint, target: &mut String) {
+    RECENT.with_borrow(|recent| {
+        if let Some(hint) = recent
+            .iter()
+            .find(|hint| hint.key.port == endpoint.port && hint.key.host == endpoint.host)
+        {
+            target.clone_from(&hint.label);
+        } else {
+            *target = address(&endpoint.host, endpoint.port);
+        }
+    });
 }
 
 pub(super) enum Upstream {
@@ -250,23 +267,24 @@ impl Client {
         // so its eviction order remains useful under mixed workloads.
         let reactor = tokio::runtime::Handle::current().id();
         let cached = RECENT.with_borrow(|recent| {
-            let hint = recent.as_ref()?;
-            let key = &hint.key;
-            if hint.registry.as_ptr() == Arc::as_ptr(&self.pools)
-                && key.reactor == reactor
-                && key.port == endpoint.port
-                && key.host == endpoint.host
-                && key.authority.as_ref() == authority
-                && key.server_name.as_deref() == server_name
-                && key.secure == secure
-                && key.h2c == h2c
-                && key.websocket == ws
-                && Instant::now() < hint.until
-            {
-                hint.upstream.upgrade()
-            } else {
-                None
-            }
+            recent.iter().find_map(|hint| {
+                let key = &hint.key;
+                if hint.registry.as_ptr() == Arc::as_ptr(&self.pools)
+                    && key.reactor == reactor
+                    && key.port == endpoint.port
+                    && key.host == endpoint.host
+                    && key.authority.as_ref() == authority
+                    && key.server_name.as_deref() == server_name
+                    && key.secure == secure
+                    && key.h2c == h2c
+                    && key.websocket == ws
+                    && Instant::now() < hint.until
+                {
+                    hint.upstream.upgrade()
+                } else {
+                    None
+                }
+            })
         });
         if let Some(client) = cached {
             return Ok(client);
@@ -282,25 +300,18 @@ impl Client {
             h2c,
             websocket: ws,
         };
+        // Copy the authority before putting it in any long-lived data structure.
+        if let Some(h) = &mut key.authority {
+            *h = HeaderValue::from_bytes(h.as_bytes())?;
+        }
         let mut pools = self.pools.lock().unwrap_or_else(|err| err.into_inner());
+        let now = Instant::now();
         if let Some((used, client)) = pools.get_mut(&key) {
-            *used = Instant::now();
+            *used = now;
             let client = client.clone();
             drop(pools);
-            if let Some(h) = &mut key.authority {
-                *h = HeaderValue::from_bytes(h.as_bytes())?;
-            }
-            RECENT.set(Some(Recent {
-                registry: Arc::downgrade(&self.pools),
-                until: Instant::now() + Duration::from_secs(1),
-                key,
-                upstream: Arc::downgrade(&client),
-            }));
+            self.remember(key, &client, now);
             return Ok(client);
-        }
-        // Do not pin an inbound request buffer in the pool through HeaderValue.
-        if let Some(header) = &mut key.authority {
-            *header = HeaderValue::from_bytes(header.as_bytes())?;
         }
         let pool = Arc::new(self.build(&key)?);
         if pools.len() >= MAX_POOLS
@@ -308,8 +319,33 @@ impl Client {
         {
             pools.retain(|_, (seen, _)| *seen != oldest);
         }
-        pools.insert(key, (Instant::now(), pool.clone()));
+        pools.insert(key.clone(), (now, pool.clone()));
+        drop(pools);
+        self.remember(key, &pool, now);
         Ok(pool)
+    }
+
+    fn remember(&self, key: Key, upstream: &Arc<Upstream>, now: Instant) {
+        if key.authority.as_ref().is_some_and(|h| h.len() > 260) {
+            return;
+        }
+        RECENT.with_borrow_mut(|recent| {
+            // Expiry is insertion ordered. A refresh must not leave duplicates
+            // that crowd the other origins out of the worker's small cache.
+            while recent.back().is_some_and(|item| item.until <= now) {
+                recent.pop_back();
+            }
+            if recent.len() == HINTS {
+                recent.pop_back();
+            }
+            recent.push_front(Recent {
+                registry: Arc::downgrade(&self.pools),
+                until: now + Duration::from_secs(1),
+                label: address(&key.host, key.port),
+                key,
+                upstream: Arc::downgrade(upstream),
+            });
+        });
     }
 
     fn build(&self, key: &Key) -> Result<Upstream> {
@@ -379,5 +415,60 @@ impl Client {
             .retry_canceled_requests(false)
             .build(Dial { target, connector });
         Ok(Upstream::Other(Box::new(Negotiated { client, uri })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn alternating_backends_cache_only_bounded_weak_hints_and_physical_labels() {
+        let client = Client::new().unwrap();
+        let service = Service {
+            protocol: "http".into(),
+            preserve_host: true,
+            ..Default::default()
+        };
+        let host = HeaderValue::from_static("public.test:8443");
+        let node = |port| Endpoint {
+            host: if port == 1 { "::1" } else { "origin.test" }.into(),
+            port,
+            ..Default::default()
+        };
+        let get = |client: &Client, port| {
+            client
+                .upstream(&service, &node(port), Some(&host), false)
+                .unwrap()
+        };
+        let a = get(&client, 1);
+        let b = get(&client, 2);
+        let mut label = String::new();
+        for (port, expected, origin) in [
+            (1, "[::1]:1", &a),
+            (2, "origin.test:2", &b),
+            (1, "[::1]:1", &a),
+        ] {
+            record_target(&node(port), &mut label);
+            assert_eq!(label, expected);
+            assert!(Arc::ptr_eq(origin, &get(&client, port)));
+        }
+        // A second registry on the same worker must create its own pool.
+        let other = Client::new().unwrap();
+        assert!(!Arc::ptr_eq(&a, &get(&other, 1)));
+        for port in 3..12 {
+            get(&client, port);
+        }
+        RECENT.with_borrow(|hints| {
+            assert_eq!(hints.len(), HINTS);
+            assert_eq!(hints.front().unwrap().key.port, 11);
+            assert!(!hints.iter().any(|h| h.key.port == 1));
+        });
+        // A miss must produce exactly the same label.
+        record_target(&node(1), &mut label);
+        assert_eq!(label, "[::1]:1");
+        let weak = Arc::downgrade(&get(&client, 11));
+        drop(client);
+        assert!(weak.upgrade().is_none());
     }
 }
