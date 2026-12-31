@@ -53,6 +53,10 @@ pub struct Listener {
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Service {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub health_host: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub attempt_timeout_ms: u64,
     #[serde(skip_serializing_if = "is_zero")]
     pub max_in_flight: u32,
     #[serde(skip_serializing_if = "is_zero")]

@@ -9,6 +9,7 @@ use crate::{
     model::{Config, Endpoint, Service},
     runtime::Runtime,
 };
+pub(crate) use dns::AddressLease;
 pub use dns::Resolver;
 use futures_util::{StreamExt, stream};
 pub(crate) use limits::Flight;
@@ -149,6 +150,7 @@ impl Group {
             && self.spec.protocol == service.protocol
             && self.spec.endpoints == service.endpoints
             && self.spec.health_path == service.health_path
+            && self.spec.health_host == service.health_host
             && self.spec.server_name == service.server_name
             && self.spec.preserve_host == service.preserve_host
             && self.spec.timeout_ms == service.timeout_ms

@@ -55,6 +55,24 @@ fn valid_note(note: &str) -> bool {
         && !note.contains(['\u{2028}', '\u{2029}'])
 }
 
+fn valid_health_host(value: &str) -> bool {
+    // Authority also accepts userinfo and empty ports. For probes we accept
+    // only a host, optionally followed by an explicit non-zero TCP port.
+    if value.len() > 259 || value.contains('@') {
+        return false;
+    }
+    let Ok(authority) = value.parse::<http::uri::Authority>() else {
+        return false;
+    };
+    let host = authority.host();
+    let valid = if host.starts_with('[') {
+        host.ends_with(']') && bare(host).parse::<std::net::Ipv6Addr>().is_ok()
+    } else {
+        hostname(host, true)
+    };
+    valid && (host.len() == value.len() || authority.port_u16().is_some_and(|port| port > 0))
+}
+
 fn check_service(service: &Service) -> Result<()> {
     let id = &service.id;
     ensure!(
@@ -87,6 +105,22 @@ fn check_service(service: &Service) -> Result<()> {
         _ => bail!("服务 {id} 协议无效"),
     };
     ensure!(valid, "服务 {id} 探活配置与协议不兼容或路径无效");
+    ensure!(
+        service.health_host.is_empty()
+            || (!health.is_empty()
+                && matches!(service.protocol.as_str(), "http" | "https" | "h2c")
+                && valid_health_host(&service.health_host)),
+        "服务 {id} 的 healthHost 需同时设置 HTTP 探活路径，主机名或 IP 可附带有效端口"
+    );
+    let budget = if service.timeout_ms == 0 {
+        30_000
+    } else {
+        service.timeout_ms
+    };
+    ensure!(
+        service.attempt_timeout_ms <= budget,
+        "服务 {id} 的单次尝试时限不能大于总时限 {budget} 毫秒"
+    );
     ensure!(
         service.server_name.is_empty()
             || (service.protocol == "https" && hostname(&service.server_name, false)),
@@ -465,4 +499,58 @@ pub fn validate(config: &Config) -> Result<()> {
         peers.push(r);
     }
     crate::ai::validate(config)
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn virtual_host_and_per_attempt_deadlines_are_checked_at_publication() {
+        let mut service = Service {
+            id: "app".into(),
+            protocol: "https".into(),
+            health_path: "/health".into(),
+            endpoints: vec![crate::model::Endpoint {
+                host: "app".into(),
+                port: 443,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for value in [
+            "",
+            "app_web",
+            "internal.test:8080",
+            "127.0.0.1",
+            "[2001:db8::5]:443",
+        ] {
+            service.health_host = value.into();
+            check_service(&service).unwrap();
+        }
+        for value in [
+            "user@host",
+            "bad host",
+            "host:",
+            "h:0",
+            "x:abc",
+            "x:65536",
+            "https://a",
+            "::1",
+            "[bad]",
+            "app/health",
+            "x\r\n",
+        ] {
+            service.health_host = value.into();
+            assert!(check_service(&service).is_err(), "{value:?}");
+        }
+        service.health_host = "app".into();
+        service.health_path.clear();
+        assert!(check_service(&service).is_err());
+        service.health_host.clear();
+        service.attempt_timeout_ms = 30_001;
+        assert!(check_service(&service).is_err());
+        service.timeout_ms = 30_001;
+        check_service(&service).unwrap();
+    }
 }

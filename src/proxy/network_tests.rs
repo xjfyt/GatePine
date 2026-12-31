@@ -282,24 +282,28 @@ async fn h2c_forwards_grpc_status_trailers() {
     .expect("H2C exchange stalled");
 }
 
+fn h2_origin_tls(hostname: &str) -> (Client, tokio_rustls::TlsAcceptor) {
+    let pair = rcgen::generate_simple_self_signed(vec![hostname.into()]).unwrap();
+    let anchor = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(anchor.path(), pair.cert.pem()).unwrap();
+    let client = Client::with_roots(Default::default(), Some(anchor.path())).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der());
+    let mut config = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![pair.cert.der().clone()], key.into())
+        .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    (client, tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+}
+
 #[tokio::test]
 async fn tls_dials_endpoint_with_configured_sni_and_negotiates_h2() {
     timeout(BUDGET, async {
         let (origin, endpoint) = listen().await;
         let hostname = "grpc.internal.example";
-        let pair = rcgen::generate_simple_self_signed(vec![hostname.into()]).unwrap();
-        let anchor = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(anchor.path(), pair.cert.pem()).unwrap();
-        let client = Client::with_roots(Default::default(), Some(anchor.path())).unwrap();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der());
-        let mut config = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![pair.cert.der().clone()], key.into())
-            .unwrap();
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        let accept = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let (client, accept) = h2_origin_tls(hostname);
         tokio::spawn(async move {
             let (stream, _) = origin.accept().await.unwrap();
             let tls = accept.accept(stream).await.unwrap();
@@ -317,6 +321,214 @@ async fn tls_dials_endpoint_with_configured_sni_and_negotiates_h2() {
     })
     .await
     .expect("TLS + H2 exchange stalled");
+}
+
+#[tokio::test]
+async fn health_host_selects_the_http_site_without_changing_business_traffic() {
+    timeout(BUDGET, async {
+        let (origin, endpoint) = listen().await;
+        let default_host = origin.local_addr().unwrap().to_string();
+        let app = axum::Router::new().fallback(|req: Request| async move {
+            let host = req.headers()[HOST].to_str().unwrap();
+            match (req.uri().path(), host) {
+                ("/ready", "status.example:8443") => StatusCode::OK.into_response(),
+                ("/ready", _) => StatusCode::NOT_FOUND.into_response(),
+                _ => host.to_owned().into_response(),
+            }
+        });
+        let task = tokio::spawn(async move { axum::serve(origin, app).await.unwrap() });
+        let client = Client::new().unwrap();
+        let mut spec = service("http");
+        spec.health_path = "/ready".into();
+        for preserve in [false, true] {
+            spec.preserve_host = preserve;
+            spec.health_host.clear();
+            assert!(!client.probe(&spec, &endpoint).await);
+            spec.health_host = "status.example:8443".into();
+            assert!(client.probe(&spec, &endpoint).await);
+            let request = Request::get("/orders")
+                .header(HOST, "shop.example")
+                .body(Body::empty())
+                .unwrap();
+            let reply = exchange(
+                &client,
+                &CancellationToken::new(),
+                &spec,
+                &endpoint,
+                request,
+                "127.0.0.1:5000".parse().unwrap(),
+                false,
+                &mut None,
+            )
+            .await
+            .unwrap();
+            let want = if preserve {
+                "shop.example"
+            } else {
+                &default_host
+            };
+            assert_eq!(reply.into_body().collect().await.unwrap().to_bytes(), want);
+            spec.health_host = "other.example".into();
+            assert!(!client.probe(&spec, &endpoint).await);
+        }
+        task.abort();
+    })
+    .await
+    .expect("virtual host probe stalled");
+}
+
+#[tokio::test]
+async fn health_host_controls_h2_authority_but_never_tls_sni_or_the_dial_address() {
+    timeout(BUDGET, async {
+        for protocol in ["https", "h2c"] {
+            let (origin, endpoint) = listen().await;
+            let identity = "origin.internal.example";
+            let (client, accept) = h2_origin_tls(identity);
+            let peer = tokio::spawn(async move {
+                let (stream, _) = origin.accept().await.unwrap();
+                let responder = service_fn(|req: Request<Incoming>| async move {
+                    assert_eq!(
+                        req.uri().authority().unwrap().as_str(),
+                        "status.example:9443"
+                    );
+                    assert_eq!(req.uri().path(), "/ready");
+                    Ok::<_, Infallible>(StatusCode::NO_CONTENT.into_response())
+                });
+                let h2 = http2::Builder::new(TokioExecutor::new());
+                if protocol == "https" {
+                    let tls = accept.accept(stream).await.unwrap();
+                    assert_eq!(tls.get_ref().1.server_name(), Some(identity));
+                    h2.serve_connection(TokioIo::new(tls), responder)
+                        .await
+                        .unwrap();
+                } else {
+                    h2.serve_connection(TokioIo::new(stream), responder)
+                        .await
+                        .unwrap();
+                }
+            });
+            let mut spec = service(protocol);
+            if protocol == "https" {
+                spec.server_name = identity.into();
+            }
+            spec.health_path = "/ready".into();
+            spec.health_host = "status.example:9443".into();
+            assert!(client.probe(&spec, &endpoint).await);
+            drop(client);
+            peer.await.unwrap();
+        }
+    })
+    .await
+    .expect("HTTP/2 authority probe stalled");
+}
+
+fn dns_origin(
+    listener: TcpListener,
+    label: &'static str,
+    h2c: bool,
+    release: Arc<tokio::sync::Notify>,
+) -> tokio::task::JoinHandle<()> {
+    use futures_util::{StreamExt, stream};
+    tokio::spawn(async move {
+        let mut peers = tokio::task::JoinSet::new();
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let release = release.clone();
+            peers.spawn(async move {
+                let handler = service_fn(move |req: Request<Incoming>| {
+                    let release = release.clone();
+                    async move {
+                        let body = if req.uri().path() == "/hold" {
+                            let start =
+                                stream::iter([Ok::<_, Infallible>(Bytes::from("started:"))]);
+                            let tail = stream::once(async move {
+                                release.notified().await;
+                                Ok::<_, Infallible>(Bytes::from(label))
+                            });
+                            Body::from_stream(start.chain(tail))
+                        } else {
+                            Body::from(label)
+                        };
+                        Ok::<_, Infallible>(Response::new(body))
+                    }
+                });
+                let io = TokioIo::new(stream);
+                if h2c {
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(io, handler)
+                        .await;
+                } else {
+                    let _ = http1::Builder::new().serve_connection(io, handler).await;
+                }
+            });
+        }
+    })
+}
+
+async fn dns_cutover(protocol: &str) {
+    let (a, mut endpoint) = listen().await;
+    // Linux usually has the full loopback /8. macOS may only have .1 and ::1.
+    let b = match TcpListener::bind(("127.0.0.2", endpoint.port)).await {
+        Ok(listener) => listener,
+        Err(_) => TcpListener::bind(("::1", endpoint.port)).await.unwrap(),
+    };
+    let ip_a = a.local_addr().unwrap().ip();
+    let ip_b = b.local_addr().unwrap().ip();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let h2c = protocol == "h2c";
+    let origin_a = dns_origin(a, "A", h2c, release.clone());
+    let origin_b = dns_origin(b, "B", h2c, release.clone());
+    let resolver = crate::pool::Resolver::default();
+    endpoint.host = "origin.test".into();
+    resolver.set_answers(&endpoint.host, &[ip_a]).await;
+    let client = Client::with_roots(resolver.clone(), None).unwrap();
+    let spec = service(protocol);
+    let get = async |path: &str| {
+        let req = Request::get(path).body(Body::empty()).unwrap();
+        exchange(
+            &client,
+            &CancellationToken::new(),
+            &spec,
+            &endpoint,
+            req,
+            "127.0.0.1:5000".parse().unwrap(),
+            false,
+            &mut None,
+        )
+        .await
+        .unwrap()
+        .into_body()
+    };
+    let held = get("/hold").await;
+    // A is still serving requests. Leave a reusable connection in its pool
+    // and hold a strong reference so a stale weak hint would still upgrade.
+    assert_eq!(get("/").await.collect().await.unwrap().to_bytes(), "A");
+    let old = client
+        .upstream(&spec, &endpoint, None, false)
+        .await
+        .unwrap();
+    resolver.set_answers(&endpoint.host, &[ip_b]).await;
+    assert_eq!(get("/").await.collect().await.unwrap().to_bytes(), "B");
+    drop(old);
+    release.notify_one();
+    assert_eq!(held.collect().await.unwrap().to_bytes(), "started:A");
+    assert_eq!(get("/").await.collect().await.unwrap().to_bytes(), "B");
+    let stats = client.pool_stats();
+    assert_eq!(stats["registered"], 1);
+    assert_eq!(stats["created"], 1);
+    assert_eq!(stats["evicted"], 0);
+    origin_a.abort();
+    origin_b.abort();
+}
+
+#[tokio::test]
+async fn dns_switches_http1_away_from_an_idle_socket_and_drains_old_downloads() {
+    timeout(BUDGET, dns_cutover("http")).await.unwrap();
+}
+
+#[tokio::test]
+async fn dns_switches_new_h2_streams_while_an_old_stream_remains_active() {
+    timeout(BUDGET, dns_cutover("h2c")).await.unwrap();
 }
 
 #[tokio::test]
@@ -451,6 +663,7 @@ async fn stale_idle_origin_is_discarded_before_a_write() {
         let client = Client::new().unwrap();
         let upstream = client
             .upstream(&service("http"), &endpoint, None, false)
+            .await
             .unwrap();
         let first = Request::get("/first").body(Body::empty()).unwrap();
         let reply = upstream.request(first).await.unwrap();

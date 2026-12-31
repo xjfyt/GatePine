@@ -7,11 +7,11 @@ use std::{
     io,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore};
 
 const MAX_HOSTS: usize = 2048;
 const MAX_IPS: usize = 32;
@@ -59,9 +59,30 @@ impl Hosts {
 #[derive(Default)]
 struct Entry {
     ips: Vec<IpAddr>,
+    // Only this entry owns the generation. A replacement or cache eviction
+    // invalidates worker hints without walking the registry or closing streams.
+    generation: Arc<()>,
     valid_until: Option<Instant>,
     refresh_at: Option<Instant>,
     offset: usize,
+}
+
+/// A pool may accept new work up to the next DNS check. This ticket neither
+/// holds the address list nor extends the lifetime of a cache entry.
+#[derive(Clone)]
+pub(crate) struct AddressLease {
+    generation: Weak<()>,
+    check_at: Instant,
+}
+
+impl AddressLease {
+    pub(crate) fn usable(&self, now: Instant) -> bool {
+        now < self.check_at && self.generation.strong_count() != 0
+    }
+
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        self.generation.ptr_eq(&other.generation)
+    }
 }
 
 impl Entry {
@@ -69,19 +90,35 @@ impl Entry {
         if ips.is_empty() {
             self.refresh_at = Some(now + RETRY);
         } else {
+            // Keep a healthy pool through answer reordering and expansion.
+            // Retire it if it could still contain an obsolete destination.
+            if self.valid_until.is_some_and(|until| now >= until)
+                || self.ips.iter().any(|ip| !ips.contains(ip))
+            {
+                self.generation = Arc::default();
+            }
             self.ips = ips;
             self.valid_until = Some(now + MAX_AGE);
             self.refresh_at = Some(now + TTL);
         }
     }
 
+    fn deadline(&self, now: Instant) -> io::Result<Instant> {
+        self.valid_until
+            .filter(|&until| now < until && !self.ips.is_empty())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "没有可用的上游地址"))
+    }
+
+    fn lease(&self, now: Instant) -> io::Result<AddressLease> {
+        let deadline = self.deadline(now)?;
+        Ok(AddressLease {
+            generation: Arc::downgrade(&self.generation),
+            check_at: self.refresh_at.unwrap_or(deadline).min(deadline),
+        })
+    }
+
     fn answers(&mut self, port: u16, now: Instant) -> io::Result<Vec<SocketAddr>> {
-        if self.ips.is_empty() || self.valid_until.is_none_or(|t| t <= now) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "没有可用的上游地址",
-            ));
-        }
+        self.deadline(now)?;
         let mut addrs: Vec<_> = self
             .ips
             .iter()
@@ -95,17 +132,37 @@ impl Entry {
 }
 
 impl Resolver {
+    /// Check a pooled transport before reuse, without advancing address
+    /// rotation. Only an actual dial consumes a turn.
+    pub(crate) async fn lease(&self, host: &str) -> io::Result<Option<AddressLease>> {
+        let host = host.trim_matches(['[', ']']);
+        if host.parse::<IpAddr>().is_ok() {
+            return Ok(None);
+        }
+        self.resolved(host).await.lease(Instant::now()).map(Some)
+    }
+
     pub(super) async fn lookup(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         let host = host.trim_matches(['[', ']']);
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![SocketAddr::new(ip, port)]);
         }
+        self.resolved(host).await.answers(port, Instant::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_answers(&self, host: &str, ips: &[IpAddr]) {
+        let slot = self.hosts.lock().unwrap().slot(host);
+        slot.lock().await.refresh(ips.to_vec(), Instant::now());
+    }
+
+    async fn resolved(&self, host: &str) -> OwnedMutexGuard<Entry> {
         let slot = self
             .hosts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .slot(host);
-        let mut entry = slot.lock().await;
+        let mut entry = slot.lock_owned().await;
         if entry.refresh_at.is_none_or(|t| t <= Instant::now()) {
             let lookup = async {
                 // getaddrinfo cannot be interrupted. Keep the permit on the
@@ -137,7 +194,7 @@ impl Resolver {
                 .unwrap_or_default();
             entry.refresh(ips, Instant::now());
         }
-        entry.answers(port, Instant::now())
+        entry
     }
 }
 
@@ -158,6 +215,69 @@ impl tower::Service<Name> for Resolver {
 mod tests {
     use super::*;
     use tower::Service;
+
+    #[test]
+    fn lease_follows_freshness_and_grace_without_extending_either() {
+        let mut e = Entry::default();
+        let now = Instant::now();
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        e.refresh(vec![a], now);
+        let fresh = e.lease(now).unwrap();
+        assert!(fresh.usable(now));
+        assert!(!fresh.usable(now + TTL));
+        e.refresh(Vec::new(), now + TTL);
+        let stale = e.lease(now + TTL).unwrap();
+        assert!(fresh.same_generation(&stale));
+        assert!(stale.usable(now + TTL));
+        assert!(!stale.usable(now + TTL + RETRY));
+        let last = now + MAX_AGE - Duration::from_millis(50);
+        e.refresh(Vec::new(), last);
+        let lease = e.lease(last).unwrap();
+        assert!(lease.usable(last));
+        assert!(!lease.usable(now + MAX_AGE));
+        assert!(e.lease(now + MAX_AGE).is_err());
+        e.refresh(vec![a], now + MAX_AGE + RETRY);
+        assert!(!lease.same_generation(&e.lease(now + MAX_AGE + RETRY).unwrap()));
+    }
+
+    #[test]
+    fn removing_an_address_invalidates_all_prior_hints_even_before_their_deadline() {
+        let mut e = Entry::default();
+        let now = Instant::now();
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let b: IpAddr = "192.0.2.2".parse().unwrap();
+        e.refresh(vec![a], now);
+        let a_only = e.lease(now).unwrap();
+        e.refresh(vec![a, b], now);
+        let expanded = e.lease(now).unwrap();
+        assert!(a_only.same_generation(&expanded));
+        e.refresh(vec![b, a], now);
+        assert!(expanded.same_generation(&e.lease(now).unwrap()));
+        e.refresh(vec![b], now);
+        assert!(!a_only.usable(now));
+        assert!(!expanded.usable(now));
+        let current = e.lease(now).unwrap();
+        assert!(current.usable(now));
+        drop(e);
+        assert!(!current.usable(now));
+    }
+
+    #[tokio::test]
+    async fn leases_do_not_rotate_answers_or_cache_literal_addresses() {
+        let resolver = Resolver::default();
+        for literal in ["127.0.0.1", "::1", "[::1]"] {
+            assert!(resolver.lease(literal).await.unwrap().is_none());
+        }
+        assert!(resolver.hosts.lock().unwrap().entries.is_empty());
+        let host = "origin.test";
+        let a = "192.0.2.1".parse().unwrap();
+        let b = "192.0.2.2".parse().unwrap();
+        resolver.set_answers(host, &[a, b]).await;
+        for expected in [a, b, a] {
+            assert!(resolver.lease(host).await.unwrap().is_some());
+            assert_eq!(resolver.lookup(host, 80).await.unwrap()[0].ip(), expected);
+        }
+    }
 
     #[test]
     fn stale_grace_never_extends_validity_and_rotation_preserves_ports() {

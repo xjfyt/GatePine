@@ -85,7 +85,9 @@ async fn exchange(
             .map(|v| HeaderValue::from_str(v.as_str()))
             .transpose()?,
     };
-    let upstream = client.upstream(service, endpoint, host.as_ref(), ws)?;
+    let upstream = client
+        .upstream(service, endpoint, host.as_ref(), ws)
+        .await?;
     if req.method() != Method::POST || req.extensions().get::<OriginOnly>().is_none() {
         headers::prepare(req.headers_mut(), host, peer, secure, ws)?;
         // Apply after hop-by-hop filtering, including Connection nominations.
