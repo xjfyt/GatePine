@@ -144,6 +144,32 @@ class DiscoveryTests(unittest.TestCase):
             with self.assertRaises(d.Problem):
                 build(cfg, [row()], [SYNC], NETS)
 
+    def test_sync_excludes_aggregate_permissions_and_sources_even_at_approval(self):
+        original, _ = build(base(), [row(), row("172.30.0.14", "news", "news.example.org")])
+        blog, news = original["services"]
+        news["aggregatePaths"] = ["/today", "/week"]
+        blog["aggregatePaths"] = ["/summary"]
+        for rows in ([row()], [row("172.30.0.20")]):
+            with self.assertRaisesRegex(d.Problem, "聚合路径"):
+                build(original, rows, [SYNC], NETS)
+
+        # Also reject a source reference independently of the permission list.
+        blog["aggregatePaths"] = []
+        sources = [{"name": "today", "serviceId": news["id"], "path": "/today"},
+                   {"name": "blog", "serviceId": blog["id"], "path": "/summary", "required": False}]
+        original["routes"].append({"id": "summary", "listenerId": "web", "action": "aggregate",
+                                   "host": "news.example.org", "aggregate": {"sources": sources}})
+        for rows in ([row()], [row("172.30.0.20")]):
+            with self.assertRaisesRegex(d.Problem, "聚合源"):
+                build(original, rows, [SYNC], NETS)
+
+        # A different service's aggregate must not block the approved group.
+        sources[1].update(name="week", serviceId=news["id"], path="/week")
+        refreshed, changes = build(original, [row("172.30.0.20")], [SYNC], NETS)
+        self.assertEqual([entry["serviceId"] for entry in changes], [blog["id"]])
+        self.assertEqual(refreshed["services"][1], news)
+        self.assertEqual(refreshed["routes"], original["routes"])
+
     def test_offline_cli_exclusive_output_and_no_secrets(self):
         with tempfile.TemporaryDirectory() as folder:
             origin, source, draft = [Path(folder) / name for name in ("config", "containers", "draft")]

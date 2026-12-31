@@ -221,6 +221,9 @@ def service_uses(cfg):
     for route in cfg["routes"]:
         if route.get("canaryServiceId"):
             shared.add(route["canaryServiceId"])
+        aggregate = route.get("aggregate")
+        if aggregate is not None:
+            shared.update(source["serviceId"] for source in aggregate["sources"])
         if route.get("serviceId"):
             linked.setdefault(route["serviceId"], []).append(route)
     return linked, shared
@@ -231,7 +234,8 @@ def sync_targets(uses, service, listener, host, number, nets):
     require(service and service["protocol"] == "http", "同步仅支持已有的 HTTP 服务")
     ident = service["id"]
     linked, shared = uses
-    require(ident in linked and ident not in shared, "服务未绑定指定站点或被灰度、AI 部署引用")
+    require(service.get("aggregatePaths", []) == [], "服务已有聚合路径授权，须手工更新节点")
+    require(ident in linked and ident not in shared, "服务未绑定指定站点或被灰度、AI 部署、聚合源引用")
     for route in linked[ident]:
         require(route.get("listenerId") == listener and route.get("action") == "proxy"
                 and not route.get("canaryServiceId") and route["host"].lower() == host,
