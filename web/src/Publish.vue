@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
   ChevronLeft, ChevronRight, CircleAlert, CircleCheck, Download, FileJson, FileUp,
   GitPullRequest, ListFilter, LoaderCircle, Minus, Pencil, Plus, Send, TriangleAlert, Undo2, X,
 } from 'lucide-vue-next'
 import type { Config, Context, Preview, Revision } from './types'
 import { ApiError } from './client'
+import ComparePanel from './components/simulation/ComparePanel.vue'
+import { clearSamples } from './components/simulation/session'
 import OperationNotice from './components/ops/OperationNotice.vue'
 import { checkOperation, reasonLength, submitOperation, type Verification } from './components/ops/Operation'
 
@@ -22,6 +24,20 @@ const verification = shallowRef<Verification>()
 const conflict = ref(false)
 const raw = ref('')
 const proposal = shallowRef<{config:Config;baseRevision:number}>()
+const comparison = ref<InstanceType<typeof ComparePanel>>()
+const stale = ref(false)
+
+// Publish is mounted for the entire signed-in shell. Samples may follow
+// page navigation, but never a login, account switch or permission change.
+onBeforeUnmount(()=>clearSamples(props.ctx))
+watch(()=>[props.ctx.username,props.ctx.draftOwnerId,props.ctx.role],()=>clearSamples(props.ctx),{flush:'sync'})
+watch(()=>proposal.value && [props.ctx.revision,props.ctx.config],(next,last)=>{
+  if (next && last) stale.value = true
+},{deep:true})
+function revisionConflict(message:string) {
+  conflict.value = true
+  error.value = message
+}
 
 const query = ref('')
 const page = ref(1)
@@ -97,7 +113,7 @@ watch([query,filter,page], () => list.value?.scrollTo(0,0))
 const header = computed(() => ({
   preview: {icon:GitPullRequest, title:'预览发布', hint:'核对变更范围，填写发布说明后切换配置。'},
   discard: {icon:Undo2, title:'放弃草案', hint:'重新加载网关当前生效的配置。'},
-  file: {icon:FileJson, title:'配置文件', hint:'导出本地备份，或从 JSON 文件恢复草案。'},
+  file: {icon:FileJson, title:'配置文件', hint:'导出当前配置，或从 JSON 文件恢复草案。'},
 })[phase.value])
 function formatJson() {
   try {
@@ -131,7 +147,7 @@ async function show(mode:typeof phase.value) {
   query.value = ''
   page.value = 1
   result.value = undefined
-  conflict.value = false
+  conflict.value = stale.value = false
   const {config,revision} = props.ctx
   if (mode === 'preview') proposal.value = {config:JSON.parse(JSON.stringify(config)),baseRevision:revision}
   if (mode === 'file') raw.value = JSON.stringify(config,null,2)
@@ -159,7 +175,7 @@ function save() {
   setTimeout(() => URL.revokeObjectURL(url),500)
 }
 async function act(mode:'preview'|'publish'|'discard'|'file') {
-  if (busy.value) return
+  if (busy.value || (mode==='publish' && !verification.value && (stale.value || comparison.value?.busy))) return
   busy.value = true
   error.value = ''
   try {
@@ -225,7 +241,7 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
             <span>基于配置 <b class="mono">v{{ proposal?.baseRevision }}</b></span>
             <div role="status">
               <span v-if="verification">待核对</span>
-              <span v-else-if="result && !conflict" class="pass"><CircleCheck :size="15"/>预检通过</span>
+              <span v-else-if="result && !conflict && !stale" class="pass"><CircleCheck :size="15"/>预检通过</span>
               <span v-else-if="busy"><LoaderCircle :size="15" class="gp-spin"/>正在预检配置…</span>
             </div>
           </div>
@@ -277,13 +293,16 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
               </p>
               <p v-for="(warning,i) in result.warnings" :key="i"><TriangleAlert :size="15"/>{{ warning }}</p>
             </div>
+            <p v-if="stale && !verification" role="alert" class="failure">当前草案已变更，请关闭窗口后重新预览。</p>
+            <ComparePanel v-else-if="proposal && !verification && !conflict" ref="comparison" :ctx="ctx"
+              :proposal="proposal" :disabled="busy" @conflict="revisionConflict"/>
             <div>
               <div class="reason">
                 <label for="gp-reason">发布说明</label>
                 <small :class="length>300 ? 'over' : 'muted'">{{ length }} / 300</small>
               </div>
               <textarea id="gp-reason" v-model="reason" rows="2" required :aria-invalid="length>300"
-                :disabled="busy || conflict || !!verification" placeholder="记录改动原因，方便日后追溯"/>
+                :disabled="busy || conflict || stale || !!verification" placeholder="记录改动原因，方便日后追溯"/>
               <p v-if="length>300" class="over" role="alert">发布说明最多 300 字，请精简后再发布。</p>
             </div>
             <OperationNotice v-if="verification" :check="verification"/>
@@ -305,7 +324,7 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
           </div>
           <div class="muted notes">
             <p v-if="ctx.role!=='viewer'">选择文件或粘贴完整 JSON。校验通过后将替换当前草案，发布后生效。</p>
-            <p>配置包含策略和请求头，请妥善保管。证书与站点文件需单独备份。</p>
+            <p>仅配置，不含账号、证书与私钥、站点文件、环境密钥和插件状态。完整迁移请按恢复预检操作。</p>
           </div>
         </template>
         <p v-if="phase==='discard'">所有未发布的修改都会丢失，且无法撤销。需要保留副本时，请先取消并导出草案。</p>
@@ -319,7 +338,7 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
         <button v-if="phase==='preview' && verification" class="btn primary" :disabled="busy">
           <LoaderCircle v-if="busy" :size="15" class="gp-spin"/>重新核对
         </button>
-        <button v-else-if="phase==='preview'" class="btn primary" :disabled="busy||!result||conflict||!length||length>300">
+        <button v-else-if="phase==='preview'" class="btn primary" :disabled="busy||comparison?.busy||!result||conflict||stale||!length||length>300">
           <LoaderCircle v-if="busy&&result" :size="15" class="gp-spin"/><Send v-else :size="15"/>确认发布
         </button>
         <button v-if="phase==='discard'" class="btn danger" :disabled="busy">确认放弃</button>
