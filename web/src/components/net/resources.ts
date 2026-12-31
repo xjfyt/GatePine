@@ -26,6 +26,53 @@ export function collectSites(config: Config): Site[] {
   return [...byHost.values()]
 }
 
+// Copying is deliberately narrower than authoring a new site. An exact name
+// on the same listener cannot turn a private preview into a catch-all route.
+export function planSiteCopy(config: Config, source: Site, input: string) {
+  const host = input.trim().toLowerCase().replace(/\.$/, '')
+  if (!validSite(host) || host.includes('*') || host.includes(':') || /^[\d.]+$/.test(host))
+    throw new Error('请填写具体主机名，如 preview.example.com，不含协议、端口、路径、IP 或通配符。')
+  const listener = config.listeners.find(l => l.id === source.listener.id)
+  if (!listener || listener.protocol !== source.listener.protocol || !['http', 'https'].includes(listener.protocol))
+    throw new Error('入口已变更，请重新选择站点。')
+  const current: Route[] = []
+  const occupied = new Set<string>()
+  const overlaps = new Set<string>()
+  const dot = host.indexOf('.')
+  for (const route of config.routes) {
+    occupied.add(route.id)
+    if (route.listenerId !== listener.id) continue
+    const name = route.host.toLowerCase().replace(/\.$/, '') || '*'
+    if (name === host) throw new Error('该域名已绑定本入口，请到原站点管理路由。')
+    if (name === source.host) current.push(route)
+    if (name === '*' || (dot > 0 && name === '*' + host.slice(dot))) overlaps.add(name)
+  }
+  if (!current.length || current.length !== source.routes.length ||
+      current.some((route,i) => route.id !== source.routes[i].id))
+    throw new Error('源站点路由已变更，请重新选择站点。')
+  if (config.routes.length + current.length > 32768) throw new Error('复制后路由数量将超过 32768 条。')
+  let cursor = 0
+  const ids = current.map(() => {
+    let candidate: string
+    do { candidate = host.slice(0, 48) + '-r' + (++cursor) } while (occupied.has(candidate))
+    return candidate
+  })
+  return { host, current, ids, overlaps: [...overlaps] }
+}
+
+// Route conditions and policy ordering must remain independent of later
+// edits. Do not clone linked services, policy credentials or AI deployments.
+export function copySiteDraft(config: Config, source: Site, input: string, confirmed: boolean): Config {
+  if (!confirmed) throw new Error('请先确认共享资源与证书提示。')
+  const { host, current, ids } = planSiteCopy(config, source, input)
+  const routes: Route[] = JSON.parse(JSON.stringify(current))
+  for (const [i, route] of routes.entries()) {
+    route.id = ids[i]
+    route.host = host
+  }
+  return { ...config, routes: [...config.routes, ...routes] }
+}
+
 export function describeTarget(route: Route) {
   if (route.action === 'ai') return 'AI 网关'
   if (route.action === 'static') return route.mount
@@ -222,6 +269,7 @@ export function checkService(value: Service, config: Config, original?: string) 
     if (!validHost(endpoint.host)) return label + ' 的主机须为域名、IP 或容器名，不含协议和路径。'
     if (!inRange(endpoint.port, 1)) return label + ' 的端口须在 1–65535 之间。'
     if (!inRange(endpoint.weight, 0, 1000)) return label + ' 的权重须在 0–1000 之间。'
+    if (endpoint.drain !== undefined && typeof endpoint.drain !== 'boolean') return label + ' 的维护开关须为布尔值。'
     const key = address(endpoint.host.toLowerCase(), endpoint.port)
     if (unique.has(key)) return label + ' 的主机和端口重复。'
     unique.add(key)
@@ -234,8 +282,20 @@ export function checkService(value: Service, config: Config, original?: string) 
       return '健康检查须填写规范绝对路径，例如 /health。'
     }
   }
+  if (value.healthHost) {
+    if (!httpService(value) || !value.healthPath) return '探活主机需要先配置 HTTP、HTTPS 或 H2C 健康检查路径。'
+    const parts = /^(\[[a-f\d.:]+\]|[a-z\d._-]+)(?::(\d{1,5}))?$/i.exec(value.healthHost)
+    const host = parts?.[1] ?? ''
+    const ok = host.startsWith('[')
+      ? host.includes(':') && validAddress(host.slice(1, -1))
+      : validHost(host)
+    if (!ok || (parts?.[2] !== undefined && !inRange(Number(parts[2]), 1)))
+      return '探活主机须为域名或 IP，可附加 1–65535 端口。IPv6 请使用方括号。'
+  }
   if (value.serverName && (!validHost(value.serverName) || value.serverName.includes('_'))) return '回源校验名须为域名或 IP。'
   if (!inRange(value.timeoutMs, 0, 3600000)) return '超时时间须在 0–3,600,000 毫秒之间。'
+  if (!inRange(value.attemptTimeoutMs ?? 0, 0, value.timeoutMs || 30000))
+    return '单次超时须为非负整数，且不能超过总超时 ' + (value.timeoutMs || 30000) + ' 毫秒。'
   if (!inRange(value.retries, 0, 5)) return '重试次数须在 0–5 之间。'
   return ''
 }
@@ -250,6 +310,10 @@ export function prepareRoutePolicy(config: Config, route: Route, create?: Pick<P
     throw new Error('该路由仍有模型部署，请先在 AI 网关中解除关联。')
   if (route.policyIds.length + Number(!!create) > 16) throw new Error('每条路由最多绑定 16 项策略。')
   const selected = config.policies.filter(p => route.policyIds.includes(p.id))
+  const plugins = selected.filter(p => p.plugin)
+  if (plugins.length > 1) throw new Error('同一路由最多绑定一个本机插件，请检查已选策略。')
+  if (route.action === 'ai' && plugins[0]?.plugin?.credential === 'bearer')
+    throw new Error('AI 路由不能向本机插件转交 Bearer，请使用仅发送请求信息的策略。')
   const keys = new Set(selected.filter(p => p.apiKeyEnv).map(p => p.apiKeyEnv))
   const groups = selected.filter(p => p.consumers?.length)
   if (groups.length > 1 || (groups.length && (keys.size || create)))

@@ -232,3 +232,21 @@ test('consumer policies protect AI routes and conflict with other key sources on
     }
   }
 })
+
+test('plugin checks also apply when editing a route instead of its policies', () => {
+  const cfg = {...config,policies:[
+    {id:'team',consumers:[{id:'reports'}]},
+    {id:'external',plugin:{id:'auth',credential:'bearer'}},
+    {id:'meter',plugin:{id:'usage',report:true}},
+    {id:'duplicate',plugin:{id:'usage'}},
+  ]}
+  const ai = {action:'ai',methods:[],query:{},policyIds:['team','meter']}
+  assert.equal(prepareRoutePolicy(cfg,ai),undefined)
+  assert.throws(() => prepareRoutePolicy(cfg,{...ai,policyIds:['meter']}), /API Key/)
+  assert.throws(() => prepareRoutePolicy(cfg,{...ai,policyIds:['team','external']}), /Bearer/)
+  assert.throws(() => prepareRoutePolicy(cfg,{...ai,policyIds:['team','meter','duplicate']}), /本机插件/)
+  for (const action of ['proxy','static','redirect']) {
+    assert.equal(prepareRoutePolicy(cfg,{action,policyIds:['external']}),undefined)
+    assert.throws(() => prepareRoutePolicy(cfg,{action,policyIds:['external','meter']}), /本机插件/)
+  }
+})

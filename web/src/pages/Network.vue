@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import {
   ArrowDown, ArrowRight, ArrowRightLeft, ArrowUp, ArrowUpDown, BrainCircuit, ChevronLeft, ChevronRight,
-  CirclePlay, CornerUpRight, Files, Globe2, Layers3, Network, Pencil, ShieldCheck,
+  CirclePlay, CopyPlus, CornerUpRight, Files, Globe2, Layers3, Network, Pencil, ShieldCheck,
   Plus, Route as RouteIcon, Search, Server, Trash2, X,
 } from 'lucide-vue-next'
 import type { AiTarget, Config, Context, Listener, Policy, Route, Service } from '../types'
@@ -12,10 +12,11 @@ import RouteForm from '../components/net/RouteForm.vue'
 import SimForm from '../components/net/SimForm.vue'
 import TrafficSplit from '../components/net/TrafficSplit.vue'
 import SiteWizard from '../components/net/SiteWizard.vue'
-import { address, collectSites, describeTarget, resourceLinks, routeBehavior } from '../components/net/resources'
+import SiteInsight from '../components/net/SiteInsight.vue'
+import { address, collectSites, describeTarget, resourceLinks, routeBehavior, type Site } from '../components/net/resources'
 import '../components/net/forms.css'
 
-const props = defineProps<{ctx: Context}>()
+const props = defineProps<{ctx: Context, published?: Config}>()
 const section = {
   sites: {
     singular:'站点', icon:Globe2, columns:['域名','入口','处理方式','路由'],
@@ -35,9 +36,10 @@ const section = {
   }
 }
 type Page = keyof typeof section
-type Panel = Page | 'simulate' | 'details' | 'remove'
+type Panel = Page | 'simulate' | 'details' | 'copy' | 'remove'
 interface Row {
   id:string
+  site?:Site
   name:string
   note?:string
   llm?:boolean
@@ -80,6 +82,7 @@ const listener = computed(() => config.value.listeners.find(l => l.id === select
 const panelIcon = computed(() => {
   const type = panel.value
   if (!type || type === 'details') return meta.value.icon
+  if (type === 'copy') return CopyPlus
   if (type === 'simulate') return CirclePlay
   if (type === 'remove') return Trash2
   return section[type].icon
@@ -87,6 +90,7 @@ const panelIcon = computed(() => {
 const panelTitle = computed(() => {
   if (!panel.value) return ''
   if (panel.value === 'details') return selected.value?.name
+  if (panel.value === 'copy') return '复制站点'
   if (panel.value === 'remove') return '移除' + meta.value.singular
   if (panel.value === 'simulate') return '路由试算'
   return ((panel.value === 'routes' ? route.value : selected.value) ? '编辑' : '新建') + section[panel.value].singular
@@ -114,7 +118,7 @@ const rows = computed<Row[]>(() => {
   const links = resourceLinks(config.value)
   if (page.value === 'sites') {
     return collectSites(config.value).map(site => ({
-      id:site.id, name:site.host, protocol:site.listener.protocol, firstHint:site.listener.id,
+      site, id:site.id, name:site.host, protocol:site.listener.protocol, firstHint:site.listener.id,
       note:siteNotes(site.routes), targets:site.routes.flatMap(r => links.byRoute.get(r.id) || []),
       secondHint:address(site.listener.bind, site.listener.port),
       label:[...new Set(site.routes.map(r => actionName[r.action]))].join(' + '),
@@ -146,7 +150,7 @@ const rows = computed<Row[]>(() => {
     limits:[s.allowIps?.length && '白名单 ' + s.allowIps.length, s.denyIps?.length && '黑名单 ' + s.denyIps.length].filter(Boolean).join(' · '),
     label:s.endpoints.map(e => address(e.host,e.port)).join(' · '),
     protected:!!(s.maxInFlight || s.responseIdleMs),
-    sublabel:[s.maxInFlight && '并发 ' + s.maxInFlight, s.responseIdleMs && '空闲 ' + s.responseIdleMs + ' ms',
+    sublabel:[s.endpoints.some(e=>e.drain) && '节点维护', s.maxInFlight && '并发 ' + s.maxInFlight, s.responseIdleMs && '空闲 ' + s.responseIdleMs + ' ms',
       s.healthPath && '探活 ' + s.healthPath].filter(Boolean).join(' · '),
     targets:links.byService.get(s.id) || [],
     ...uses([...(links.perService.get(s.id) || [])])
@@ -261,6 +265,14 @@ function upsert<T extends {id:string}>(items:T[], value:T) {
     ? items.map(item=>item.id===value.id ? value : item) : [...items,value]
 }
 function saveService(value:Service) {save({...config.value,services:upsert(config.value.services,value)})}
+function saveCopy(next:Config, message:string) {
+  if (!allowed.value || panel.value !== 'copy') return
+  const host = next.routes[config.value.routes.length]?.host
+  if (!host) return
+  save(next,message)
+  clearFilters()
+  search.value = host
+}
 function saveListener(value:Listener) {
   const first = page.value==='routes' && !config.value.listeners.length
   save({...config.value,listeners:upsert(config.value.listeners,value)})
@@ -393,6 +405,9 @@ function remove() {
                 <button v-if="allowed && page!=='sites'" class="net-icon" aria-label="编辑" title="编辑" @click="open(page,row)">
                   <Pencil :size="15"/>
                 </button>
+                <button v-if="allowed && row.site" class="net-icon" aria-label="复制站点" title="复制站点" @click="open('copy',row)">
+                  <CopyPlus :size="15"/>
+                </button>
                 <button v-if="allowed" class="net-icon net-red" aria-label="移除" title="移除" @click="open('remove',row)"><Trash2 :size="15"/></button>
               </div></td>
             </tr>
@@ -412,7 +427,7 @@ function remove() {
       </div>
     </div>
 
-    <dialog ref="dialog" class="net-dialog" :class="{'net-wide':panel==='sites'||panel==='services'||panel==='routes'}" aria-labelledby="net-dialog-heading" @cancel.prevent="close">
+    <dialog ref="dialog" class="net-dialog" :class="{'net-wide':panel==='sites'||panel==='services'||panel==='routes'||panel==='copy'||panel==='details' && selected?.site}" aria-labelledby="net-dialog-heading" @cancel.prevent="close">
       <div class="net-dialog-head">
         <h2 id="net-dialog-heading">
           <span class="net-heading-icon" :class="{alert:panel==='remove'}">
@@ -423,10 +438,14 @@ function remove() {
         <button type="button" class="net-icon" aria-label="关闭" @click="close"><X :size="18"/></button>
       </div>
       <SiteWizard v-if="panel==='sites'" :config="config" @save="save" @cancel="close"/>
-      <ServiceForm v-else-if="panel==='services'" :config="config" :initial="service" @save="saveService" @cancel="close"/>
+      <ServiceForm v-else-if="panel==='services'" :config="config" :initial="service" :ctx="ctx" :published="published" @save="saveService" @cancel="close"/>
       <ListenerForm v-else-if="panel==='listeners'" :config="config" :initial="listener" @save="saveListener" @cancel="close"/>
       <RouteForm v-else-if="panel==='routes'" :ctx="ctx" :initial="route" :site="page==='sites' ? selected?.routes[0] : undefined" @save="saveRoute" @cancel="close"/>
       <SimForm v-else-if="panel==='simulate'" :ctx="ctx" :initial="route" @cancel="close"/>
+      <SiteInsight v-else-if="(panel==='details' || panel==='copy') && selected?.site"
+        :ctx="ctx" :site="selected.site" :published="published" :copying="panel==='copy'"
+        @edit="r=>open('routes',selected,r)" @simulate="r=>open('simulate',selected,r)"
+        @copy="open('copy',selected)" @save="saveCopy" @cancel="close"/>
       <div v-else-if="panel==='details' && selected" class="net-form">
         <strong v-if="selected.note" class="net-full-note">{{ selected.note }}</strong>
         <div class="net-snapshot">
@@ -437,6 +456,12 @@ function remove() {
           <span v-if="selected.llm">推理服务</span>
         </div>
         <div v-if="page==='services' && service" class="net-refs">
+          <div v-if="service.healthPath || service.attemptTimeoutMs" class="net-ip-detail">
+            <strong>探活与超时</strong>
+            <div v-if="service.healthPath">探活路径　{{ service.healthPath }}</div>
+            <div v-if="service.healthHost">探活 Host　{{ service.healthHost }}</div>
+            <div v-if="service.attemptTimeoutMs">单次尝试　{{ service.attemptTimeoutMs }} 毫秒</div>
+          </div>
           <div v-if="selected.protected" class="net-ip-detail">
             <strong>服务保护</strong>
             <div>并发上限　{{ service.maxInFlight || '关闭' }}</div>
@@ -449,7 +474,7 @@ function remove() {
           </div>
           <div v-for="node in service.endpoints" :key="address(node.host,node.port)" class="net-ref">
             <b>{{ address(node.host,node.port) }}</b>
-            <span>{{ node.backup ? '备用' : '主节点' }} · 权重 {{ node.weight || 1 }}</span>
+            <span>{{ node.drain ? '维护中 · ' : '' }}{{ node.backup ? '备用' : '主节点' }} · 权重 {{ node.weight || 1 }}</span>
           </div>
         </div>
         <div v-if="page!=='listeners' && (selected.targets.length || selected.routes.some(r=>r.action==='ai'))" class="net-refs">
@@ -488,8 +513,7 @@ function remove() {
         </div>
         <div class="net-foot">
           <button class="btn" @click="close">关闭</button>
-          <button v-if="allowed && page==='sites'" class="btn primary" @click="open('routes', selected)">新增路由</button>
-          <button v-else-if="allowed" class="btn primary" @click="open(page,selected)">编辑{{ meta.singular }}</button>
+          <button v-if="allowed" class="btn primary" @click="open(page,selected)">编辑{{ meta.singular }}</button>
         </div>
       </div>
       <div v-else-if="panel==='remove' && selected" class="net-form">
