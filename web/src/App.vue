@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, h, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import { type Component, type AsyncComponentLoader, computed, defineAsyncComponent, h, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import {
   Activity, ArrowUpFromLine, BookOpenText, ChevronRight, CircleAlert, CircleCheck, CodeXml, FileClock,
   Globe2, History, Info, KeyRound, LayoutDashboard, LogOut, Menu, Network as NetworkIcon, RefreshCw,
@@ -12,16 +12,22 @@ import { ownsDraft, pauseDraft, reconcileDraft, type DraftIdentity, type PausedD
 import DraftConflict from './components/ops/DraftConflict.vue'
 import Login from './Login.vue'
 import Publish from './Publish.vue'
-import Overview from './Overview.vue'
-import Network from './pages/Network.vue'
-import Ops from './pages/Ops.vue'
 import './shell.css'
 
-const AiGateway = defineAsyncComponent({
-  loader: () => import('./pages/AiGateway.vue'),
-  loadingComponent: {render:()=>h('p',{class:'muted',role:'status'},'正在加载 AI 网关…')},
-  errorComponent: {render:()=>h('p',{class:'gp-editing failed',role:'alert'},'无法加载 AI 网关。请先导出未发布的草案，再刷新页面。')},
-})
+// Keep export, preview, and recovery available even if a deploy replaces a
+// lazily loaded page. Reloading automatically would discard the current draft.
+function page<T extends Component>(name:string, loader:AsyncComponentLoader<T>) {
+  return defineAsyncComponent<T>({
+    loader,
+    loadingComponent:{ render:()=>h('p',{class:'muted',role:'status'},`正在加载${name}…`) },
+    errorComponent:{ render:()=>h('p',{class:'gp-editing failed',role:'alert'},
+      `无法加载${name}。请先导出未发布的草案，再刷新页面。`) },
+  })
+}
+const Overview = page('运行数据', () => import('./Overview.vue'))
+const Network = page('网关配置', () => import('./pages/Network.vue'))
+const Ops = page('管理页面', () => import('./pages/Ops.vue'))
+const AiGateway = page('AI 网关', () => import('./pages/AiGateway.vue'))
 const groups = [
   { name:'监控', links:[
     {id:'overview',name:'运行概览',icon:LayoutDashboard},
@@ -99,7 +105,7 @@ const aliases:Record<string,string> = {
   overview:'统计 仪表盘 dashboard 流量 性能', logs:'请求 日志 log',
   sites:'站点 域名 静态页面 html', listeners:'端口 四层 tcp udp tls', services:'反向代理 节点 upstream 负载均衡',
   routes:'重写 重定向 转发 试算 proxy', certificates:'自动续期 https ssl tls',
-  policies:'跨域 限流 白名单 黑名单 cors', ai:'llm 推理 模型 供应商 token',
+  policies:'跨域 限流 白名单 黑名单 cors 插件 外部认证 计量 业务调用方 TPM plugin', ai:'llm 推理 模型 供应商 token',
   releases:'版本 回滚 恢复', users:'角色 账号 账户 单点登录 sso oidc', keys:'令牌 mcp skill token',
 }
 const available = computed(() => groups.map(g=>({...g,links:g.links.filter(l=>!l.adminOnly||ctx.role==='admin')})))
@@ -424,7 +430,7 @@ onUnmounted(()=>{
           <div v-if="metricError" class="gp-editing failed" role="alert"><CircleAlert :size="16"/>推理指标刷新失败，{{ metrics?'显示上次采样结果。':'请稍后重试。' }}</div>
           <AiGateway :ctx="ctx" :metrics="metrics" :published="published"/>
         </template>
-        <Network v-else-if="['sites','routes','services','listeners'].includes(ctx.page)" :key="ctx.page" :ctx="ctx"/>
+        <Network v-else-if="['sites','routes','services','listeners'].includes(ctx.page)" :key="ctx.page" :ctx="ctx" :published="published"/>
         <Ops v-else :key="ctx.page" :ctx="ctx"/>
       </main>
       <footer class="gp-foot"><span class="mono">GatePine v{{ status?.version }}</span><span><Activity :size="14"/> {{ endpoint }}</span></footer>

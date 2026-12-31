@@ -69,8 +69,20 @@ try {
    await page.locator('main h1').waitFor()
    await page.mouse.move(1,1)
  }
- await page.goto(origin)
+ const loaded = []
+ page.on('request',r=>{ if (r.resourceType()==='script') loaded.push(new URL(r.url()).pathname) })
+ const document = await page.goto(origin)
+ assert.equal(document.headers()['cache-control'], 'no-store')
  await page.locator('input[name=username]').waitFor()
+ assert.ok(!loaded.some(path=>/\/(Overview|AiGateway|Ops|Network)-/.test(path)), 'management pages were loaded at login')
+ const entry = loaded.find(path=>path.startsWith('/assets/index-'))
+ assert.ok(entry)
+ for (const [path, cache] of [[entry, 'private, max-age=31536000, immutable'],
+       ['/admin/v1/status', 'no-store'], ['/assets/missing-abcd1234.js', 'no-store'], ['/healthz','no-store']]) {
+   const resource = await fetch(origin+path)
+   assert.equal(resource.headers.get('cache-control'), cache, path)
+   await resource.arrayBuffer()
+ }
  await capture('setup')
  await page.locator('input[name=username]').fill('operator')
  await page.locator('input[name=password]').fill(randomBytes(24).toString('hex'))

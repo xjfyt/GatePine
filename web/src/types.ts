@@ -1,16 +1,25 @@
 export interface Listener {trustedProxies?:string[];id:string;bind:string;port:number;protocol:string;certificateIds:string[];maxConnections:number}
-export interface Endpoint {host:string;port:number;weight:number;backup:boolean}
-export interface Service {maxInFlight?:number;responseIdleMs?:number;note?:string;allowIps?:string[];denyIps?:string[];llm?:boolean;id:string;protocol:string;endpoints:Endpoint[];healthPath:string;timeoutMs:number;retries:number;preserveHost:boolean;serverName:string}
+export interface Endpoint {drain?:boolean;host:string;port:number;weight:number;backup:boolean}
+export interface Service {healthHost?:string;attemptTimeoutMs?:number;maxInFlight?:number;responseIdleMs?:number;note?:string;allowIps?:string[];denyIps?:string[];llm?:boolean;id:string;protocol:string;endpoints:Endpoint[];healthPath:string;timeoutMs:number;retries:number;preserveHost:boolean;serverName:string}
 export interface Route {requestId?:boolean;exactPath?:boolean;canaryServiceId?:string;canaryPercent?:number;note?:string;rewritePrefix?:string;redirectCode?:number;id:string;listenerId:string;host:string;pathPrefix:string;methods:string[];headers:Record<string,string>;query:Record<string,string>;priority:number;action:string;serviceId:string;stripPrefix:boolean;mount:string;spa:boolean;redirect:string;policyIds:string[];idleSeconds:number}
 export interface Certificate {id:string;certFile:string;keyFile:string}
-export interface Consumer {id:string;note?:string;keyEnvs:string[];models:string[];rpm:number}
-export interface Policy {consumers?:Consumer[];note?:string;removeRequestHeaders?:string[];removeResponseHeaders?:string[];denyIps?:string[];corsOrigins?:string[];corsCredentials?:boolean;corsMaxAge?:number;corsHeaders?:string[];id:string;allowIps:string[];ratePerSecond:number;maxBodyBytes:number;apiKeyEnv:string;corsOrigin:string;requestHeaders:Record<string,string>;responseHeaders:Record<string,string>}
+export interface Consumer {maxConcurrency?:number;tpm?:number;id:string;note?:string;keyEnvs:string[];models:string[];rpm:number}
+export interface PluginBinding {id:string;timeoutMs:number;credential:string;report:boolean}
+export interface Policy {plugin?:PluginBinding;consumers?:Consumer[];note?:string;removeRequestHeaders?:string[];removeResponseHeaders?:string[];denyIps?:string[];corsOrigins?:string[];corsCredentials?:boolean;corsMaxAge?:number;corsHeaders?:string[];id:string;allowIps:string[];ratePerSecond:number;maxBodyBytes:number;apiKeyEnv:string;corsOrigin:string;requestHeaders:Record<string,string>;responseHeaders:Record<string,string>}
 export interface AiTarget {
+  capabilities?:string[]
   task?:''|'chat'|'embeddings'|'responses'; tpm?:number
   id:string; routeId:string; alias:string; provider:'openai'|'anthropic'|'gemini'; serviceId:string;
   model:string; basePath:string; keyEnv:string; priority:number; weight:number; maxConcurrency:number; rpm:number
 }
+export interface AiDecision {
+  requestId:string; route:string; revision:number; omitted:number
+  events:Array<{id:string;reason:string;status?:number;cooldownSeconds?:number}>
+}
 export interface AiTargetMetrics {
+  usageUnknown?:number; usageMissing?:number; usageCoverage?:number|null; usageLate?:number; cancelled?:number
+  windowExcessTokens?:number; serviceBusy?:number; noHealthy?:number
+  limitedReasons?:{rpm:number;tpm:number;concurrency:number;cooldown:number}
   windowTokens?:number; windowRequests?:number; windowRemainingSeconds?:number; quotaLimited?:number
   id:string; requests:number; errors:number; active:number; limited:number; cooldownSeconds:number;
   inputTokens:number; outputTokens:number; usageSamples:number
@@ -33,14 +42,28 @@ export interface Preview { trustedProxyChanges?:string[]; config?: Config; chang
 export interface LogEntry { requestId?:string;reason?:string;canary?:boolean; service?:string; revision?:number; time: string; route: string; method: string; status: number; durationMs: number; upstream: string }
 interface Counters { requests: number; errors: number; bytesIn: number; bytesOut: number }
 export interface LlmCounters extends Counters {
+  activeStreams?:number; peakStreams?:number; completedStreams?:number; cancelledStreams?:number; failedStreams?:number
+  usageUnknown?:number; usageCoverage?:number|null; firstContentSamples?:number; firstContentMs?:number|null
+  firstContentP50Ms?:number|null; firstContentP95Ms?:number|null; durationP50Ms?:number|null; durationP95Ms?:number|null
   inputTokens:number; outputTokens:number; usageSamples:number; streams:number; firstByteMs:number|null
 }
-export interface ConsumerMetrics {policy:string;consumer:string;rpm:number;windowRequests:number;requests:number;rejected:number}
+export interface ConsumerMetrics {concurrencyRejected?:number;tokenRejected?:number;lateUsage?:number;maxConcurrency?:number;tpm?:number;active?:number;windowTokens?:number;policy:string;consumer:string;rpm:number;windowRequests:number;requests:number;rejected:number}
 export interface ServiceLimit {service:string;maxInFlight:number;responseIdleMs:number;inFlight:number;rejected:number;idleTimeouts:number}
+export interface UpstreamPools {
+  capacity:number; registered:number; created:number; evicted:number
+  reactors:number; idleLimit:number; reserveCapacity:number; reserveInUse:number
+}
+export interface PluginMetrics {
+  concurrencyLimit:number; inFlight:number; allowed:number; denied:number; unavailable:number; busy:number
+  reportCapacity:number; reportPending:number; reportAcknowledged:number; reportFailed:number; reportRetries:number
+}
 export interface GatewayMetrics extends Counters {
+  revision?:number
+  upstreamPools?:UpstreamPools
+  plugins?:PluginMetrics
   consumers?:ConsumerMetrics[]
   serviceLimits?:ServiceLimit[]
-  ai?:{targets:AiTargetMetrics[]}
+  ai?:{targets:AiTargetMetrics[];recent?:AiDecision[]}
   services?:Array<Counters & {id:string;p95Ms:number}>
   apis?:Array<Counters & {route:string;method:string;p95Ms:number}>
   llm?:LlmCounters & {services:Array<LlmCounters & {id:string}>}
@@ -55,5 +78,5 @@ export interface GatewayMetrics extends Counters {
   series: Array<Counters & {time: string;p95Ms?:number}>
   routes: Array<Counters & {id: string}>
   logs: LogEntry[]
-  health: Array<{service: string; endpoint: string; healthy: boolean}>
+  health: Array<{service: string; endpoint: string; healthy: boolean; drain?:boolean; inFlight?:number}>
 }

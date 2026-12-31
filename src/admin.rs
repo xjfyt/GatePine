@@ -345,8 +345,19 @@ pub fn router(rt: Arc<Runtime>, auth: Arc<Auth>) -> Router {
         .layer(middleware::map_response(security_headers))
 }
 async fn security_headers(mut response: Response) -> Response {
+    let immutable = response
+        .extensions()
+        .get::<crate::console::VersionedAsset>()
+        .is_some();
     let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if immutable {
+            "private, max-age=31536000, immutable"
+        } else {
+            "no-store"
+        }),
+    );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
