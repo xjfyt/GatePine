@@ -2,6 +2,8 @@
 
 > **对应代码**
 > - `scripts/bench.py` — 回环上游、负载、热发布与进程内存采样
+> - `scripts/comparison/run.py` — 容器对照与多组吞吐判定
+> - `scripts/comparison/client.mjs` — 内容核验、计时和错误统计
 > - `scripts/smoke.py` — 管理 API 客户端与本地测试服务
 > - `src/runtime.rs` — 配置准备、版本切换和监听生命周期
 > - `src/metrics.rs` — 进程内请求与错误计数
@@ -40,30 +42,103 @@ python3 -B scripts/bench.py --binary target/release/gatepine \
 
 Linux 读取目标进程的 `VmRSS`，macOS 读取 `ps` 的 RSS。客户端和两台上游运行在 Python 进程中，未计入网关 RSS，但会争用同机 CPU。此工具适合同机同构建参数的纵向回归。比较 Nginx 或判断极限吞吐时还需独立压测机、相同上游及 TLS、日志、CPU 与内存设置。
 
-## 三、重复运行与排查增长
+## 三、预演与长期内存观测
 
-下面的命令安排 24 轮，每轮负载 45 分钟、排空 5 分钟、空闲采样 10 分钟。额外预留首次全量请求、初始 10 分钟空闲基线和进程启停时间。运行 72 轮时把 `--cycles` 改成 `72`。请在可连续运行的测试机上启动，避免休眠或与其他高负载任务重叠。
+先用预演检查临时实例能否正常发布、采样和退出。正式观测请在可连续运行的机器上选择 `24h` 或 `72h`，避免休眠和其他高负载任务。预演耗时约 28 秒，通过只能说明流程跑通，不能据此判断长时间的内存表现。
+
+### 1、选择运行时长
+
+以下命令分别执行预演和 24 小时观测。运行 72 小时观测时，将第二条测试命令中的 `24h` 和两个输出文件名中的 `24h` 一起改成 `72h`。脚本默认使用 `target/release/gatepine`。
 
 ```bash
 mkdir -p work
-python3 -B scripts/bench.py --binary target/release/gatepine \
-  --cycles 24 --concurrency 16 --duration 2700 --drain 300 --idle 600 \
-  --baseline-idle 600 --sample-every 10 --publish-every 60 \
-  > work/soak.json 2> work/soak.log
+python3 -B scripts/bench.py --profile quick \
+  > work/soak-quick.json 2> work/soak-quick.log
+python3 -B scripts/bench.py --profile 24h \
+  > work/soak-24h.json 2> work/soak-24h.log
 ```
 
-建议在同等条件下加跑 `--publish-every 0` 的对照组。观察第 4 至 6 轮与最后 3 轮的空闲内存中位数、请求量和延迟。如果持续上升，结合活跃连接、文件描述符、分配器和缓存状态进一步定位。单次 RSS 上升不能确定存在内存泄漏。回归结果留在本机 `work/` 中。
+| 预设 | 初始空闲基线 | 轮数 | 每轮负载、排空、空闲 | RSS 采样间隔 | 负载阶段发布间隔 |
+|---|---|---|---|---|---|
+| `quick` | 1 秒 | 9 | 2 秒、0.25 秒、0.75 秒 | 0.25 秒 | 1 秒 |
+| `24h` | 10 分钟 | 24 | 45 分钟、5 分钟、10 分钟 | 10 秒 | 60 秒 |
+| `72h` | 10 分钟 | 72 | 45 分钟、5 分钟、10 分钟 | 10 秒 | 60 秒 |
+
+预设固定每轮各阶段时长、轮数、初始空闲时长和采样间隔。总运行时间还要加上初始基线、全路由预热、进程启停与采样开销。三个预设默认用 `--concurrency 2 --rate 100`，合计每秒最多发起约 100 次计时请求。客户端落后时不会集中补发。未选预设的普通短测默认 8 并发，不限制发送速率。
+
+长测可将 `--publish-every` 设为至少 30 秒且小于 2,700 秒。加跑同条件的 `--publish-every 0` 对照组，可以观察关闭持续换版后内存变化是否仍然存在。每个组使用不同文件名，结果留在本机 `work/` 中。
+
+### 2、检查采样与判定
+
+运行中可以用 `tail -f work/soak-24h.log` 查看每次采样的轮次、阶段、累计秒数和 RSS，以及每轮结束的汇总。向脚本发送 SIGINT 或 SIGTERM 会停止工作线程、关闭临时网关并清理测试目录。报告保留已完成轮次和采样摘要，分别以 130 或 143 退出。
+
+最终 JSON 的 `sampling` 包含样本数量、全程采样峰值、最长采样间隔和总耗时。先检查 `assessment.status`，再看 `assessment.flags` 或 `error`。
+
+| 状态 | 含义与处置 |
+|---|---|
+| `rehearsal` | 预演正常结束。仍需单独运行长测 |
+| `within_limits` | 选定的长测完整跑完，采样和负载满足下述检查，RSS 在设置的阈值内 |
+| `review` | 已跑完但至少一项检查异常，返回非零。按标记复核内存、换版或负载条件 |
+| `incomplete` | 观测中断、请求或版本核验失败，或 RSS 超过停止阈值，返回非零。处理原因后重新运行 |
+
+默认采样值超过 `--stop-rss-mib 256` 即中止测试。这是采样时的保护措施，不能限制两次采样之间的内存峰值。其余检查按以下口径执行。
+
+1. 前 3 轮用于预热。从第 4 轮起，任一轮空闲 RSS 中位数超过 `--max-idle-mib 64` 时标记 `idle_limit`。取第 4 至 6 轮和末 3 轮的空闲中位数各自再求中位数，得到 `firstWindowMiB` 和 `lastWindowMiB`。后者减前者为 `growthMiB`，超过 `--max-growth-mib 8` 时标记 `idle_growth`。
+2. 启用热发布时，任一轮没有成功换版会标记 `missing_publish`。长测还检查各轮换版次数是否低于计划的 90%，成功请求速率是否低于 `--rate` 的 80%，以及最长采样间隔是否超过 60 秒，对应 `low_publish_count`、`low_traffic`、`sampling_gap`。
+3. 长测取第 4 轮起各轮结束时间和空闲 RSS 中位数，计算每两点之间的增长速率，再取中位数，记为 `medianSlopeMiBPerHour`。它用于观察趋势，不单独触发失败。持续上升时结合活跃连接、文件描述符、分配器和缓存状态定位。仅凭 RSS 变化无法确认或排除内存泄漏。
 
 ## 四、Linux 容器对照
 
-仓库提供 `scripts/comparison/run.py`。先在本地准备 `nginx:alpine`、`node:24-alpine` 与目标架构下构建的 GatePine 镜像。工具读取本地镜像 ID，使用内部 Docker 网络，测试期间不发布端口，每次创建新的网关、上游、负载发生器与临时账号。运行结束清理本次资源。
+**当前吞吐验收目标是每个约定场景的 GatePine 成功吞吐中位数达到同条件 Nginx 的 100% 或以上，且请求核验无错误。** 逐组保留吞吐、错误和 P99 数据。预演和单组短窗口结果只能用于排查回归，不能替代完整对照。
 
-```sh
+### 1、准备与运行
+
+先在本地准备 `nginx:alpine`、`node:24-alpine` 与目标架构下构建的 GatePine 镜像。工具按本地镜像 ID 运行，使用内部 Docker 网络，不发布宿主端口。每组重新创建网关、上游、负载发生器与临时账号，结束后清理该组容器与网络。
+
+```bash
 mkdir -p work
 docker build -t gatepine:local .
 python3 -B scripts/comparison/run.py --gatepine-image gatepine:local > work/comparison.json
 ```
 
-两个网关分别限制到 2 CPU 和 512 MiB。Nginx 关闭访问日志和响应缓冲，2 个 worker，回源启用 keep-alive。GatePine 为 2 个工作线程，开启内置管理与指标。每个客户端检查 HTTP/1.1、状态与 4 字节响应。每组先预热，再以 16 并发测吞吐，另以每秒 2,000 次请求采集延迟。固定速率请求在发包队列达到 256 后会暂停继续派发，报告调度与请求端到端时延。
+各容器分别限制为 2 CPU 和 512 MiB。Nginx 配置 2 个工作进程，关闭访问日志和响应缓冲，回源启用 keep-alive。GatePine 配置 2 个工作线程，开启内置管理与指标。上游检查 Host、方法、路径和查询参数。客户端检查 HTTP/1.1、状态码、完整响应字节数和内容。
 
-每次默认 3 个交替顺序的 2.25 秒窗口。此测试用于检测回归，尤其要看上游是否大量重连。报告按各轮中位数汇总，区分实际调用后的 P99 和包含排队调度的 P99。同机系统调度会影响结果。正式容量测量仍需不同物理机、长窗口和生产配置。
+默认用 4 字节响应、16 并发预热后测吞吐，再以每秒 2,000 次请求测固定负载延迟。两种测试分别运行 3 轮，每个窗口 2.25 秒，轮次之间交换两个网关的先后顺序。以下示例对 2 种响应大小和 3 个并发级别分别运行较长窗口，并启用吞吐门槛。
+
+```bash
+python3 -B scripts/comparison/run.py --gatepine-image gatepine:local \
+  --response-bytes 4,16384 --concurrency 4,16,64 --rate 2000 \
+  --rounds 5 --warmup-ms 2000 --window-ms 10000 --require-throughput \
+  > work/comparison-matrix.json
+```
+
+| 参数 | 默认值 | 允许范围及作用 |
+|---|---|---|
+| `--response-bytes` | 4 | 1 至 1,048,576 字节，支持逗号分隔的多个不同整数 |
+| `--concurrency` | 16 | 1 至 64，支持逗号分隔的多个不同整数，和响应大小组合后最多 16 组 |
+| `--rate` | 2,000 | 每秒 100 至 20,000 个计划请求，仅用于固定负载 |
+| `--rounds` | 3 | 每组 1 至 9 轮 |
+| `--warmup-ms` | 500 | 上游和两个网关各预热 100 至 10,000 毫秒 |
+| `--window-ms` | 2,250 | 每个测量窗口 100 至 30,000 毫秒 |
+| `--require-throughput` | 关闭 | 启用后任一组未达到吞吐门槛都会返回非零 |
+
+### 2、核对结果
+
+单组结果直接写入 JSON 根对象，多组结果分别保存在 `cases[]`。各组独立判断，不能合并不同响应大小和并发级别的请求量来抵消低于基线的结果。
+
+1. 核对 `errorFree`、`median.gatepine` 与 `median.nginx` 下的 `measuredErrors` 和 `measuredErrorRate`。错误率按吞吐和固定负载窗口内合计失败次数除以总尝试次数计算。每轮的 `errorsByType` 区分传输失败、状态码、内容不符和未能发出的请求。有请求错误即返回非零。默认未启用吞吐门槛，单看退出码无法确认达标。
+2. 比较 `median.gatepine.throughputRps` 与 `median.nginx.throughputRps`，查看 `ratio.throughputRps`、`roundRatios` 和各轮新增回源连接数 `upstreamSockets`。每轮按成功请求速率取整，`medianAtLeastNginx` 直接比较两端中位数，并要求 `errorFree` 为真和 Nginx 基线大于零。显示比值只保留四位小数，接近 1 时以该布尔字段为准。
+3. 同时核对 `throughputP99Ms` 和固定负载下的 `fixedP99Ms`、`fixedScheduledP99Ms`、`fixedLagP99Ms`。后面三项分别衡量发起到完成、计划时间到完成和发起调度延迟。固定负载的未完成请求达到并发数的 16 倍时会暂停继续派发，持续积压超过窗口结束后 5 秒时将未派发部分计入错误。
+4. 查看 `warnings`。吞吐达到直连上游速率的 90% 或以上时应检查上游和发压端是否饱和。这个比例只触发测量条件提示。固定负载实测时长超出设定窗口 10% 以上也会提示。排除同机调度、客户端积压与上游瓶颈后再复测，正式容量测量还需独立压测机、长窗口和生产配置。
+
+## 五、使用独立 Rust 客户端交叉检查
+
+原生对照保留同一份 Nginx 配置、网关管理流程和容器限额，另外使用 Rust 标准库编写的并行请求端和上游。预先准备本地镜像 `rust:1.97-bookworm`。运行时在临时卷中用镜像提供的 rustc 编译测试端，独立内部网络不发布端口。
+
+```bash
+python3 -B scripts/native-comparison/run.py --gatepine-image gatepine:local \
+  --response-bytes 4,16384 --concurrency 16 --rounds 3 --window-ms 2250 \
+  --require-throughput > work/native.json 2> work/native.log
+```
+
+每个客户端线程在同一时间只发一个请求，读取并校验完整响应后再开始下一次。先测直连，再对两端交替预热和计时。检查各轮错误数、计时期间新增连接以及有效请求速率。这里的 P99 取自饱和吞吐窗口，包含内容检查，不能直接与前一节每秒固定 2,000 次请求的 P99 比较。两种客户端和上游消耗不同，结果分开报告。若直接访问上游已经接近负载上限，或各轮波动过大，应更换独立机器复核。
