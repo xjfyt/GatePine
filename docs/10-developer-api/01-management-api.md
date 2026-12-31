@@ -10,7 +10,7 @@
 > - `src/acl.rs`、`src/policy/validate.rs`、`src/policy/compiled.rs`、`src/policy/cors.rs`、`src/web.rs` — 服务访问限制、请求头与响应头、CORS 和灰度选路
 > - `src/acl/trusted.rs`、`src/policy/consumer.rs` — 来源解析、调用方身份与共享额度
 > - `src/pool/limits.rs`、`src/proxy/guarded.rs` — 服务回源并发和响应正文空闲限制
-> - `src/proxy/client.rs`、`src/proxy/http1.rs` — 回源池注册表和空闲连接余量
+> - `src/proxy/client.rs`、`src/proxy/http1.rs`、`tests/test_host_contract.py` — 回源 Host 契约、回源池注册表和空闲连接余量
 > - `src/pool.rs`、`src/pool/dns.rs` — 节点维护、探活、地址切换及在途计数
 > - `src/plugins.rs`、`src/plugins/reports.rs`、`src/plugins/observations.rs` — 本机插件绑定、授权、完成事件和按 ID 观测
 > - `src/admin/audit_page.rs`、`src/history/audit.rs` — 审计检索、游标和跨库分页
@@ -23,7 +23,7 @@
 > - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
 >
 > **维护提示** — 调整路径、权限、字段、默认值或错误处理时，连同同目录的 OpenAPI 定义和控制台调用方一起核对
-> **最后验证** — 2027-01-01，macOS arm64 通过既有 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误、四层会话、WebSocket、gRPC 及 Prometheus 文本与 JSON 指标。新增 `affinity`、按 ID 查询插件状态与只读 JSON 聚合按代码和契约静态核对。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
+> **最后验证** — 2027-01-01，macOS arm64 通过既有 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误、四层会话、WebSocket、gRPC 及 Prometheus 文本与 JSON 指标。新增 `affinity`、`hostHeader`、按 ID 查询插件状态与只读 JSON 聚合按代码和契约静态核对。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
 
 ## 一、确认管理入口
 
@@ -233,9 +233,15 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 
 | 配置字段 | 启用条件与影响 |
 |---|---|
+| `services[].preserveHost` | 默认 `false`。为 `true` 时沿用入站主机，须省略 `hostHeader`。HTTP/1.1 可能省略回源协议的默认端口 |
+| `services[].hostHeader` | 仅普通 HTTP、HTTPS、h2c 代理可用。默认省略，响应也省略。设置后按 `mode` 控制业务 Host 或 HTTP/2 的 `:authority`，与主动探活、TLS 校验名和节点地址独立 |
 | `services[].healthHost` | 仅在 HTTP、HTTPS 或 h2c 已配置 `healthPath` 时可填，默认空字符串。填主机或 IP，可带端口，IPv6 用方括号。只覆盖探活 Host 或 HTTP/2 的 `:authority`，不改变业务请求、连接地址和 TLS 校验名称 |
 | `services[].attemptTimeoutMs` | 0 或省略时每次尝试只受剩余总时限约束。非零时最多等到单次与剩余总时限中更早的一项。不可大于 `timeoutMs` 的有效值，后者缺省或 0 为 30000 毫秒 |
 | `services[].endpoints[].drain` | 默认 `false`。设为 `true` 并发布后，新请求和重试跳过该节点，已开始的传输与主动探测保留。所有节点都不可选时 HTTP 代理返回 `503` |
+
+修改[回源 Host](../03-config/01-configuration.md)沿用整份快照的权限。访问密钥读取和预览须有 `config:read`，发布须有 `config:write`。控制台的「客户端主机名」写作 `"hostHeader":{"mode":"requestName"}`，「指定 Host」写作 `"hostHeader":{"mode":"fixed","value":"catalog.example.org:443"}`。预览、发布及读取返回相同的模式和固定值。恢复目标节点模式时移除 `hostHeader` 并将 `preserveHost` 设为 `false`。
+
+预览或发布时，`hostHeader` 为 `null`、含多余字段、`fixed` 缺少有效主机、`requestName` 带有 `value` 或与 `preserveHost=true` 并用均返回 422。模型部署所引用的服务和聚合路径许可非空的服务均须使用目标节点模式。跨资源引用由服务端核对。管理接口不向后端发起业务请求来测试选站结果。
 
 例如，`timeoutMs=5000`、`attemptTimeoutMs=2000`、`retries=1` 让首个节点等候最多两秒，留出时间给符合重试条件的请求。已开始传输的正文不受该时限约束。单次时限不扩大可重试范围。维护期间按服务和节点检查 `health[].inFlight`，先排空再删除。细则见[节点维护](../04-modules/05-maintenance.md)与[探活和地址切换](../04-modules/03-dns.md)。
 
@@ -264,7 +270,7 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 
 | 快照字段 | 写入和读取约定 |
 |---|---|
-| `services[].aggregatePaths` | 最多 16 条不同的精确路径，默认空数组，空时响应省略。启用后须使用固定单播 IP 的 HTTP(S) 服务，禁止重试、保留入站主机名及 LLM 统计 |
+| `services[].aggregatePaths` | 最多 16 条不同的精确路径，默认空数组，空时响应省略。启用后须使用固定单播 IP 的 HTTP(S) 服务，禁止重试、保留入站主机名、配置 `hostHeader` 及启用 LLM 统计 |
 | `routes[].aggregate` | 仅聚合动作必填，禁止显式 `null`。路由要求精确主机和路径、`methods=["GET"]`、非空业务认证策略。路由级 `serviceId` 留空 |
 | `aggregate.timeoutMs` | 50 至 5000 毫秒，省略取 1000。可选插件有效超时须更短 |
 | `aggregate.sources[]` | 2 至 4 个源，按顺序给出 `name`、`serviceId`、`path`，可选 `required` 默认为 `true`，至少一项必需。预览和读取结果会补全 `timeoutMs` 与 `required` |

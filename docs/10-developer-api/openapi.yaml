@@ -1214,7 +1214,7 @@ components:
           then: {contains: {const: stream}}
         serviceId:
           $ref: '#/components/schemas/Id'
-          description: 绑定 HTTP(S) 服务。禁止 preserveHost 和自定义 serverName，非回环上游要求使用 HTTPS 并绑定密钥
+          description: 绑定 HTTP(S) 服务。禁止开启 preserveHost、配置 hostHeader 或自定义 serverName。非回环上游要求使用 HTTPS 并绑定密钥
         model: {$ref: '#/components/schemas/AiModelName', description: 上游真实模型名。Gemini 模型名不能包含斜杠或冒号}
         basePath:
           type: string
@@ -1339,6 +1339,32 @@ components:
         properties: {data: {maxProperties: 3}, errors: {minProperties: 1}}
         if: {properties: {errors: {required: [_gateway]}}}
         then: {properties: {data: {maxProperties: 0}, errors: {maxProperties: 1}}}
+    HostHeader:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      description: |
+        仅普通 HTTP、HTTPS、h2c 服务可用。省略时沿用 preserveHost，禁止 null。
+        仅改变代理请求的 Host 或 HTTP/2 的 :authority。连接目标、TLS 校验名、探活和 X-Forwarded-Host 保持独立。
+        AI 部署引用的服务和聚合许可非空的服务均须省略此字段并关闭 preserveHost。
+      properties:
+        mode:
+          type: string
+          enum: [requestName, fixed]
+          description: requestName 使用入站主机名，去端口及末尾点号，ASCII 转小写，保留 IPv6 方括号。fixed 使用指定值并保留显式端口
+        value:
+          type: string
+          minLength: 1
+          maxLength: 259
+          pattern: '^(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*|\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]+\])(?::0*(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?$'
+          not: {pattern: '[\r\n]|^[^:]{254}'}
+          description: 仅 fixed 必填。ASCII 主机名、IPv4 或带方括号的 IPv6，端口可选，范围 1 至 65535。服务端另行核对 IPv6 地址。不得含协议、路径或变量
+      if: {properties: {mode: {const: fixed}}}
+      then: {required: [value]}
+      else: {not: {required: [value]}}
+      examples:
+        - {mode: requestName}
+        - {mode: fixed, value: 'catalog.example.org:443'}
     Service:
       type: object
       additionalProperties: false
@@ -1365,11 +1391,18 @@ components:
         maxInFlight: {type: integer, minimum: 0, maximum: 1000000, default: 0, description: 单服务在途回源上限。0 关闭，已满时立即返回 503。升级后的 WebSocket 仍占用名额}
         responseIdleMs: {type: integer, minimum: 0, maximum: 86400000, default: 0, description: 等待上游响应正文的空闲上限，单位毫秒。0 关闭，不含下游背压及升级后的 WebSocket}
         retries: {type: integer, minimum: 0, maximum: 5, default: 0}
-        preserveHost: {type: boolean, default: false}
+        preserveHost: {type: boolean, default: false, description: 沿用客户端主机，HTTP/1.1 可能省略回源协议的默认端口。关闭且省略 hostHeader 时按目标节点模式回源}
+        hostHeader: {$ref: '#/components/schemas/HostHeader'}
         serverName: {type: string, description: 仅 HTTPS 上游可指定}
       if: {properties: {protocol: {enum: [tcp, udp]}}}
-      then: {properties: {llm: {const: false}, maxInFlight: {const: 0}, responseIdleMs: {const: 0}, healthHost: {const: ''}}}
+      then: {properties: {llm: {const: false}, maxInFlight: {const: 0}, responseIdleMs: {const: 0}, healthHost: {const: ''}, preserveHost: {const: false}}}
       allOf:
+        - if: {required: [hostHeader]}
+          then:
+            properties:
+              protocol: {enum: [http, https, h2c]}
+              preserveHost: {const: false}
+              aggregatePaths: {maxItems: 0}
         - if: {required: [aggregatePaths], properties: {aggregatePaths: {minItems: 1}}}
           then:
             properties:
