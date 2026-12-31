@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, inject, ref, shallowRef, watch } from 'vue'
 import {
   Activity, ArrowRight, ChevronLeft, ChevronRight, CirclePlay, CopyPlus, FileKey2, Layers3,
   Network, Pencil, Plus, RefreshCw, Route as RouteIcon, Server,
@@ -7,6 +7,7 @@ import {
 import type { Config, Context, GatewayMetrics, Route } from '../../types'
 import { sessionDuration } from '../overview/display'
 import { failed, grpcLabel, reasonLabel } from '../overview/logFilter'
+import { requestNavigation } from '../overview/requestFocus'
 import { address, collectSites, describeTarget, routeBehavior, type Site } from './resources'
 import { siteCoverage, siteReadings, siteResources, type CertificateInfo } from './siteInsight'
 import SiteCopy from './SiteCopy.vue'
@@ -31,6 +32,7 @@ const sampled = ref('')
 const readings = computed(() => metrics.value && liveSite.value && published.value &&
   siteReadings(liveSite.value, published.value, props.ctx.revision, metrics.value, failed))
 const failure = computed(() => readings.value?.latestError)
+const requests = inject(requestNavigation)
 const coverage = computed(() => siteCoverage(props.site.host, props.site.listener, props.ctx.config,
   published.value, props.ctx.revision, certs.value))
 const index = ref(0)
@@ -96,7 +98,10 @@ watch([() => props.site.id, () => props.ctx.revision, request], async (_, __, on
             <b>{{ failure.status }}<template v-if="failure.grpcStatus"> · gRPC {{ grpcLabel(failure.grpcStatus) }}</template> · {{ reasonLabel(failure.reason) || '原因未记录' }}</b>
             <span>{{ failure.route }}{{ failure.upstream && failure.upstream !== '-' ? ' → ' + failure.upstream : '' }}</span>
             <code v-if="failure.requestId">ID {{ failure.requestId }}</code>
-            <button type="button" @click="ctx.navigate('logs')">全部日志 <ArrowRight :size="13"/></button>
+            <button v-if="requests" type="button" @click="requests.open(failure)">
+              {{ failure.requestId ? '诊断请求' : '查看同路由记录' }} <ArrowRight :size="13"/>
+            </button>
+            <button v-else type="button" @click="ctx.navigate('logs')">全部日志 <ArrowRight :size="13"/></button>
           </div>
           <details v-if="readings.nodes.length">
             <summary>上游调度与在途请求</summary>

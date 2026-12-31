@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { ChevronRight, ScanSearch } from 'lucide-vue-next'
+import { computed, inject, ref } from 'vue'
+import { ArrowRight, ChevronRight, ScanSearch } from 'lucide-vue-next'
 import type { AiDecision } from '../../types'
 import { decisionLabel } from './diagnostics'
+import { requestNavigation } from '../overview/requestFocus'
 
 const props = defineProps<{rows:AiDecision[]}>()
+const requests = inject(requestNavigation)
 const opened = ref(false)
 const query = ref('')
 const request = ref('')
@@ -29,7 +31,10 @@ const current = computed(() => request.value
         </select>
       </div>
       <template v-if="current">
-        <p class="identity">v{{ current.revision }} · {{ current.route }}<code>{{ current.requestId }}</code></p>
+        <p class="identity">
+          v{{ current.revision }} · {{ current.route }}<code>{{ current.requestId }}</code>
+          <button v-if="requests" type="button" @click="requests.open(current)">诊断请求 <ArrowRight :size="13"/></button>
+        </p>
         <ol aria-label="部署选择经过">
           <li v-for="(event,index) in current.events" :key="index">
             <b>{{ event.id }}</b>
@@ -60,6 +65,8 @@ summary span { margin-left:auto }
 .tools { display:grid;grid-template-columns:minmax(155px,1fr) minmax(0,2fr) }
 input,select { font-size:13px;text-overflow:ellipsis }
 .identity { flex-wrap:wrap;overflow-wrap:anywhere;color:#314568 }
+.identity button { margin-left:auto;gap:5px;min-height:30px;font-weight:550 }
+.identity button:hover { text-decoration:underline;text-underline-offset:3px }
 code { padding:2px 6px;border-radius:5px;background:var(--hover) }
 ol { display:flex;flex-wrap:wrap;align-items:stretch;gap:9px;list-style:none;margin:0;padding:0;counter-reset:step }
 li { counter-increment:step;flex-wrap:wrap;border:1px solid var(--subline);border-radius:8px;padding:9px 10px;font-size:12px }

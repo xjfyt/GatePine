@@ -1,19 +1,45 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef } from 'vue'
-import { ArrowDownWideNarrow, Check, ChevronDown, ChevronRight, Copy, Download, ListFilter, Pause, Play, Search, X } from 'lucide-vue-next'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { ArrowDownWideNarrow, Check, ChevronDown, ChevronRight, Copy, Download, ListFilter, Pause, Play, RefreshCw, Search, X } from 'lucide-vue-next'
 import type { AiDecision, Config, GatewayMetrics, LogEntry } from '../../types'
 import RequestDiagnosis from './RequestDiagnosis.vue'
 import { decisionFor } from './diagnosis'
 import { precise } from './display'
 import { branchLabel, failed, filterLogs, grpcLabel, matchingRevision, reasonLabel, version, type LogScope } from './logFilter'
 import { label } from './ranking'
+import { matchesRequest, requestNavigation } from './requestFocus'
 
 const props = defineProps<{ metrics: GatewayMetrics; published: Config; revision:number; initial:LogScope }>()
 const defaults = { query:'', status:'all', grpcStatus:'', method:'', service:'', revision:'', route:'', reason:'', withUpstream:false, minimumMs:0 }
 const filters = reactive({ ...defaults, ...props.initial, slowestFirst:false })
-const hasFilters = computed(() => filters.query || filters.method || filters.status !== 'all' || filters.grpcStatus || filters.minimumMs || filters.service || filters.revision || filters.route || filters.reason || filters.withUpstream)
+const requests = inject(requestNavigation)
+const target = shallowRef(requests?.take())
+if (target.value && !target.value.requestId) {
+  filters.route = target.value.route
+  filters.revision = String(target.value.revision)
+}
+watch([() => filters.route, () => filters.revision], () => {
+  if (!target.value?.requestId) target.value = undefined
+})
+const expanded = ref(false)
+const tags = computed(() => ([
+  { key:'service', value:filters.service && '服务 ' + filters.service },
+  { key:'revision', value:filters.revision && (filters.revision === '0' ? '未记录版本' : 'v' + filters.revision) },
+  { key:'reason', value:reasonLabel(filters.reason) },
+  { key:'method', value:filters.method },
+  { key:'status', value:filters.status !== 'all' && filters.status !== 'error' && filters.status + 'xx' },
+  { key:'minimumMs', value:filters.minimumMs && '≥ ' + duration(filters.minimumMs) },
+  { key:'grpcStatus', value:filters.grpcStatus && (filters.grpcStatus === 'all' ? '仅 gRPC 调用' : 'gRPC ' + grpcLabel(filters.grpcStatus)) },
+] as const).filter(tag => tag.value))
+const filterCount = computed(() => tags.value.length + Number(!!filters.route) + Number(filters.withUpstream))
+const hasFilters = computed(() => target.value || filters.query || filters.status === 'error' || filterCount.value)
+function dismiss(key:keyof typeof defaults) {
+  Object.assign(filters, { [key]:defaults[key] })
+}
+function toggleErrors() { filters.status = filters.status === 'error' ? 'all' : 'error' }
 const frozen = shallowRef<LogEntry[] | null>(null)
 const logs = computed(() => frozen.value ?? props.metrics.logs)
+const matches = computed(() => target.value?.requestId ? matchesRequest(logs.value,target.value) : logs.value)
 const grpcStatuses = computed(() => [...new Set([...logs.value.map(row => row.grpcStatus ?? ''), filters.grpcStatus])]
   .filter(code => code && code !== 'all').sort((a,b) => a.localeCompare(b,'en',{numeric:true})))
 const methods = computed(() => [...new Set([...logs.value.map(row => row.method), filters.method].filter(Boolean))].sort())
@@ -23,7 +49,7 @@ const versions = computed(() => [...new Set([...logs.value.map(row => version(ro
 const definitions = computed(() => new Map(props.published.routes.map(row => [row.id,row])))
 const serviceNotes = computed(() => new Map(props.published.services.map(row => [row.id,row.note?.trim() ?? ''])))
 const notes = computed(() => new Map(props.published.routes.map(row => [row.id, row.note?.trim() ?? ''])))
-const rows = computed(() => filterLogs(logs.value, notes.value, filters, serviceNotes.value, props.revision))
+const rows = computed(() => filterLogs(matches.value, notes.value, filters, serviceNotes.value, props.revision))
 const peak = computed(() => Math.max(0, ...rows.value.map(row => row.durationMs)))
 const errors = computed(() => rows.value.filter(failed).length)
 const timestamp = new Intl.DateTimeFormat('zh-CN', {
@@ -35,22 +61,46 @@ function note(row:LogEntry) {
   if (!matchingRevision(row,props.revision)) return ''
   return notes.value.get(row.route)
 }
-function serviceName(row:LogEntry) {
-  if (!row.service) return '—'
-  const text = matchingRevision(row,props.revision) ? serviceNotes.value.get(row.service) : ''
-  return [row.service,text].filter(Boolean).join(' · ')
+function serviceNote(row:LogEntry) {
+  return row.service && matchingRevision(row,props.revision) ? serviceNotes.value.get(row.service) : ''
 }
 function side(row:LogEntry) {
   const current = props.metrics.revision ?? props.revision
   return branchLabel(row,current === props.revision ? definitions.value.get(row.route) : undefined,current)
 }
-const selected = shallowRef<{row:LogEntry; side:string; decision?:AiDecision}>()
+const selected = shallowRef<{row:LogEntry; side:string; decision?:AiDecision; routeNote?:string; serviceNote?:string}>()
 function inspect(row:LogEntry) {
-  // Freeze only the selected row and optional decision. A poll can rotate
-  // both windows while the dialog is open, independently of list pausing.
-  selected.value = {row,side:side(row),decision:decisionFor(row,props.metrics.ai?.recent)}
+  // Preserve the notes of the matching revision alongside the selection.
+  selected.value = {row,side:side(row),decision:decisionFor(row,props.metrics.ai?.recent),
+    routeNote:note(row),serviceNote:serviceNote(row)}
+}
+const locating = ref(false)
+async function locate() {
+  const wanted = target.value
+  if (!wanted || locating.value || frozen.value) return
+  if (!wanted.requestId || !matches.value.length) {
+    locating.value = true
+    try {
+      await requests?.refresh()
+      await nextTick()
+    } finally { locating.value = false }
+  }
+  // Open only on entry or an explicit retry. A later routine poll must not
+  // interrupt the user or replace a different selection.
+  if (wanted === target.value && wanted.requestId && !frozen.value && !selected.value && matches.value.length === 1)
+    inspect(matches.value[0])
+}
+onMounted(locate)
+function clearTarget() {
+  target.value = undefined
+  manualCopy.value = ''
+}
+function clearFilters() {
+  clearTarget()
+  Object.assign(filters, defaults)
 }
 function similar(scope:LogScope) {
+  clearTarget()
   Object.assign(filters,scope)
   selected.value = undefined
 }
@@ -58,7 +108,7 @@ const copied = ref('')
 const manualCopy = ref('')
 const copyField = ref<HTMLInputElement>()
 let timer:number | undefined
-onBeforeUnmount(() => window.clearTimeout(timer))
+onBeforeUnmount(() => { window.clearTimeout(timer); clearTarget() })
 async function copy(id:string) {
   copied.value = manualCopy.value = ''
   window.clearTimeout(timer)
@@ -94,12 +144,41 @@ function download() {
 </script>
 
 <template>
-  <section class="panel log-panel" aria-label="访问记录">
+  <section class="panel log-panel" :class="{expanded}" aria-label="访问记录">
+    <section v-if="target?.requestId" class="request" aria-label="请求定位">
+      <div>
+        <b>v{{ target.revision }} · {{ target.route }}</b>
+        <button class="icon-btn" aria-label="解除请求定位" @click="clearTarget"><X :size="15"/></button>
+      </div>
+      <code>{{ target.requestId }}</code>
+      <p role="status">
+        <template v-if="locating">正在查找最近的访问记录…</template>
+        <template v-else-if="!matches.length">暂未找到这条记录。请求可能仍在进行，或已移出最近 100 条。{{ frozen ? '请先恢复刷新。' : '' }}</template>
+        <template v-else-if="matches.length > 1">有多个匹配样本，请核对时间后点击对应状态码。</template>
+        <template v-else>请求 ID、版本和路由均匹配。</template>
+      </p>
+      <div class="request-actions">
+        <button @click="copy(target.requestId)">
+          <Check v-if="copied===target.requestId" :size="14"/><Copy v-else :size="14"/>
+          {{ copied===target.requestId ? '已复制' : '复制请求 ID' }}
+        </button>
+        <button v-if="matches.length < 2" :disabled="locating || !!frozen" @click="locate">
+          <RefreshCw v-if="!matches.length" :size="14"/>{{ matches.length ? '诊断请求' : '重试定位' }}
+        </button>
+      </div>
+    </section>
+    <p v-else-if="target" class="no-id">未记录请求 ID，已按版本和路由筛选。请核对时间及状态。</p>
     <div class="filters">
       <label class="lookup">
         <Search :size="16" />
         <input v-model="filters.query" type="search" aria-label="搜索访问日志" placeholder="请求 ID、路由、服务或备注">
       </label>
+      <div class="compact-controls">
+        <button class="btn" :aria-pressed="filters.status === 'error'" @click="toggleErrors">仅错误</button>
+        <button class="btn" :aria-expanded="expanded" @click="expanded=!expanded">
+          <ListFilter :size="14"/>更多筛选 <b v-if="filterCount">{{ filterCount }}</b>
+        </button>
+      </div>
       <label class="by-service">
         <select v-model="filters.service" aria-label="按命中服务筛选" :title="filters.service">
           <option value="">全部服务</option>
@@ -155,22 +234,25 @@ function download() {
       <input id="manual-request-id" ref="copyField" class="mono" readonly :value="manualCopy" @focus="copyField?.select()">
       <button class="icon-btn" aria-label="关闭手动复制" @click="manualCopy=''"><X :size="14"/></button>
     </div>
-    <div v-if="filters.route || filters.withUpstream" class="constraints">
+    <div v-if="filterCount" class="constraints" :class="{'tags-only':!filters.route && !filters.withUpstream}">
       <button v-if="filters.route" @click="filters.route=''">路由 {{ label(filters.route) }} <X :size="13" /></button>
       <button v-if="filters.withUpstream" @click="filters.withUpstream=false">有上游地址 <X :size="13" /></button>
+      <button v-for="tag in tags" :key="tag.key" class="compact-tag" :aria-label="'移除 '+tag.value" @click="dismiss(tag.key)">
+        {{ tag.value }} <X :size="13" />
+      </button>
     </div>
     <div class="caption">
       <span class="readout" :class="{ paused:frozen }">
         <i />{{ frozen ? '已暂停列表刷新' : '最近 100 条访问记录' }}
       </span>
       <span>显示 <b>{{ rows.length }}</b> / {{ logs.length }} 条</span>
-      <button v-if="errors" class="error-toggle" :aria-pressed="filters.status === 'error'" @click="filters.status = filters.status === 'error' ? 'all' : 'error'">错误 <b class="danger">{{ errors }}</b></button>
+      <button v-if="errors" class="error-toggle" :aria-pressed="filters.status === 'error'" @click="toggleErrors">错误 <b class="danger">{{ errors }}</b></button>
       <select v-if="grpcStatuses.length || filters.grpcStatus" v-model="filters.grpcStatus" aria-label="按 gRPC 状态筛选">
         <option value="">不限 gRPC 状态</option>
         <option value="all">仅 gRPC 调用</option>
         <option v-for="code in grpcStatuses" :key="code" :value="code">gRPC {{ grpcLabel(code) }}</option>
       </select>
-      <button v-if="hasFilters" class="link" @click="Object.assign(filters, defaults)"><X :size="13"/>清除筛选</button>
+      <button v-if="hasFilters" class="link" @click="clearFilters"><X :size="13"/>清除筛选</button>
       <button class="order" :aria-pressed="filters.slowestFirst" :title="filters.slowestFirst ? '切换为最新优先' : '切换为耗时最长优先'"
               @click="filters.slowestFirst = !filters.slowestFirst">
         <ArrowDownWideNarrow :size="14" />{{ filters.slowestFirst ? '耗时最长优先' : '最新优先' }}
@@ -195,9 +277,10 @@ function download() {
             {{ label(row.route) || '—' }}
             <small v-if="note(row)">{{ note(row) }}</small>
           </td>
-          <td class="service" :title="serviceName(row)">
+          <td class="service" :title="[row.service, serviceNote(row)].filter(Boolean).join(' · ')">
             <template v-if="row.service">
               <button class="focus" @click="filters.service=row.service">{{ row.service }}</button>
+              <small v-if="serviceNote(row)" class="note">{{ serviceNote(row) }}</small>
               <small v-if="side(row)" :class="side(row).endsWith('灰度') ? 'canary' : 'primary'">{{ side(row) }}</small>
             </template>
             <span v-else>—</span>
@@ -228,12 +311,14 @@ function download() {
         </tr>
       </tbody>
     </table>
-    <div v-else class="blank" role="status">
+    <div v-else-if="!target?.requestId || matches.length" class="blank" role="status">
       <ListFilter :size="23" />
       <b>{{ logs.length ? '没有符合筛选条件的记录' : '暂无访问记录' }}</b>
       <span>{{ logs.length ? '请调整搜索词或筛选条件。' : '网关完成请求或转发后，记录会显示在这里。' }}</span>
     </div>
     <RequestDiagnosis v-if="selected" :row="selected.row" :side="selected.side" :decision="selected.decision"
+                      :focused="!!target?.requestId"
+                      :route-note="selected.routeNote" :service-note="selected.serviceNote"
                       :time="displayTime(selected.row.time)" :duration="duration(selected.row.durationMs)"
                       @close="selected=undefined" @scope="similar"/>
   </section>
@@ -241,6 +326,15 @@ function download() {
 
 <style scoped>
 .log-panel { overflow:hidden; container:log / inline-size; font-variant-numeric:tabular-nums }
+.request,.no-id { margin:16px 20px 0; border-radius:10px; border:1px solid #dce8ff; background:linear-gradient(116deg,#f0f6ff,#f7faff); color:#44587b; font-size:13px; padding:10px 14px; overflow-wrap:anywhere }
+.request > div { display:flex; flex-wrap:wrap; align-items:center; gap:5px 16px }
+.request b { color:var(--text); min-width:0; flex:1 }
+.request .icon-btn { width:28px; height:28px; margin-right:-5px }
+.request code { color:#2d4c83; font-size:12px; user-select:all }
+.request p { margin-top:6px; line-height:1.6; font-size:12px }
+.request-actions button { min-height:30px; font-size:12px; color:var(--blue); font-weight:550; gap:5px }
+.request-actions button:hover:not(:disabled) { text-decoration:underline; text-underline-offset:3px }
+.compact-controls,.constraints .compact-tag,.constraints.tags-only { display:none }
 .filters,.actions,.caption,.readout,.elapsed > div { display:flex; align-items:center; gap:9px }
 .filters { padding:18px 20px 0; display:grid; grid-template-columns:minmax(210px,1fr) minmax(111px,.65fr) 102px 132px repeat(3,102px) auto }
 .filters label:has(select:focus-visible) svg { color:var(--blue) }
@@ -313,7 +407,19 @@ small { display:block; font-size:11.5px; font-weight:400; overflow:hidden; text-
   .filters { grid-template-columns:repeat(3,minmax(0,1fr)) }
   .filters .lookup { grid-column:1 / -1 }
   .filters .actions { grid-area:auto; grid-column:1/-1; justify-content:flex-end }
+  .compact-controls { display:grid; grid-template-columns:1fr 1.35fr; grid-column:1/-1; gap:8px }
+  .compact-controls button { padding:0 6px; font-size:13px; gap:5px }
+  .compact-controls button[aria-pressed=true],.compact-controls button[aria-expanded=true] { color:var(--blue); background:var(--soft); border-color:#cbdfff }
+  .compact-controls b { font-size:12px; color:var(--blue); background:var(--soft); border-radius:9px; padding:0 5px }
+  .log-panel:not(.expanded) .filters label:not(.lookup),.log-panel:not(.expanded) .actions,
+  .log-panel:not(.expanded) .caption select,.caption .error-toggle { display:none }
+  .request,.no-id { margin:14px 14px 0; padding:9px 12px }
+  .constraints.tags-only { display:flex }
+  .constraints .compact-tag { display:inline-flex }
+  .constraints button { min-height:26px; gap:4px }
+  .constraints button svg { flex:none }
   .constraints,.manual { padding-inline:14px }
+  .caption { padding-block:10px }
   table,tbody { display:block }
   thead { display:none }
   tr { display:grid; grid-template-columns:auto minmax(0,1fr) auto; grid-template-areas:'time time status' 'method route route' 'service service revision' 'upstream upstream elapsed'; align-items:center; padding:14px; gap:6px 10px }
@@ -323,10 +429,11 @@ small { display:block; font-size:11.5px; font-weight:400; overflow:hidden; text-
   td.status { grid-area:status; justify-self:end; text-align:right; max-width:35cqw }
   .cause { margin-left:auto }
   .route { grid-area:route }
-  .service { grid-area:service; display:flex; align-items:start; min-width:0; gap:6px }
-  .service small { flex-shrink:0 }
+  .service { grid-area:service; display:flex; flex-wrap:wrap; align-items:center; min-width:0; gap:2px 6px }
+  .service .note::before { content:'· '; font-weight:600 }
   .revision { grid-area:revision; place-self:start end }
   .service .focus { white-space:normal; overflow-wrap:anywhere }
+  .trace,.cause,small,.canary,.primary { font-size:12px }
   .elapsed { grid-area:elapsed; justify-self:end }
   .upstream { grid-area:upstream }
   .upstream::before { content:'上游 '; font-family:inherit }
@@ -339,7 +446,7 @@ small { display:block; font-size:11.5px; font-weight:400; overflow:hidden; text-
   .filters .actions { margin-left:0 }
   .actions button { flex:1 }
   .manual label { width:100% }
-  .caption .readout { width:100% }
+  .caption { justify-content:space-between }
 }
 @container log (width < 340px) {
   .track { display:none }

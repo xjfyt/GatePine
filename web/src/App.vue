@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { type Component, type AsyncComponentLoader, computed, defineAsyncComponent, h, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import { type Component, type AsyncComponentLoader, computed, defineAsyncComponent, h, nextTick, onMounted, onUnmounted, provide, reactive, ref, shallowRef, watch } from 'vue'
 import {
   Activity, ArrowUpFromLine, BookOpenText, ChevronRight, CircleAlert, CircleCheck, CodeXml, FileClock,
   Globe2, History, Info, KeyRound, LayoutDashboard, LogOut, Menu, Network as NetworkIcon, RefreshCw,
@@ -7,6 +7,7 @@ import {
   BrainCircuit, ChevronDown, PanelLeftClose, PanelLeftOpen, SearchX, ArrowUp, ArrowDown,
 } from 'lucide-vue-next'
 import { createClient } from './client'
+import { createRequestNavigation, requestNavigation } from './components/overview/requestFocus'
 import type { Config, Context, GatewayMetrics, Revision, Session, Status } from './types'
 import { ownsDraft, pauseDraft, reconcileDraft, type DraftIdentity, type PausedDraft } from './components/ops/DraftRecovery'
 import DraftConflict from './components/ops/DraftConflict.vue'
@@ -168,9 +169,12 @@ const endpoint = computed(() => {
   return needsRecovery.value ? '尚未就绪' : '运行中'
 })
 const online = computed(() => endpoint.value==='运行中')
+const requests = createRequestNavigation(() => navigate('logs'), refresh)
+provide(requestNavigation, requests)
 function loadPage(){
   const id = location.hash.slice(1)
   ctx.page = available.value.some(g=>g.links.some(l=>l.id===id)) ? id : 'overview'
+  if (ctx.page !== 'logs') requests.clear()
   closeMenu()
   launcher.value?.close()
   window.scrollTo(0,0)
@@ -226,6 +230,7 @@ function expire() {
 }
 function reset(problem='') {
   sessionEpoch++
+  requests.clear()
   reviewing.value=undefined
   loggingOut=false
   fetching.value=false

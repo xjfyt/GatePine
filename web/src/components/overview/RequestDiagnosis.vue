@@ -10,6 +10,7 @@ import { label } from './ranking'
 
 const props = defineProps<{
   row:LogEntry; side:string; time:string; duration:string; decision?:AiDecision
+  routeNote?:string; serviceNote?:string; focused?:boolean
 }>()
 defineEmits<{ close:[]; scope:[scope:LogScope] }>()
 const scope = computed(() => similarScope(props.row))
@@ -38,7 +39,7 @@ async function copy() {
 </script>
 
 <template>
-  <Dialog title="请求诊断" :icon="ScanSearch" :subtitle="time + ' · 本地时间'"
+  <Dialog class="request-diagnosis" title="请求诊断" :icon="ScanSearch" :subtitle="time + ' · 本地时间'"
           :submit="fields ? '筛选同类记录' : undefined" @close="$emit('close')" @submit="$emit('scope',scope)">
     <div class="diagnosis">
       <div class="outcome" :class="{failure:row.status >= 500, warn:failed(row) && row.status < 500}">
@@ -53,8 +54,8 @@ async function copy() {
         <div><dt>方法 / 协议</dt><dd>{{ row.method || '—' }}</dd></div>
         <div><dt>总耗时</dt><dd :title="row.durationMs + ' ms'">{{ duration }}</dd></div>
         <div><dt>选路版本</dt><dd>{{ version(row) ? 'v' + version(row) : '未记录' }}</dd></div>
-        <div><dt>路由</dt><dd>{{ label(row.route) || '未记录' }}</dd></div>
-        <div><dt>服务</dt><dd>{{ row.service || '未记录' }} <small v-if="side">{{ side }}</small></dd></div>
+        <div><dt>路由</dt><dd>{{ label(row.route) || '未记录' }}<span v-if="routeNote" class="note">{{ routeNote }}</span></dd></div>
+        <div><dt>服务</dt><dd>{{ row.service || '未记录' }} <small v-if="side">{{ side }}</small><span v-if="serviceNote" class="note">{{ serviceNote }}</span></dd></div>
         <div><dt>上游地址</dt><dd>{{ hasUpstream(row) ? row.upstream : '未记录' }}</dd></div>
         <div class="identifier">
           <dt>请求 ID</dt>
@@ -77,12 +78,13 @@ async function copy() {
         </ol>
         <p v-if="decision.omitted">另有 {{ decision.omitted }} 个候选记录已省略。</p>
       </template>
-      <p v-if="fields" class="hint">在当前结果中匹配相同的{{ fields }}。</p>
+      <p v-if="fields" class="hint">{{ focused ? '解除请求 ID 限制，再' : '在当前结果中' }}匹配相同的{{ fields }}。</p>
     </div>
   </Dialog>
 </template>
 
 <style scoped>
+.request-diagnosis :deep(.ops-tip) { word-break:keep-all; text-wrap:balance }
 .diagnosis { font-size:13px; color:var(--muted); overflow-wrap:anywhere; container:diagnosis / inline-size }
 .outcome { padding:14px 16px; background:linear-gradient(120deg,#eef4ff,#f5f8ff); border:1px solid #e1eafa; border-radius:11px; color:#405378 }
 .outcome.warn { background:#fff9ef; border-color:#faeacf }
@@ -97,6 +99,7 @@ dl { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px 20px;
 dt,.hint { font-size:12px }
 dd { margin:2px 0 0; color:var(--text); font-size:14px; font-weight:550 }
 small { color:var(--blue); font-weight:500 }
+.note { display:block; font-size:12px; color:var(--muted); font-weight:450; margin-top:3px }
 .identifier { grid-column:1 / -1 }
 .identifier dd { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px }
 .identifier code { color:var(--text); user-select:all }
