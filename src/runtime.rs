@@ -133,7 +133,19 @@ fn diff(old: &Config, new: &Config) -> Report {
                 l.id
             ));
         }
-        if !old.listeners.iter().any(|prev| unchanged(prev, l)) {
+        let new_binding = !old.listeners.iter().any(|prev| unchanged(prev, l));
+        if new_binding
+            && l.protocol == "udp"
+            && l.bind
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_unspecified())
+        {
+            warnings.push(format!(
+                "UDP 监听 {} 使用通配地址。多网卡环境需要保留回包源地址时，请按本机 IP 分别绑定。",
+                l.id
+            ));
+        }
+        if new_binding {
             warnings.push(format!(
                 "{} 预绑定通过。宿主端口映射及外部可达性需要单独核实。",
                 l.id

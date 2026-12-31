@@ -120,3 +120,29 @@ async fn old_snapshots_retire_before_body_completion_and_on_cancellation() -> Re
     .await
     .context("snapshot lifecycle test timed out")?
 }
+
+#[test]
+fn udp_wildcard_notice_does_not_block_unrelated_renewals() {
+    let cfg = Config {
+        listeners: vec![Listener {
+            id: "udp".into(),
+            protocol: "udp".into(),
+            bind: "0.0.0.0".into(),
+            port: 9123,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(
+        diff(&Config::default(), &cfg)
+            .warnings
+            .iter()
+            .any(|w| w.contains("通配"))
+    );
+    let mut next = cfg.clone();
+    next.certificates.push(crate::model::Certificate {
+        id: "example".into(),
+        ..Default::default()
+    });
+    assert!(diff(&cfg, &next).warnings.is_empty());
+}

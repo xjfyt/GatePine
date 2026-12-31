@@ -1,6 +1,7 @@
 //! One connected upstream socket per client and listener. UDP permits multiple
 //! responses, so the mapping lasts until idle or listener cancellation.
 use super::*;
+use crate::metrics::{Metrics, Trace};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -18,26 +19,51 @@ const DEFAULT_SESSIONS: usize = 1024;
 const QUEUE_PER_PEER: usize = 8;
 const QUEUE_BYTES: usize = 4 * 1024 * 1024;
 const BUFFER: usize = 65536;
+const REPLY_WAIT: Duration = Duration::from_millis(100);
+
+fn dropped(metrics: &Metrics, status: u16, reason: &'static str) {
+    metrics.record_target_at(
+        "<udp-drop>",
+        "UDP",
+        status,
+        Duration::ZERO,
+        "",
+        0,
+        0,
+        "",
+        Trace {
+            reason,
+            ..Trace::default()
+        },
+    );
+}
 
 struct Packet {
     data: Vec<u8>,
     _permit: OwnedSemaphorePermit,
 }
 
+impl Packet {
+    fn reserve(budget: &Arc<Semaphore>, data: &[u8]) -> Option<Self> {
+        let permit = budget
+            .clone()
+            .try_acquire_many_owned(data.len().max(1) as u32)
+            .ok()?;
+        Some(Self {
+            data: data.to_vec(),
+            _permit: permit,
+        })
+    }
+}
+
 fn enqueue(sender: &mpsc::Sender<Packet>, budget: &Arc<Semaphore>, data: &[u8]) -> bool {
     let Ok(slot) = sender.try_reserve() else {
         return false;
     };
-    let Ok(permit) = budget
-        .clone()
-        .try_acquire_many_owned(data.len().max(1) as u32)
-    else {
+    let Some(packet) = Packet::reserve(budget, data) else {
         return false;
     };
-    slot.send(Packet {
-        data: data.to_vec(),
-        _permit: permit,
-    });
+    slot.send(packet);
     true
 }
 
@@ -52,10 +78,6 @@ pub async fn udp(
     let mut tasks = JoinSet::<SocketAddr>::new();
     let budget = Arc::new(Semaphore::new(QUEUE_BYTES));
     let mut buf = vec![0; BUFFER];
-    let dropped = |status| {
-        rt.metrics
-            .record("<udp-drop>", "UDP", status, Duration::ZERO, "", 0, 0)
-    };
     loop {
         let datagram = tokio::select! {
             biased;
@@ -78,7 +100,7 @@ pub async fn udp(
             data = socket.recv_from(&mut buf) => data
         };
         let Ok((n, peer)) = datagram else {
-            dropped(502);
+            dropped(&rt.metrics, 502, "udp_receive_error");
             sleep(Duration::from_millis(50)).await;
             continue;
         };
@@ -87,7 +109,7 @@ pub async fn udp(
                 continue;
             }
             if !sender.is_closed() {
-                dropped(429);
+                dropped(&rt.metrics, 429, "udp_queue_full");
                 continue;
             }
             // The previous mapping expired before join_next observed it.
@@ -107,22 +129,23 @@ pub async fn udp(
             n => n,
         };
         if sessions.len() >= limit {
-            dropped(503);
+            dropped(&rt.metrics, 503, "udp_session_limit");
             continue;
         }
         let Ok(permit) = rt.capacity.clone().try_acquire_owned() else {
-            dropped(503);
+            dropped(&rt.metrics, 503, "udp_session_limit");
             continue;
         };
         let (tx, rx) = mpsc::channel(QUEUE_PER_PEER);
         if !enqueue(&tx, &budget, &buf[..n]) {
-            dropped(429);
+            dropped(&rt.metrics, 429, "udp_queue_full");
             continue;
         }
         sessions.insert(peer, tx);
         let socket = socket.clone();
         let rt = rt.clone();
         let stop = stop.clone();
+        let budget = budget.clone();
         tasks.spawn(async move {
             let _permit = permit;
             let _active = rt.metrics.enter();
@@ -130,7 +153,13 @@ pub async fn udp(
             let mut session = Session::default();
             let run = async {
                 let (upstream, idle) = session.connect(&rt, &listener, "", peer, connect).await?;
-                exchange(&socket, peer, &upstream, rx, idle, &mut session)
+                let downstream = Downstream {
+                    socket: &socket,
+                    peer,
+                    budget: &budget,
+                    metrics: &rt.metrics,
+                };
+                exchange(downstream, &upstream, rx, idle, &mut session)
                     .await
                     .map_err(|_| 502u16)
             };
@@ -172,9 +201,66 @@ thread_local! {
     static REPLIES: RefCell<Vec<u8>>=RefCell::new(vec![0;BUFFER]);
 }
 
-async fn exchange(
-    downstream: &UdpSocket,
+struct Downstream<'a> {
+    socket: &'a UdpSocket,
     peer: SocketAddr,
+    budget: &'a Arc<Semaphore>,
+    metrics: &'a Metrics,
+}
+
+enum Reply {
+    Sent(usize),
+    Retry(Packet),
+    Full,
+}
+
+// The thread-local scratch buffer can be reused as soon as we yield. Keep a
+// private copy only if the datagram has already been consumed and a local
+// write would block. No duplicate sends after successful handoff to the OS.
+fn try_reply(
+    data: &[u8],
+    budget: &Arc<Semaphore>,
+    send: impl FnOnce(&[u8]) -> io::Result<usize>,
+) -> io::Result<Reply> {
+    match send(data) {
+        Ok(n) if n == data.len() => Ok(Reply::Sent(n)),
+        Ok(_) => Err(io::ErrorKind::WriteZero.into()),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Ok(Packet::reserve(budget, data).map_or(Reply::Full, Reply::Retry))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn finish_reply<F: Future<Output = io::Result<usize>>>(
+    reply: Reply,
+    metrics: &Metrics,
+    idle_deadline: Instant,
+    retry: impl FnOnce(Vec<u8>) -> F,
+) -> io::Result<Option<usize>> {
+    match reply {
+        Reply::Sent(n) => return Ok(Some(n)),
+        Reply::Full => dropped(metrics, 429, "udp_reply_budget"),
+        Reply::Retry(packet) => {
+            let n = packet.data.len();
+            let deadline = idle_deadline.min(Instant::now() + REPLY_WAIT);
+            // Keep ownership of the reservation here. An async closure using
+            // only packet.data could drop its other fields before awaiting.
+            let result = tokio::time::timeout_at(deadline, retry(packet.data)).await;
+            drop(packet._permit);
+            match result {
+                Ok(Ok(sent)) if sent == n => return Ok(Some(n)),
+                Ok(Ok(_)) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(Err(error)) => return Err(error),
+                Err(_) => dropped(metrics, 504, "udp_reply_timeout"),
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn exchange(
+    downstream: Downstream<'_>,
     upstream: &UdpSocket,
     mut requests: mpsc::Receiver<Packet>,
     idle: Duration,
@@ -190,21 +276,25 @@ async fn exchange(
                 let sent = timeout(idle, upstream.send(&packet.data)).await??;
                 session.bytes_in += sent as u64;
             },
-            available = async {
-                upstream.readable().await?;
-                downstream.writable().await
-            } => {
+            available = upstream.readable() => {
                 available?;
-                let sent = REPLIES.with(|buffer| {
+                let reply = REPLIES.with(|buffer| {
                     let mut buf = buffer.borrow_mut();
                     let n = upstream.try_recv(&mut buf)?;
-                    downstream.try_send_to(&buf[..n], peer)
+                    try_reply(&buf[..n], downstream.budget, |data| {
+                        downstream.socket.try_send_to(data, downstream.peer)
+                    })
                 });
-                match sent {
-                    Ok(n) => session.bytes_out += n as u64,
+                let reply = match reply {
+                    // Only a false-positive read readiness remains here.
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(e) => return Err(e),
-                }
+                    other => other?,
+                };
+                let sent = finish_reply(reply, downstream.metrics, timer.deadline(), |data| async move {
+                    downstream.socket.send_to(&data, downstream.peer).await
+                }).await?;
+                let Some(n) = sent else { continue };
+                session.bytes_out += n as u64;
             }
         }
         if let Some(deadline) = Instant::now().checked_add(idle) {
@@ -231,6 +321,105 @@ mod tests {
         assert_eq!(bytes.available_permits(), 3);
     }
 
+    fn blocked(data: &[u8], budget: &Arc<Semaphore>) -> Reply {
+        try_reply(data, budget, |_| Err(io::ErrorKind::WouldBlock.into())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn downstream_would_block_retries_the_same_datagram_once() {
+        let budget = Arc::new(Semaphore::new(4));
+        let metrics = Metrics::new();
+        let mut data = *b"ping";
+        let reply = blocked(&data, &budget);
+        data.fill(0);
+        assert_eq!(budget.available_permits(), 0);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let n = finish_reply(reply, &metrics, deadline, |data| async move {
+            assert_eq!(data, b"ping");
+            Ok(data.len())
+        })
+        .await
+        .unwrap();
+        assert_eq!(n, Some(4));
+        assert_eq!(budget.available_permits(), 4);
+        let reply = try_reply(&data, &budget, |bytes| Ok(bytes.len())).unwrap();
+        let n = finish_reply(reply, &metrics, deadline, |_| async {
+            panic!("duplicate send")
+        })
+        .await
+        .unwrap();
+        assert_eq!(n, Some(4));
+        assert_eq!(metrics.snapshot()["requests"], 0);
+    }
+
+    #[tokio::test]
+    async fn reply_budget_is_shared_with_requests_and_drop_reasons_are_counted() {
+        let budget = Arc::new(Semaphore::new(1));
+        let metrics = Metrics::new();
+        let (tx, rx) = mpsc::channel(1);
+        assert!(enqueue(&tx, &budget, b"x"));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let full = blocked(b"", &budget);
+        assert!(
+            finish_reply(full, &metrics, deadline, |_| async { panic!("no budget") })
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(rx);
+        let entry = &metrics.snapshot()["logs"][0];
+        assert_eq!(entry["route"], "<udp-drop>");
+        assert_eq!(entry["reason"], "udp_reply_budget");
+        assert_eq!(entry["status"], 429);
+        let blocked = blocked(b"", &budget);
+        assert_eq!(budget.available_permits(), 0);
+        let soon = Instant::now() + Duration::from_millis(1);
+        assert!(
+            finish_reply(blocked, &metrics, soon, |_| std::future::pending())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(budget.available_permits(), 1);
+        let view = metrics.snapshot();
+        assert_eq!(view["requests"], 2);
+        assert_eq!(view["bytesOut"], 0);
+        assert_eq!(view["logs"][0]["reason"], "udp_reply_timeout");
+        assert_eq!(view["logs"][0]["status"], 504);
+    }
+
+    #[tokio::test]
+    async fn cancelling_pending_reply_releases_permit_and_does_not_report_a_timeout() {
+        let budget = Arc::new(Semaphore::new(4));
+        let metrics = Metrics::new();
+        let reply = blocked(b"data", &budget);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        {
+            let send = finish_reply(reply, &metrics, deadline, |_| std::future::pending());
+            tokio::pin!(send);
+            assert!(futures_util::poll!(&mut send).is_pending());
+            assert_eq!(budget.available_permits(), 0);
+        }
+        assert_eq!(budget.available_permits(), 4);
+        assert_eq!(metrics.snapshot()["requests"], 0);
+    }
+
+    #[test]
+    fn fatal_or_partial_send_never_retransmits() {
+        let budget = Arc::new(Semaphore::new(4));
+        for error in [io::ErrorKind::ConnectionRefused, io::ErrorKind::WriteZero] {
+            let result = try_reply(b"data", &budget, |_| {
+                if error == io::ErrorKind::WriteZero {
+                    Ok(1)
+                } else {
+                    Err(error.into())
+                }
+            });
+            assert!(matches!(result, Err(e) if e.kind() == error));
+        }
+        assert_eq!(budget.available_permits(), 4);
+    }
+
     #[tokio::test]
     async fn multiple_replies_share_one_session_then_expire() {
         let downstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -241,9 +430,15 @@ mod tests {
         let (tx, rx) = mpsc::channel(2);
         assert!(enqueue(&tx, &Arc::new(Semaphore::new(8)), b"query"));
         let mut session = Session::default();
+        let budget = Arc::new(Semaphore::new(8));
+        let metrics = Metrics::new();
         let exchange = exchange(
-            &downstream,
-            peer,
+            Downstream {
+                socket: &downstream,
+                peer,
+                budget: &budget,
+                metrics: &metrics,
+            },
             &upstream,
             rx,
             Duration::from_millis(100),
@@ -253,7 +448,7 @@ mod tests {
             let mut buf = [0u8; 16];
             let (n, sender) = server.recv_from(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"query");
-            for payload in [b"one", b"two"] {
+            for payload in [b"one".as_slice(), b"", b"two"] {
                 server.send_to(payload, sender).await.unwrap();
                 let (n, from) = client.recv_from(&mut buf).await.unwrap();
                 assert_eq!(from, downstream.local_addr().unwrap());
