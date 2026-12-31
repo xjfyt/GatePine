@@ -1,0 +1,29 @@
+services:
+  gatepine:
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      GATEPINE_ADMIN: "0.0.0.0:9080"
+      GATEPINE_DATA_DIR: /data
+      GATEPINE_BOOTSTRAP_TOKEN:
+    ports:
+      - "127.0.0.1:9080:9080/tcp"
+      - "127.0.0.1:8080:8080/tcp"
+      - "127.0.0.1:8443:8443/tcp"
+      - "127.0.0.1:9000:9000/tcp"
+      - "127.0.0.1:9000:9000/udp"
+    volumes:
+      - gatepine-data:/data
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  gatepine-data:
