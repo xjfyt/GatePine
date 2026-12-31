@@ -99,6 +99,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
                     && t.provider == "openai"),
             "AI 目标 {id} 的任务无效，embeddings 和 responses 仅支持 openai 协议"
         );
+        super::capabilities::validate(t)?;
         ensure!(
             t.tpm <= 1_000_000_000,
             "AI 目标 {id} 每分钟 Token 数不能超过十亿"

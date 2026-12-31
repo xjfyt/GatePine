@@ -1,6 +1,7 @@
 //! Opt-in OpenAI-compatible ingress. One immutable snapshot supplies the route,
 //! deployment, service and client ACL throughout a request and its fallbacks.
 mod adapters;
+mod capabilities;
 mod request;
 mod responses;
 pub mod stats;
@@ -298,6 +299,24 @@ pub async fn forward(
         Ok(list) => list,
         Err(status) => return reject(status, "model_unavailable"),
     };
+    let mut trace = rt.ai.trace(request_id, &route.id, snap.revision);
+    // Ordinary legacy deployments pay no second pass over the request body.
+    // Filter before the draw so an incompatible primary neither consumes
+    // quota nor prevents a capable lower-priority deployment from serving.
+    if choices.iter().any(|t| t.capabilities.is_some()) {
+        let needed = capabilities::Required::from_input(task, stream, &input);
+        choices.retain(|t| {
+            if needed.compatible(t) {
+                true
+            } else {
+                trace.note(t, "capability", None, None);
+                false
+            }
+        });
+        if choices.is_empty() {
+            return reject(StatusCode::BAD_REQUEST, "capability_unavailable");
+        }
+    }
     let mut attempts = 0;
     let mut last: Option<(StatusCode, String, String, stats::Lease)> = None;
     let mut unavailable = false;
@@ -309,18 +328,28 @@ pub async fn forward(
         let service = backend.service;
         let Some(headers) = request::headers(t, service, stream, |name| std::env::var(name).ok())
         else {
+            trace.note(t, "credentials", None, None);
             unavailable = true;
             continue;
         };
         // Never serialize a full body for each saturated deployment. The
         // second check commits the admission atomically after conversion.
-        if !rt.ai.can_try(t) {
+        if let Err(block) = rt.ai.can_try(t) {
+            trace.note(t, block.reason, None, block.cooldown_seconds);
             continue;
         }
         let Ok((path, bytes)) = task.encode(t, &input, stream) else {
             // Shape checks depend on protocol, not on deployment credentials
             // or model names. Bound rejection work to one encode per protocol.
-            choices.retain(|candidate| candidate.provider != t.provider);
+            trace.note(t, "unsupported", None, None);
+            choices.retain(|candidate| {
+                if candidate.provider == t.provider {
+                    trace.note(candidate, "unsupported", None, None);
+                    false
+                } else {
+                    true
+                }
+            });
             unsupported = true;
             continue;
         };
@@ -330,8 +359,12 @@ pub async fn forward(
         if let Some(id) = request_id {
             next.headers_mut().insert("x-request-id", id.header());
         }
-        let Some(mut lease) = rt.ai.try_acquire(t) else {
-            continue;
+        let mut lease = match rt.ai.try_acquire(t) {
+            Ok(lease) => lease,
+            Err(block) => {
+                trace.note(t, block.reason, None, block.cooldown_seconds);
+                continue;
+            }
         };
         if let Some((status, _, _, previous)) = last.take() {
             previous.finish(status.as_u16(), None);
@@ -346,7 +379,8 @@ pub async fn forward(
         {
             // Service admission and selection precede all network activity.
             // Keep the consumer's admission, but do not charge the deployment.
-            lease.unattempted();
+            trace.note(t, local.0, Some(status), None);
+            lease.unattempted(local.0);
             let code = if local.0 == "service_busy" {
                 "service_busy"
             } else {
@@ -364,9 +398,15 @@ pub async fn forward(
         ) && failure.is_none()
             && !endpoint.is_empty()
             && !shutdown.is_cancelled();
-        if retryable {
-            lease.backoff(response.headers());
-        }
+        let cooldown = retryable.then(|| lease.backoff(response.headers()));
+        let reason = if failure.is_some() {
+            "transport_error"
+        } else if status.is_success() {
+            "provider_response"
+        } else {
+            "provider_error"
+        };
+        trace.note(t, reason, Some(status), cooldown);
         if retryable && attempts < MAX_ATTEMPTS && !choices.is_empty() {
             last = Some((status, endpoint, service.id.clone(), lease));
             continue;

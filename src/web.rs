@@ -86,7 +86,7 @@ impl Drop for Access {
             tracker.finish_with_reason(self.status, received, self.sent, self.trace.reason)
         });
         if let Some(lease) = self.ai.take() {
-            lease.finish(self.status, usage);
+            lease.finish_with_reason(self.status, usage, self.trace.reason);
         }
         self.active.record_target_at(
             if self.route.is_empty() {

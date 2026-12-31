@@ -342,3 +342,107 @@ fn responses_shape_requires_nonempty_input_and_boolean_stream() {
         .is_none()
     );
 }
+
+#[test]
+fn deployment_capabilities_preserve_legacy_and_enforce_adapter_boundaries() {
+    let mut cfg = config();
+    let input = json!({"messages":[{"role":"tool","content":"value"}]});
+    let needs = capabilities::Required::from_input(Task::Chat, false, &input);
+    let legacy = &cfg.ai_targets[0];
+    assert!(needs.compatible(legacy));
+    assert!(
+        serde_json::to_value(legacy)
+            .unwrap()
+            .get("capabilities")
+            .is_none()
+    );
+    cfg.ai_targets[0].capabilities = Some(Vec::new());
+    validate(&cfg).unwrap();
+    assert!(!needs.compatible(&cfg.ai_targets[0]));
+    assert_eq!(
+        serde_json::to_value(&cfg.ai_targets[0]).unwrap()["capabilities"],
+        json!([])
+    );
+    for (protocol, task, declarations, valid) in [
+        (
+            "openai",
+            "chat",
+            vec!["tools", "vision", "stream", "streamUsage"],
+            true,
+        ),
+        ("anthropic", "chat", vec!["jsonObject"], false),
+        ("anthropic", "chat", vec!["jsonSchema"], true),
+        (
+            "gemini",
+            "",
+            vec!["tools", "jsonObject", "jsonSchema"],
+            true,
+        ),
+        ("openai", "embeddings", vec![], true),
+        ("openai", "embeddings", vec!["stream"], false),
+        ("openai", "responses", vec!["tools"], false),
+        ("openai", "responses", vec!["stream", "streamUsage"], false),
+        ("openai", "responses", vec!["stream"], true),
+        ("openai", "", vec!["streamUsage"], false),
+        ("openai", "", vec!["tools", "tools"], false),
+        ("openai", "", vec!["unknown"], false),
+    ] {
+        let t = &mut cfg.ai_targets[0];
+        t.task = task.into();
+        t.model = "model".into();
+        t.provider = protocol.into();
+        t.capabilities = Some(declarations.iter().map(|s| s.to_string()).collect());
+        assert_eq!(
+            validate(&cfg).is_ok(),
+            valid,
+            "{protocol} {task} {declarations:?}"
+        );
+    }
+}
+
+#[test]
+fn candidate_requires_each_requested_capability_including_tool_history() {
+    let mut t = AiTarget::default();
+    for (feature, value) in [
+        (
+            "tools",
+            json!({"messages":[{
+                "role":"assistant", "tool_calls":[{"type":"function"}]
+            }]}),
+        ),
+        (
+            "tools",
+            json!({"messages":[{"role":"function","content":"result"}]}),
+        ),
+        ("tools", json!({"tools":[{"type":"function"}]})),
+        ("tools", json!({"functions":[{"name":"f"}]})),
+        ("tools", json!({"tool_choice":"required"})),
+        (
+            "vision",
+            json!({"messages":[{"content":[{"type":"text"},{"type":"image_url"}]}]}),
+        ),
+        (
+            "jsonObject",
+            json!({"response_format":{"type":"json_object"}}),
+        ),
+        (
+            "jsonSchema",
+            json!({"response_format":{"type":"json_schema"}}),
+        ),
+    ] {
+        let needed = capabilities::Required::from_input(Task::Chat, false, &value);
+        t.capabilities = Some(vec![]);
+        assert!(!needed.compatible(&t), "{value}");
+        t.capabilities = Some(vec![feature.into()]);
+        assert!(needed.compatible(&t), "{value}");
+    }
+    let input = json!({"stream_options":{"include_usage":true}, "tools":[{}]});
+    let needed = capabilities::Required::from_input(Task::Chat, true, &input);
+    t.capabilities = Some(vec!["stream".into(), "tools".into()]);
+    assert!(!needed.compatible(&t));
+    t.capabilities.as_mut().unwrap().push("streamUsage".into());
+    assert!(needed.compatible(&t));
+    t.capabilities = Some(vec![]);
+    assert!(!capabilities::Required::from_input(Task::Responses, true, &input).compatible(&t));
+    assert!(capabilities::Required::from_input(Task::Embeddings, false, &input).compatible(&t));
+}
