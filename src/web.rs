@@ -466,6 +466,20 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
             return status.into_response();
         }
     };
+    if let Some(plan) = route.aggregate.as_deref() {
+        if let Err(status) = crate::aggregate::check(&snap, plan, peer.ip()) {
+            log.trace.reason = if status == StatusCode::FORBIDDEN {
+                "forbidden"
+            } else {
+                "internal"
+            };
+            return status.into_response();
+        }
+        if crate::aggregate::invalid_request(&req, false) {
+            log.trace.reason = "invalid_request";
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    }
     let (service, mut sticky) = if route.action == "proxy" {
         log.service = crate::metrics::buffers::label();
         let selected = proxy_service(&snap.index, cfg, route, peer.ip(), &mut log.service, || {
@@ -550,6 +564,19 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
                 sticky = Some(Key::consumer(&route.id, policy_id, consumer_id));
             }
             if let Some((policy_id, binding)) = plugin {
+                // Do not start an authorization without enough time to
+                // finish it. An accepted receipt still follows the parent
+                // when the shared budget subsequently expires.
+                if let Some(plan) = route.aggregate.as_deref()
+                    && tokio::time::Instant::now()
+                        + Duration::from_millis(binding.effective_timeout_ms())
+                        > crate::aggregate::deadline(log.start, plan)
+                {
+                    log.trace.reason = "aggregate_timeout";
+                    let mut timed_out = crate::aggregate::timeout();
+                    policy::after(chain, origin.as_ref(), &mut timed_out);
+                    return timed_out;
+                }
                 let context = crate::plugins::Context {
                     request_id: log.trace.request_id.unwrap_or_else(uuid::Uuid::new_v4),
                     revision: snap.revision,
@@ -664,6 +691,27 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
                     log.service = service;
                     log.upstream = endpoint;
                     res
+                }
+                "aggregate" => {
+                    let Some(plan) = route.aggregate.as_deref() else {
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    };
+                    if req.method() != http::Method::GET {
+                        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+                    }
+                    // Do not retain the downstream request or its headers
+                    // while child requests are waiting on unrelated sockets.
+                    drop(req);
+                    let (reply, reason) = Box::pin(crate::aggregate::run(
+                        rt,
+                        &snap,
+                        &conn.shutdown,
+                        plan,
+                        crate::aggregate::deadline(log.start, plan),
+                    ))
+                    .await;
+                    log.trace.reason = reason;
+                    reply
                 }
                 "static" => files::serve(&rt.sites, route, req).await,
                 "redirect" => (

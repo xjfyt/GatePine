@@ -40,6 +40,49 @@ pub(crate) struct Failure(pub &'static str);
 #[derive(Clone, Copy)]
 pub(crate) struct OriginOnly;
 
+// Only read_json can create the internal request that receives unfiltered
+// headers. Its caller gets no opportunity to add downstream headers.
+#[derive(Clone, Copy)]
+struct JsonRead;
+
+pub(crate) async fn read_json(
+    client: &Client,
+    pool: &Pool,
+    shutdown: &CancellationToken,
+    backend: crate::pool::Backend<'_>,
+    path: &str,
+) -> Option<Response> {
+    let service = backend.service;
+    if !service
+        .aggregate_paths
+        .iter()
+        .any(|allowed| allowed == path)
+        || service.preserve_host
+        || service.retries != 0
+    {
+        return None;
+    }
+    let request = http::Request::get(path)
+        .header(http::header::ACCEPT, "application/json")
+        .header(http::header::ACCEPT_ENCODING, "identity")
+        .extension(JsonRead)
+        .body(Body::empty())
+        .ok()?;
+    // No client address is forwarded. The typed marker above selects the
+    // internal GET, and the service decides the authority and TLS name.
+    let (response, _) = forward(
+        client,
+        pool,
+        shutdown,
+        backend,
+        request,
+        SocketAddr::from(([0; 4], 0)),
+        false,
+    )
+    .await;
+    Some(response)
+}
+
 /// Return a fresh, bodyless attempt only if there can be no body or trailing data to replay.
 fn replay(req: &Request) -> Option<Request> {
     if !matches!(
@@ -92,7 +135,10 @@ async fn exchange(
     let upstream = client
         .upstream(service, endpoint, host.as_ref(), ws)
         .await?;
-    if req.method() != Method::POST || req.extensions().get::<OriginOnly>().is_none() {
+    let internal_get = host.is_none() && req.extensions().get::<JsonRead>().is_some();
+    if !internal_get
+        && (req.method() != Method::POST || req.extensions().get::<OriginOnly>().is_none())
+    {
         headers::prepare(req.headers_mut(), host, peer, secure, ws)?;
         // Apply after hop-by-hop filtering, including Connection nominations.
         if let Some(id) = req.extensions().get::<crate::web::RequestId>().copied() {
@@ -136,7 +182,11 @@ async fn exchange(
             });
         }
     }
-    headers::strip_hop(reply.headers_mut(), switched);
+    if !internal_get {
+        headers::strip_hop(reply.headers_mut(), switched);
+    }
+    // The aggregate validator must still see Trailer, Content-Encoding
+    // and the original metadata. It constructs an unrelated parent reply.
     *reply.version_mut() = version;
     reply.extensions_mut().clear();
     Ok(reply)

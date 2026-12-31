@@ -1,6 +1,7 @@
 mod acl;
 mod admin;
 mod affinity;
+mod aggregate;
 mod ai;
 mod auth;
 mod console;

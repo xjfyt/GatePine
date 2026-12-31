@@ -41,6 +41,7 @@ pub struct Snapshot {
 pub struct Runtime {
     workers: crate::workers::Workers,
     pub metrics: Arc<Metrics>,
+    pub aggregate: crate::aggregate::Registry,
     admin_port: u16,
     pub llm: Arc<crate::llm::Registry>,
     pub ai_capacity: Arc<Semaphore>,
@@ -184,6 +185,7 @@ impl Runtime {
             plugins: crate::plugins::Host::from_env()?,
             policies: Arc::new(Policies::new()),
             metrics: Arc::new(Metrics::new()),
+            aggregate: Default::default(),
             admin_port,
             llm: Arc::default(),
             ai_capacity: Arc::new(Semaphore::new(crate::ai::capacity()?)),
@@ -217,10 +219,6 @@ impl Runtime {
     ) -> Result<Prepared> {
         self.plugins.validate(&config)?;
         crate::routing::check_admin_port(&config, self.admin_port)?;
-        ensure!(
-            config.routes.iter().all(|route| route.aggregate.is_none()),
-            "此构建暂不提供只读聚合执行器"
-        );
         let (cfg, sites, certs) = (config.clone(), self.sites.clone(), self.certs.clone());
         let tls = tokio::task::spawn_blocking(move || validate(&cfg, &sites, &certs)).await??;
         let mut sockets = Vec::new();

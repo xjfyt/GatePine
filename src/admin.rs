@@ -254,6 +254,9 @@ async fn metrics(State(rt): Shared, Extension(reader): Extension<hourly::Reader>
         view["llm"] = llm;
     }
     let snapshot = rt.snapshot();
+    if let Some(aggregate) = rt.aggregate.snapshot(&snapshot.config) {
+        view["aggregate"] = aggregate;
+    }
     if let Some(ai) = rt.ai.snapshot(&snapshot.config) {
         view["ai"] = ai;
     }
