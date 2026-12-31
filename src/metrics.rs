@@ -1,10 +1,10 @@
 //! Request accounting is in-memory and resets on process restart. Writers touch
-//! one worker shard. Only previously unseen route labels need global admission.
+//! one worker shard. Only previously unseen labels need global admission.
 //! Formatting, sorting and RSS collection happen exclusively on a scrape.
 
 use std::{
     cmp::Reverse,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 mod dashboard;
 mod export;
+mod targets;
 #[cfg(test)]
 mod tests;
 
@@ -24,6 +25,8 @@ const WORKERS: usize = 8;
 const MINUTES: usize = 60;
 const LOGS: usize = 100;
 const ROUTES: usize = 1024;
+const ID_BYTES: usize = 64;
+const METHOD_BYTES: usize = 24;
 const OTHER: &str = "<other>";
 const UNMATCHED: &str = "<unmatched>";
 const MINUTE_US: u64 = 60_000_000;
@@ -150,6 +153,7 @@ struct Shard {
     breakdown: dashboard::Breakdown,
     minutes: Box<[Minute; MINUTES]>,
     routes: HashMap<Arc<str>, Traffic>,
+    targets: targets::Targets,
     logs: VecDeque<Event>,
 }
 
@@ -161,6 +165,7 @@ impl Default for Shard {
             breakdown: dashboard::Breakdown::default(),
             minutes: Box::new([Minute::default(); MINUTES]),
             routes: HashMap::new(),
+            targets: targets::Targets::default(),
             logs: VecDeque::new(),
         }
     }
@@ -171,8 +176,8 @@ pub struct Metrics {
     started_at_us: u64,
     cpu: Mutex<dashboard::Cpu>,
     active: AtomicU64,
-    admitted: Mutex<HashSet<Arc<str>>>,
-    overflow: Arc<str>,
+    labels: targets::Labels<ROUTES>,
+    registry: targets::Registry,
     shards: [Mutex<Shard>; WORKERS],
 }
 
@@ -205,7 +210,7 @@ fn timestamp(us: u64) -> String {
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
-        && id.len() <= 64
+        && id.len() <= ID_BYTES
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
@@ -238,8 +243,8 @@ impl Metrics {
             started_at_us: unix_us(),
             cpu: Mutex::default(),
             active: AtomicU64::new(0),
-            admitted: Mutex::default(),
-            overflow: Arc::from(OTHER),
+            labels: Default::default(),
+            registry: Default::default(),
             shards: std::array::from_fn(|_| Mutex::default()),
         }
     }
@@ -248,19 +253,6 @@ impl Metrics {
     pub fn enter(self: &Arc<Self>) -> Active {
         self.active.fetch_add(1, Relaxed);
         Active(Arc::clone(self))
-    }
-
-    fn route_label(&self, name: &str) -> Arc<str> {
-        let mut labels = lock(&self.admitted);
-        if let Some(key) = labels.get(name) {
-            return Arc::clone(key);
-        }
-        if labels.len() >= ROUTES {
-            return Arc::clone(&self.overflow);
-        }
-        let key = Arc::from(name);
-        labels.insert(Arc::clone(&key));
-        key
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -274,6 +266,23 @@ impl Metrics {
         bytes_in: u64,
         bytes_out: u64,
     ) {
+        self.record_target(
+            route, method, status, duration, upstream, bytes_in, bytes_out, "",
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_target(
+        &self,
+        route: &str,
+        method: &str,
+        status: u16,
+        duration: Duration,
+        upstream: &str,
+        bytes_in: u64,
+        bytes_out: u64,
+        service: &str,
+    ) {
         let delta = Traffic {
             requests: 1,
             errors: u64::from(status >= 400),
@@ -285,7 +294,7 @@ impl Metrics {
         } else {
             UNMATCHED
         };
-        let method = if method.len() <= 24
+        let method = if method.len() <= METHOD_BYTES
             && method
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -310,6 +319,14 @@ impl Metrics {
         }
         minute.traffic.add(delta);
         minute.latency.increment(duration, bucket, us);
+        shard.targets.record(
+            &self.registry,
+            service,
+            route,
+            method,
+            delta,
+            (duration, bucket, us),
+        );
 
         if let Some(counts) = shard.routes.get_mut(route) {
             counts.add(delta);
@@ -317,7 +334,7 @@ impl Metrics {
             let label = if matches!(route, UNMATCHED | "<limit>" | "<udp-drop>") {
                 Arc::from(route)
             } else {
-                self.route_label(route)
+                self.labels.admit(route)
             };
             shard.routes.entry(label).or_default().add(delta);
         }
@@ -337,7 +354,7 @@ impl Metrics {
         shard.logs.push_front(event);
     }
 
-    fn collect(&self, include_logs: bool) -> Shard {
+    fn collect(&self, include_details: bool) -> Shard {
         let mut merged = Shard::default();
         for worker in &self.shards {
             // Do not hold a writer lock while merging other shards or serializing.
@@ -349,7 +366,12 @@ impl Metrics {
                     breakdown: guard.breakdown,
                     minutes: guard.minutes.clone(),
                     routes: guard.routes.clone(),
-                    logs: if include_logs {
+                    targets: if include_details {
+                        guard.targets.clone()
+                    } else {
+                        Default::default()
+                    },
+                    logs: if include_details {
                         guard.logs.clone()
                     } else {
                         VecDeque::new()
@@ -359,6 +381,7 @@ impl Metrics {
             merged.total.add(local.total);
             merged.latency.merge(local.latency);
             merged.breakdown.merge(local.breakdown);
+            merged.targets.merge(local.targets);
             for (id, counters) in local.routes {
                 merged.routes.entry(id).or_default().add(counters);
             }
@@ -386,6 +409,7 @@ impl Metrics {
         result["cpuPercent"] = lock(&self.cpu).read().into();
         result["rps"] = dashboard::rate(&data.minutes, data.total.requests, elapsed, now).into();
         data.breakdown.write(&mut result);
+        data.targets.write(&mut result);
         data.latency.write(&mut result, data.total.requests);
         result["rssBytes"] = export::rss_bytes().into();
         result["series"] = series(&data.minutes, now / MINUTE_US);

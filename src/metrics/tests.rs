@@ -253,3 +253,143 @@ fn cpu_is_one_core_relative_and_reuses_short_samples() {
         Some(0.0)
     );
 }
+
+#[test]
+fn service_changes_preserve_history_and_api_totals_use_real_route_and_method() {
+    let m = Metrics::new();
+    let empty = m.snapshot();
+    assert_eq!(empty["apis"], json!([]));
+    assert_eq!(empty["services"], json!([]));
+    for (id, method, code, duration) in [
+        ("blue", "GET", 200, 5),
+        ("green", "GET", 502, 15),
+        ("green", "POST", 403, 25),
+    ] {
+        m.record_target(
+            "orders",
+            method,
+            code,
+            Duration::from_millis(duration),
+            "api.example:443",
+            1,
+            10,
+            id,
+        );
+    }
+    let v = m.snapshot();
+    assert_eq!(v["requests"], 3);
+    assert_eq!(
+        v["services"],
+        json!([
+            {"id":"green","requests":2,"errors":2,"bytesIn":2,"bytesOut":20,"p95Ms":25.0},
+            {"id":"blue","requests":1,"errors":0,"bytesIn":1,"bytesOut":10,"p95Ms":5.0}
+        ])
+    );
+    assert_eq!(
+        v["apis"],
+        json!([
+            {"route":"orders","method":"GET","requests":2,"errors":1,"bytesIn":2,"bytesOut":20,"p95Ms":15.0},
+            {"route":"orders","method":"POST","requests":1,"errors":1,"bytesIn":1,"bytesOut":10,"p95Ms":25.0}
+        ])
+    );
+}
+
+#[test]
+fn stream_services_static_routes_and_unmatched_events_stay_separate() {
+    let m = Metrics::new();
+    for proto in ["TCP", "TLS", "UDP"] {
+        m.record_target(
+            "forward",
+            proto,
+            200,
+            Duration::from_secs(1),
+            "",
+            2,
+            4,
+            "store",
+        );
+    }
+    m.record("site", "HEAD", 403, Duration::ZERO, "", 0, 0);
+    m.record("<unmatched>", "GET", 404, Duration::ZERO, "", 0, 0);
+    m.record("<limit>", "CONNECT", 503, Duration::ZERO, "", 0, 0);
+    m.record_target(
+        "invalid?q=secret",
+        "GET",
+        400,
+        Duration::ZERO,
+        "",
+        0,
+        0,
+        "https://example.org/private",
+    );
+    let v = m.snapshot();
+    assert_eq!(v["requests"], 7);
+    assert_eq!(
+        v["apis"],
+        json!([
+            {"route":"site","method":"HEAD","requests":1,"errors":1,"bytesIn":0,"bytesOut":0,"p95Ms":0.0}
+        ])
+    );
+    assert_eq!(
+        v["services"],
+        json!([
+            {"id":"store","requests":3,"errors":0,"bytesIn":6,"bytesOut":12,"p95Ms":1000.0}
+        ])
+    );
+    assert!(!v.to_string().contains("secret"));
+    assert!(!v.to_string().contains("private"));
+}
+
+#[test]
+fn workers_merge_target_histograms_before_computing_quantiles() {
+    let m = Metrics::new();
+    thread::scope(|scope| {
+        for (count, ms) in [(95, 1), (5, 1000)] {
+            let m = &m;
+            scope.spawn(move || {
+                for _ in 0..count {
+                    m.record_target(
+                        "entry",
+                        "GET",
+                        200,
+                        Duration::from_millis(ms),
+                        "",
+                        10,
+                        25,
+                        "orders",
+                    );
+                }
+            });
+        }
+    });
+    let v = m.snapshot();
+    for axis in ["services", "apis"] {
+        assert_eq!(v[axis][0]["requests"], 100);
+        assert_eq!(v[axis][0]["bytesOut"], 2500);
+        assert_eq!(v[axis][0]["p95Ms"], 1.0);
+    }
+}
+
+#[test]
+fn target_budgets_are_global_and_preserve_overflow_counts() {
+    let m = Metrics::new();
+    thread::scope(|scope| {
+        for worker in 0..4 {
+            let m = &m;
+            scope.spawn(move || {
+                for i in 0..600 {
+                    let id = format!("endpoint-{worker}-{i}");
+                    m.record_target(&id, "GET", 200, Duration::from_millis(5), "", 0, 0, &id);
+                }
+            });
+        }
+    });
+    let v = m.snapshot();
+    assert_eq!(v["services"].as_array().unwrap().len(), 1025);
+    assert_eq!(v["services"][0]["id"], OTHER);
+    assert_eq!(v["services"][0]["requests"], 2400 - 1024);
+    assert_eq!(v["apis"].as_array().unwrap().len(), 2049);
+    assert_eq!(v["apis"][0]["route"], OTHER);
+    assert_eq!(v["apis"][0]["method"], "*");
+    assert_eq!(v["apis"][0]["requests"], 2400 - 2048);
+}
