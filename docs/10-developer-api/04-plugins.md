@@ -5,9 +5,10 @@
 > - `plugins/sdk/src/lib.rs` — Rust 插件接口、并发限制与套接字生命周期
 > - `plugins/examples/src/bin/gatepine-auth.rs` — 独立 Bearer 验证
 > - `plugins/examples/src/bin/gatepine-meter.rs` — 单次完成事件去重和持久化
+> - `src/plugins/observations.rs`、`src/admin.rs` — 网关侧授权、报告占用和查询接口
 > - `scripts/plugin-smoke.py` — 两个真实插件进程、网关和回环上游的联调
 >
-> **维护提示** — 调整协议版本、默认权限、报告可靠性或网关超时时同步核对示例
+> **维护提示** — 调整协议版本、默认权限、报告可靠性、按 ID 观测或网关超时时同步核对示例
 > **最后验证** — 2027-01-01，按协议与源码核对。以下示例不涉及真实身份源或资金结算
 
 ## 一、选用哪个示例
@@ -73,7 +74,55 @@ sqlite3 -readonly "$base/state/usage.sqlite" \
   'SELECT request_id, route, consumer_policy, consumer, status, input_tokens, output_tokens FROM events ORDER BY rowid DESC LIMIT 10;'
 ```
 
-升级时先启动使用不同 ID 的插件，预览后切换策略。待旧流结束、完成通知处理完毕后再停旧进程。回退时保留可用的原插件，恢复对应策略版本。停用认证插件前先配置替代认证或停用入口。
+### 1、核对网关记录
+
+在测试终端运行以下命令，按提示输入具备 `metrics:read` 的[管理访问密钥](./02-access-keys.md)。示例使用默认回环管理地址，读取进程统计和插件状态，只打印启动时间、快照信息与测试插件的记录。旧版管理端可能不提供此接口。401 时检查凭据，403 时核对权限，404 时核对路径和网关版本。
+
+```bash
+python3 - <<'PY'
+from getpass import getpass
+from http.client import HTTPConnection
+from json import load
+
+conn = HTTPConnection("127.0.0.1", 9080, timeout=5)
+
+def metrics(path, token):
+    conn.request("GET", "/admin/v1/metrics" + path, headers={"Authorization": "Bearer " + token})
+    response = conn.getresponse()
+    if response.status != 200:
+        raise SystemExit(f"HTTP {response.status}")
+    if response.headers.get_content_type() != "application/json":
+        raise SystemExit("请核对管理接口路径和版本")
+    return load(response)
+
+try:
+    token = getpass("请输入管理访问密钥 ")
+    process = metrics("", token)
+    data = metrics("/plugins", token)
+    if not process["ready"] or process["revision"] != data["revision"]:
+        raise SystemExit("网关未就绪或版本发生变化，请核对发布结果再查询")
+    print("startedAt", process["startedAt"])
+    print({k: data[k] for k in ("enabled", "revision", "capacity", "evictions")})
+    rows = {row["id"]: row for row in data["rows"]}
+    for name in ("auth-v1", "meter-v1", "meter-v2"):
+        print(name, rows.get(name, "本次查询无此行"))
+finally:
+    conn.close()
+PY
+```
+
+在无其他测试流量的实例上，每次发出一个业务请求，再查询一次。查询本身不会发起授权、生成报告或创建插件样本。
+
+| 操作 | 预期变化 |
+|---|---|
+| 首次发布策略，尚未发出业务请求 | 对应 ID 的 `configured=true`。无历史样本时 `sampled=false`，最近结果和时间均为 `null` |
+| 依次省略 Bearer、传入格式合法但值错误的令牌、传入正确令牌 | `auth-v1` 的 `lastAuthorization` 依次为 `rejected`、`denied`、`allowed`。前两次都收到 401，只有后两次调用插件 |
+| 通过 `meter-v1` 发起长流 | 放行后 `inFlight` 回落，`reportPending` 仍占一个名额。流结束后，等待 `reportAcknowledged` 增加并核对上面的数据库记录 |
+| 可选换版演练。保持旧流，另起计量示例，使用 `meter-v2.sock` 和独立的测试数据库，切换策略并发布 | 若已移除所有旧引用，`meter-v1` 显示 `configured=false`。旧流结束时查看旧行的完成报告。新请求按新 ID 记录 |
+
+### 2、撤下示例进程
+
+先切换到已经启动的替代插件或停用相关入口。停用认证插件前确认替代认证生效。按[换版排空步骤](../04-modules/04-extensions.md)核对旧请求与未确认的报告。旧 ID 短暂归零后，持有旧快照的请求仍可能进入授权。确认示例进程不再被使用后，才执行下列命令。回退时先恢复原插件进程和持久状态，再恢复策略版本。
 
 ```bash
 kill -TERM "$auth_pid" "$meter_pid"
@@ -81,7 +130,7 @@ wait "$auth_pid"
 wait "$meter_pid"
 ```
 
-正常退出会清理自己绑定的套接字。若异常退出留下同名文件，进程会拒绝覆盖。确认旧进程已终止、路径确为本插件的失效套接字后，才可由运维人员移除该文件。
+上面的命令只停止初始两个进程。若另起了 `meter-v2`，结束演练时对它单独解除引用、核对排空并停止。正常退出会清理自己绑定的套接字。若异常退出留下同名文件，进程会拒绝覆盖。确认旧进程已终止、路径确为本插件的失效套接字后，才可由运维人员移除该文件。
 
 ## 三、实现自己的扩展
 

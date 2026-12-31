@@ -42,13 +42,38 @@ def counters(admin):
     return admin.call("/metrics")["plugins"]
 
 
-def settled(admin, count, pending=0):
+def plugins(admin, revision, *configured):
+    snapshot = admin.call("/metrics/plugins")
+    check(snapshot["enabled"] and snapshot["revision"] == revision and not snapshot["evictions"],
+          "plugin host or revision")
+    rows = {row["id"]: row for row in snapshot["rows"]}
+    check(len(rows) == len(snapshot["rows"])
+          and {name for name, row in rows.items() if row["configured"]} == set(configured),
+          "plugin references")
+    return rows
+
+
+def settled(admin, revision, *configured, first, second=0, pending=0):
+    # Only v1 can be streaming here. Check each meter against the global view
+    # before reading the two independent ledgers.
     def delivered():
         metrics = counters(admin)
-        return (metrics["reportAcknowledged"] == count and metrics["reportPending"] == pending
-                and metrics["reportFailed"] == 0)
+        if (metrics["reportAcknowledged"], metrics["reportPending"], metrics["reportFailed"]) != (
+                first + second, pending, 0):
+            return False
+        rows = plugins(admin, revision, *configured)
+        for name, count, held in (("meter-v1", first, pending), ("meter-v2", second, 0)):
+            if name == "meter-v2" and revision == 1:
+                check(name not in rows, "unreferenced socket was listed")
+                continue
+            row = rows[name]
+            if not (row["sampled"] and row["inFlight"] == 0 and row["reportPending"] == held
+                    and row["reportAcknowledged"] == count and row["reportFailed"] == 0
+                    and row["lastReport"] == ("acknowledged" if count else None)):
+                return False
+        return True
 
-    wait_until(delivered, "meter acknowledgement")
+    wait_until(delivered, "per-plugin meter acknowledgement")
 
 
 def ledger(version, expected):
@@ -67,9 +92,17 @@ def switch(admin, origin, values):
              "action": "proxy", "serviceId": "origin"}
     draft["routes"].append(probe)
     commit(admin, 0, draft)
+    mark("configured-plugins")
+    rows = plugins(admin, 1, "auth-v1", "meter-v1")
+    check(set(rows) == {"auth-v1", "meter-v1"} and not any(r["sampled"] for r in rows.values()),
+          "unused plugins")
     mark("auth")
     fetch(WEB, "/auth", 401)
+    check(plugins(admin, 1, "auth-v1", "meter-v1")["auth-v1"]["lastAuthorization"] == "rejected",
+          "local rejection")
     fetch(WEB, "/auth", 401, headers={"Authorization": "Bearer " + random_password()})
+    auth = plugins(admin, 1, "auth-v1", "meter-v1")["auth-v1"]
+    check(auth["lastAuthorization"] == "denied" and auth["denied"] == 2, "plugin denial")
     fetch(WEB, "/auth", headers={"Authorization": "Bearer " + values["token"]})
     check(origin.calls == ["/auth"] and not origin.leaked, "authorization forwarding")
 
@@ -85,12 +118,12 @@ def switch(admin, origin, values):
             old = stream.headers["X-Request-Id"]
             try:
                 mark("new-binding")
-                settled(admin, 0, pending=1)
+                settled(admin, 1, "auth-v1", "meter-v1", first=0, pending=1)
                 usage = next(p for p in draft["policies"] if p["id"] == "usage")
                 usage["plugin"]["id"] = "meter-v2"
                 commit(admin, 1, draft)
                 new = fetch(WEB, "/meter/new", headers=key)[0]["X-Request-Id"]
-                settled(admin, 1, pending=1)
+                settled(admin, 2, "auth-v1", "meter-v2", first=0, second=1, pending=1)
                 second = {new: ("2", "meter", "0", "0")}
                 mark("live-ledgers")
                 ledger("v2", second)
@@ -100,7 +133,7 @@ def switch(admin, origin, values):
             check(b"data: [DONE]" in stream.read(), "old stream ended early")
 
     mark("finished-ledgers")
-    settled(admin, 2)
+    settled(admin, 2, "auth-v1", "meter-v2", first=1, second=1)
     first = {old: ("1", "ai", "7", "3")}
     ledger("v1", first)
     ledger("v2", second)
@@ -110,7 +143,7 @@ def switch(admin, origin, values):
     check(result["revision"] == 3, "rollback revision")
     restored = fetch(WEB, "/meter/again", headers=key)[0]["X-Request-Id"]
     check(len({new, old, restored}) == 3, "unique request IDs")
-    settled(admin, 3)
+    settled(admin, 3, "auth-v1", "meter-v1", first=2, second=1)
     first[restored] = ("3", "meter", "0", "0")
     ledger("v1", first)
     ledger("v2", second)
@@ -123,7 +156,12 @@ def offline(admin, origin, values):
     fetch(WEB, "/meter/offline", 503, headers={"X-API-Key": values["team"]})
     fetch(WEB, "/probe")
     check(origin.calls == ["/probe"] and counters(admin)["unavailable"] >= 2, "offline behavior")
-    settled(admin, 3)
+    settled(admin, 3, "auth-v1", "meter-v1", first=2, second=1)
+    rows = plugins(admin, 3, "auth-v1", "meter-v1")
+    for name in ("auth-v1", "meter-v1"):
+        row = rows[name]
+        check(row["lastAuthorization"] == "offline" and row["unavailable"] == 1
+              and row["inFlight"] == row["reportPending"] == 0, "offline plugin drain")
     mark("remove-routes")
     current = admin.call("/config")
     check(current["revision"] == 3, "unexpected active state")
@@ -135,7 +173,7 @@ def offline(admin, origin, values):
         fetch(WEB, path, 404)
     fetch(WEB, "/probe")
     check(origin.calls == ["/probe", "/probe"], "disabled paths reached the origin")
-    settled(admin, 3)
+    settled(admin, 4, first=2, second=1)
 
 
 def main(phase):

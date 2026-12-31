@@ -2,10 +2,12 @@
 
 > **对应代码**
 > - `src/policy.rs`、`src/web.rs` — 业务策略与 HTTP 请求分派
+> - `plugins/sdk/src/lib.rs`、`src/plugins.rs`、`src/plugins/reports.rs` — 独立 Rust 进程、授权和完成报告
+> - `src/plugins/observations.rs`、`src/admin.rs` — 按 ID 记录授权、报告占用和换版时的配置引用
 > - `src/ai.rs`、`src/ai/stats.rs`、`src/llm.rs` — 模型入口、部署准入与用量记录
 >
 > **维护提示** — 扩展接口、插件安装方式、流式转换或计量口径变化时复核
-> **最后验证** — 2027-01-01，核对 GatePine `e21a72c` 源码、Higress v2.2.4 发行说明和各项目在线文档。未运行参考产品
+> **最后验证** — 2027-01-01，保留 GatePine `e21a72c` 的长流算例，按当前源码和接口契约静态复核本机插件，核对 Higress v2.2.4 发行说明与自定义插件文档。未运行参考产品
 
 ## 一、哪些能力应由网关掌握
 
@@ -22,11 +24,13 @@ GatePine 已有[命名策略和路由引用](./higress.md)、服务并发保护�
 
 ## 二、让 Rust 扩展可安装、可替换
 
-[Higress 自定义插件](https://higress.cn/docs/latest/plugins/custom/)允许独立分发 Wasm 产物。[v2.2.4 发行说明](https://github.com/higress-group/higress/releases/tag/v2.2.4)记录了插件版本、构建来源和内容摘要之间的联系。GatePine 可以先支持本地安装，记录扩展标识、协议版本、所需权限、产物摘要和部署版本。摘要可用于核对文件一致性，来源可信仍需单独确认。
+[Higress 自定义插件](https://higress.cn/docs/latest/plugins/custom/)通过独立镜像分发 Wasm 产物，用不同标签切换版本。[v2.2.4 发行说明](https://github.com/higress-group/higress/releases/tag/v2.2.4)记录了插件版本、构建来源和内容摘要之间的联系。GatePine 需要解决的具体问题是切换插件时怎样继续处理旧流的完成报告，同时让普通反代无须启动插件。
 
-1. **定义稳定的输入与输出。** [Rust 语言参考](https://doc.rust-lang.org/reference/items/external-blocks.html#abi)没有承诺原生 Rust ABI 稳定。独立编译的插件应使用带版本的消息或字节接口，避免跨动态库传递 Rust 对象。内部插件可以使用同一份业务用例验证结果。
-2. **按能力选择执行方式。** 连接外部账号或账本的逻辑适合独立部署，由网关限制并发、消息大小和期限。纯本地规则可以评估 [Rust 的最小 Wasm 目标](https://doc.rust-lang.org/rustc/platform-support/wasm32-unknown-unknown.html)，限制宿主接口、执行指令和线性内存。还要另测编译成本、实例数量和宿主缓冲。默认部署不要求外部运行服务。
-3. **按版本发布。** 预览时展示受影响路由、执行顺序和失效依赖。替换插件后，新请求采用新版本，在途请求沿用原有结果。回滚前检查旧产物是否可用。成熟插件转入核心时，复用相同的输入、错误与回归样例，避免新旧逻辑各扣一次。
+1. **协议与安装。** [Rust 语言参考](https://doc.rust-lang.org/reference/items/external-blocks.html#abi)没有承诺原生 Rust ABI 稳定。GatePine 的 [Rust SDK](../../10-developer-api/04-plugins.md)使用独立进程和带版本的本机消息，运维人员安装程序并核对来源。策略只选择受控目录中的插件 ID。未启用插件目录时没有插件队列或工作任务。
+2. **切换与回退。** 不同版本使用不同 ID。新请求按新快照选择插件，已获准的旧流在结束时仍向原 ID 报告。按[换版排空约定](../../09-archive/specs/2027-01-01-plugin-drain.md)保留最多 512 个 ID 的观测样本，优先保留仍持有授权或报告名额的项。按需查询当前策略引用和旧样本，常规指标只汇总全进程数据。
+3. **验收边界。** 同时运行两个版本，保持旧流并取消其中一条，检查报告归属、重试去重和旧进程回退。区分本机输入拒绝、插件业务拒绝、名额耗尽和通信故障。验证读取状态不会触发授权，换版前取得快照的请求仍可能在换版后进入旧插件。占用为零无法单独证明排空，收到确认也无法证明账款正确。
+
+若将成熟插件转入核心，保留同一组输入、错误和回归样例，避免新旧逻辑对一次请求重复计量。纯本地规则若考虑 [Rust 的最小 Wasm 目标](https://doc.rust-lang.org/rustc/platform-support/wasm32-unknown-unknown.html)，还需单独评估宿主接口、执行预算、线性内存与加载成本。当前本机插件接口不加载 Wasm 镜像。
 
 ## 三、从身份到用量的边界
 

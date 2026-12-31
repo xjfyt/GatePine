@@ -5,10 +5,11 @@
 > - `deploy/plugins/compose.yaml` — 独立演练栈和第二个计量实例
 > - `deploy/plugins/verify.py`、`deploy/plugins/check.py` — 临时项目管理及隔离回环检查
 > - `deploy/plugins/test_verify.py` — 本地引擎、挂载边界、凭据和清理范围回归
+> - `tests/test_plugin_drain.py` — 本机授权、跨版本报告、占用回收和样本容量回归
 > - `plugins/sdk/src/lib.rs`、`src/plugins.rs` — 目录权限、对端 UID 和通信约束
 >
 > **维护提示** — 改动容器用户、套接字路径、插件进程参数、上报语义或 SDK 时同步验证
-> **最后验证** — 2027-01-01，Python 3.9、3.12 各通过 5 项编排单测。macOS ARM64 独立进程跑通 3 次切换流程，Linux 容器通过认证、换版、账本归属、回切和停用。未对接业务账号
+> **最后验证** — 2027-01-01，macOS ARM64 上 Python 3.9、3.12 各通过 5 项编排单测，6 项按 ID 回归各连续通过 3 轮。独立 Rust 示例插件通过 3 轮双账本切换、回退和停用检查。Linux 容器已验证原切换流程。未对接业务账号
 
 ## 一、选用独立部署
 
@@ -41,10 +42,17 @@ python3 -B deploy/plugins/verify.py --gateway-image gatepine:local --plugin-imag
 
 单测不调用容器引擎。联测脚本创建随机命名的独立 Compose 项目和一次性测试凭据。运行前会输出项目名，正常完成返回零，依次显示 `PASS switch`、`PASS offline` 和 `PASS cleanup`。若任何断言失败，脚本返回非零并尝试回收本项目的检查进程、临时容器与数据卷，不删除镜像。强制终止后若有残留，按日志中的随机项目名和 `org.gatepine.plugin-check` 标签核对归属，只回收该次演练的资源。
 
-1. 在回环上游验证无效 Bearer 返回 401、有效 Bearer 能访问，后端收不到认证头。
-2. 第一版接收一个流式请求，客户端收到首个事件后保持连接。预览并发布新计量 ID。第二版接收另一个请求并先写入自己的数据库。
-3. 让旧流正常结束。核对第一版保存原请求 ID、原配置版本及上报用量，第二版没有该记录。回滚配置后，新请求再由第一版记录。
-4. 停止认证和第一版计量进程，受保护入口返回 503，独立入口继续工作。移除受保护路由和插件引用后，仍能访问独立入口。
+1. 发布后先核对已引用但未采样的插件。缺少 Bearer 和认证插件拒绝均返回 401，分别检查本地拒绝与插件拒绝。有效 Bearer 能访问，后端收不到认证头。
+2. `meter-v1` 接收一个流式请求，客户端收到首个事件后保持连接。切到 `meter-v2` 并发起新请求。此时旧 ID 已解除引用，仍占用一个报告名额。新 ID 应先归零，只有第二版账本写入新请求。
+3. 让旧流正常结束。确认旧 ID 报告占用也归零，第一版保存原请求 ID、原配置版本及上报用量，第二版没有该记录。回滚配置后，新请求再由第一版记录。
+4. 停止认证和第一版计量进程，受保护入口返回 503，两个 ID 分别记录离线且不遗留占用。移除受保护路由和插件引用后仍能访问独立入口，旧样本可继续查阅。
+
+在支持 Unix 域套接字的本机，也可单独运行下列回归。先构建当前网关，再用其绝对路径指定 `GATEPINE_TEST_BINARY`。未指定时测试会跳过。该命令使用临时目录、协议替身和回环上游，检查管理权限、同名合并、流取消和报告重试。其中两项分别占满 64 个授权位、在保留旧流时访问 512 个离线 ID，核对新请求的繁忙结果、取消后的资源回收，以及空闲样本淘汰。容器演练另用真实 Rust 插件和两份独立的 SQLite 账本核对投递结果。
+
+```bash
+cargo build --locked
+GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" python3 -B tests/test_plugin_drain.py
+```
 
 ## 三、手工运行与换版
 
@@ -63,13 +71,20 @@ docker compose -p gp-plugin-lab -f deploy/plugins/compose.yaml --profile upgrade
 
 1. 用[策略绑定示例](../04-modules/04-extensions.md)配置两个独立入口。认证采用 `credential: bearer`，计量同时绑定内置调用方凭据并启用 `report`。单条路由最多一个插件。
 2. 替换时先启动新进程，保留新的 ID 和独立套接字。可给第二版指定另一个本地镜像标签 `GP_PLUGIN_NEXT_IMAGE`。使用临时请求确认新进程正常。预览检查参数但不探测插件在线状态，验收需要实际业务请求。
-3. 切换目标策略的 `plugin.id` 并发布。排障时检查 `GET /admin/v1/metrics` 中的 `plugins`。确认旧流结束、旧账本已收到预期请求，核对 `reportPending` 和 `reportFailed` 后再停止旧进程。这两个计数覆盖整个网关。回退前确认旧进程和账本可用，按原生配置历史恢复。
+3. 切换目标策略的 `plugin.id` 并发布。用具备 `metrics:read` 的账号读取 [`GET /admin/v1/metrics/plugins`](../10-developer-api/01-management-api.md)，按下表复核后再停旧进程。回退前确认旧进程和账本可用，按原生配置历史恢复。
 4. 停用时先恢复其他认证方式或移除受保护路由，再撤除插件引用并排空旧流。仅停止容器会让绑定中的受保护请求返回 503。结束整个手工演练可使用下列命令。
 
 ```bash
 docker compose -p gp-plugin-lab -f deploy/plugins/compose.yaml --profile upgrade down
 unset GATEPINE_DEMO_BEARER GATEPINE_KEY_TEAM
 ```
+
+| 停旧进程前检查 | 如何判断 |
+|---|---|
+| 配置引用 | 核对 `revision` 和两个 ID 的 `configured`。旧 ID 仍为真时，排查其他策略，包括还没绑定路由的策略。同名 ID 的统计会合并 |
+| 授权和报告 | 观察旧 ID 的 `inFlight` 与 `reportPending`，两项都要回到零。旧流结束前可能只有报告名额仍被占用。全局 `/metrics` 的 `plugins` 还包含新版流量 |
+| 完成与失败 | 持续核对旧请求结束情况、`reportFailed` 的变化和插件侧账本。单次为零无法排除已取得旧配置、尚未开始授权的请求。报告失败也会释放占用 |
+| 缺少样本 | 重启会清空样本，超过 512 个 ID 后空闲样本可能被淘汰。旧 ID 消失或 `sampled=false` 时要靠旧请求和账本核对，不能据此确认全部投递成功 |
 
 ## 四、排查启动和计量问题
 
