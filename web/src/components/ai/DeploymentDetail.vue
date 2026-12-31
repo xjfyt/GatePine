@@ -76,7 +76,7 @@ const n = (value:number) => value.toLocaleString('zh-CN')
       <h3>调用方式</h3>
       <p>{{ route.id }} · {{ routeOrigin(config,route) || route.host }} · 监听器 {{ route.listenerId }}</p>
       <pre>{{ paths.join('\n') }}</pre>
-      <p>使用路由策略的调用密钥，通过 Bearer 或 X-API-Key 认证，二选一。模型名填写别名。</p>
+      <p>使用路由策略的调用密钥，通过 Bearer 或 X-API-Key 认证，二选一。模型名填写当前调用方获准使用的别名。</p>
       <p v-if="paths.some(path => path.endsWith('/embeddings'))">调用向量接口前，请确认上游模型支持向量化。</p>
       <p v-if="target.task==='responses'">Responses 仅支持无状态文本子集，请在 input 中直接提供内容。</p>
       <p v-if="Object.keys(route.headers).length">此路由还要求指定的请求头，请核对路由规则。</p>

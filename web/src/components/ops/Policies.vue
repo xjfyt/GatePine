@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ArrowUpRight, Gauge, Globe2, Info, Layers3, Pencil, Plus, Search, ShieldCheck, SlidersHorizontal, Trash2 } from 'lucide-vue-next'
+import { ArrowUpRight, Gauge, Globe2, Info, Layers3, Pencil, Plus, Search, ShieldCheck, SlidersHorizontal, Trash2, UsersRound } from 'lucide-vue-next'
 import Pager from './Pager.vue'
 import SearchBar from './Search.vue'
 import type { Context, Policy } from '../../types'
 import Dialog from './Dialog.vue'
 import PolicyHeaders from './PolicyHeaders.vue'
 import PolicyCors from './PolicyCors.vue'
+import PolicyConsumers from './PolicyConsumers.vue'
 import {
+  authConflict, consumerRows, consumerFields, ConsumerIssue, type ConsumerRow,
   corsConflict, corsDraft, corsFields, headerFields, headerRows, parseAddresses,
   policyOrigins, policyTerms, removesAiKey, type HeaderRow,
 } from './PolicyRules'
@@ -21,6 +23,7 @@ const keyword = ref('')
 const group = ref('')
 const fields = [
   { id: 'access', icon: ShieldCheck, title: '访问控制', detail: 'IP 黑白名单与 API Key' },
+  { id: 'consumers', icon: UsersRound, title: '业务调用方', detail: '独立凭据、额度与模型授权' },
   { id: 'limits', icon: Gauge, title: '流量限制', detail: '请求速率与正文大小' },
   { id: 'cors', icon: Globe2, title: '跨域 CORS', detail: '多来源、凭据与预检' },
   { id: 'headers', icon: SlidersHorizontal, title: '头改写', detail: '请求头和响应头' },
@@ -38,6 +41,10 @@ const request = ref<HeaderRow[]>([])
 const response = ref<HeaderRow[]>([])
 const ipText = ref('')
 const denyText = ref('')
+const consumers = ref<ConsumerRow[]>([])
+const consumerIndex = ref(0)
+const otherConsumers = computed(() => config.value.policies.reduce(
+  (sum, p) => sum + (p.id === sourceId.value ? 0 : p.consumers?.length ?? 0), 0))
 function blank(): Policy {
   return {
     id: '', allowIps: [], ratePerSecond: 0, maxBodyBytes: 0, apiKeyEnv: '',
@@ -55,6 +62,7 @@ function features(p: Policy) {
   if (p.allowIps.length) add('access', 'IP 白名单')
   if (p.denyIps?.length) add('access', 'IP 黑名单')
   if (p.apiKeyEnv) add('access', 'API Key')
+  if (p.consumers?.length) add('consumers', p.consumers.length + ' 个调用方')
   if (p.ratePerSecond) add('limits', p.ratePerSecond + ' 次/秒')
   if (p.maxBodyBytes) add('limits', '正文限制')
   if (origins.length) add('cors', origins[0] === '*' ? 'CORS · 所有来源' : 'CORS · ' + origins.length + ' 个来源')
@@ -94,6 +102,10 @@ const aiBound = computed(() => {
   const selected = new Set(bound.value)
   return eligible.value.some(r => r.action === 'ai' && selected.has(r.id))
 })
+const aliases = computed(() => {
+  const selected = new Set(bound.value)
+  return [...new Set((config.value.aiTargets ?? []).filter(t => selected.has(t.routeId)).map(t => t.alias))]
+})
 const options = computed(() => {
   const selected=onlyBound.value ? new Set(bound.value) : undefined
   return eligible.value.filter(r => (!selected || selected.has(r.id)) &&
@@ -106,6 +118,8 @@ function open(source?: Policy, tab = 'access') {
   section.value = tab
   ipText.value = form.value.allowIps.join('\n')
   denyText.value = (form.value.denyIps ?? []).join('\n')
+  consumers.value = consumerRows(form.value.consumers)
+  consumerIndex.value = 0
   cors.value = corsDraft(form.value)
   if (!source && tab==='cors') cors.value.mode='specific'
   request.value = headerRows(form.value.requestHeaders, form.value.removeRequestHeaders)
@@ -146,6 +160,10 @@ function save() {
     p.allowIps = parseAddresses(ipText.value, 'IP 白名单')
     p.denyIps = parseAddresses(denyText.value, 'IP 黑名单')
     if (p.apiKeyEnv && !/^GATEPINE_KEY_[A-Z0-9_]{1,115}$/.test(p.apiKeyEnv)) throw Error('密钥引用应以 GATEPINE_KEY_ 开头，仅限大写字母、数字和下划线，最多 128 位')
+    tab = 'consumers'
+    if (consumers.value.length)
+      p.consumers = consumerFields(consumers.value, p.apiKeyEnv, otherConsumers.value)
+    else delete p.consumers
     tab = 'limits'
     if (!Number.isInteger(p.ratePerSecond) || p.ratePerSecond < 0 || p.ratePerSecond > 1000000) throw Error('每秒请求数需为 0–1000000 的整数')
     if (!Number.isSafeInteger(p.maxBodyBytes) || p.maxBodyBytes < 0 || p.maxBodyBytes > 17179869184) throw Error('正文上限需为非负整数，最多 16 GiB')
@@ -168,7 +186,7 @@ function save() {
     for (const route of eligible.value) {
       if (removesAiKey(route,policies,p,selected.has(route.id))) {
         if (selected.has(route.id)) tab='access'
-        throw Error('AI 路由 '+route.id+' 至少需要一项 API Key 策略，请保留密钥引用或先绑定另一项鉴权策略。')
+        throw Error('AI 路由 '+route.id+' 需要 API Key 或业务调用方。请保留鉴权规则或调整路由绑定。')
       }
       if (!selected.has(route.id)) continue
       const existing = route.policyIds.filter(id => id !== p.id)
@@ -177,8 +195,8 @@ function save() {
         const rule = policies.get(id)
         if (!rule || checked.has(id)) continue
         checked.add(id)
-        if (p.apiKeyEnv && rule.apiKeyEnv && rule.apiKeyEnv !== p.apiKeyEnv)
-          throw Error('路由 ' + route.id + ' 的策略 ' + id + ' 已指定另一 API Key')
+        if (authConflict(p, rule))
+          throw Error('路由 ' + route.id + ' 的策略 ' + id + ' 已设置鉴权。每条路由只能使用一组调用方或同一 API Key。')
         if (corsConflict(p, rule))
           throw Error('路由 ' + route.id + ' 的策略 ' + id + ' 的跨域规则不同，请先统一设置')
       }
@@ -193,6 +211,7 @@ function save() {
     dialog.value = undefined
     props.ctx.toast('策略已加入草案，发布后生效', 'success')
   } catch (e) {
+    if (e instanceof ConsumerIssue) consumerIndex.value = e.index
     section.value = tab
     error.value = message(e)
   }
@@ -281,12 +300,17 @@ const { page, visible } = usePage(keyword, group)
           <span class="ops-tip">拒绝匹配的地址，优先于白名单。</span>
         </label>
       </div>
-      <div class="policy-tip"><Info :size="15"/><span>按直连客户端 IP 判定。每行一个 IPv4、IPv6 或 CIDR，每份清单最多 256 项。服务上的访问限制仍然生效。</span></div>
-      <label>API Key 环境变量
+      <div class="policy-tip"><Info :size="15"/><span>默认使用直连 IP。监听器信任前置代理时，按解析出的来源 IP 判定。每行一个 IPv4、IPv6 或 CIDR，每份清单最多 256 项。服务上的访问限制仍然生效。</span></div>
+      <button v-if="consumers.length" type="button" class="op-btn" @click="section = 'consumers'">
+        <UsersRound :size="15" />查看 {{ consumers.length }} 个业务调用方<ArrowUpRight :size="14" />
+      </button>
+      <label v-else>API Key 环境变量
         <input v-model.trim="form.apiKeyEnv" :readonly="readOnly" placeholder="GATEPINE_KEY_PORTAL" maxlength="128" :spellcheck="false">
-        <span class="ops-tip">只填服务器环境变量名。客户端使用 X-API-Key，AI 路由也可改用 Bearer。普通路由留空时关闭此项校验。</span>
+        <span class="ops-tip">只填服务器环境变量名。客户端使用 X-API-Key，AI 路由也可用 Bearer。需分别授权时，请在「业务调用方」中配置。</span>
       </label>
     </template>
+    <PolicyConsumers v-else-if="section === 'consumers'" v-model:index="consumerIndex"
+      v-model:single="form.apiKeyEnv" :rows="consumers" :others="otherConsumers" :aliases="aliases" :read-only="readOnly"/>
     <template v-else-if="section === 'limits'">
       <div class="ops-grid">
         <label>每秒请求数<input v-model.number="form.ratePerSecond" type="number" min="0" step="1" :readonly="readOnly"></label>
@@ -381,6 +405,13 @@ const { page, visible } = usePage(keyword, group)
   .policy-start-icon { grid-row:span 2; margin:0 }
   .policy-start-arrow { position:static; grid-column:3; grid-row:1 / span 2 }
   .policy-tabs button {flex:1 1 29%;font-size:12px;padding:7px 4px;gap:3px}
+}
+@media(max-width:680px) {
+  .policy-tabs { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)) }
+  .policy-tabs button { padding:8px 2px; font-size:12px; gap:3px }
+}
+@media(max-width:380px) {
+  .policy-tabs button svg { display:none }
 }
 @container ops (max-width:760px) {
   .ops-scroll td:first-child {grid-column:1/3}

@@ -1,7 +1,8 @@
 // Run from web/ with Node 24 using node --test src/components/ops/PolicyRules.test.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { parseAddresses, corsDraft, corsFields, corsConflict, removesAiKey, headerRows, headerFields, policyTerms } from './PolicyRules.ts'
+import { parseAddresses, corsDraft, corsFields, corsConflict, removesAiKey, headerRows, headerFields, policyTerms,
+  authConflict, consumerRows, consumerFields, ConsumerIssue } from './PolicyRules.ts'
 
 test('an authenticated AI route retains a keyed policy after edits or unbinding', () => {
   const next={id:'key',apiKeyEnv:'GATEPINE_KEY_CHAT'}
@@ -22,6 +23,80 @@ const empty = { corsOrigin: '', corsOrigins: [], corsHeaders: [], corsCredential
 const draft = { mode: 'specific', origins: spa, headers: '', credentials: false, maxAge: 0 }
 // All validation failures must be actionable by the Chinese console.
 const validation = { name: 'Error', message: /\p{Script=Han}/u }
+
+const customer = {id:'orders',note:'订单',keyEnvs:['GATEPINE_KEY_APP','GATEPINE_KEY_APP_V2'],rpm:60,models:['team/model:1']}
+const callerPolicy = {id:'teams',apiKeyEnv:'',consumers:[customer]}
+const caller = consumerRows([customer])[0]
+
+test('caller edits preserve the source, normalize lists and support overlapping rotation keys', () => {
+  assert.deepEqual(consumerRows(), [])
+  assert.deepEqual(consumerFields([caller], '', 0), [customer])
+  const [draft] = consumerRows([customer])
+  draft.keyEnvs = 'GATEPINE_KEY_APP_V2， GATEPINE_KEY_APP_V3\n'
+  draft.models = 'chat\n team/model:1, embedding_2027'
+  assert.deepEqual(consumerFields([draft], '', 0), [{
+    ...customer, keyEnvs:['GATEPINE_KEY_APP_V2','GATEPINE_KEY_APP_V3'], models:['chat','team/model:1','embedding_2027'],
+  }])
+  assert.equal(customer.keyEnvs[0],'GATEPINE_KEY_APP')
+  assert.deepEqual(customer.models,['team/model:1'])
+  assert.deepEqual(consumerFields([{...caller,note:'',models:'',rpm:0}], '', 0), [
+    {id:'orders', keyEnvs:customer.keyEnvs, models:[], rpm:0},
+  ])
+})
+
+test('caller groups and single-key policies cannot share a route or leave an AI route unprotected', () => {
+  const key = {id:'teams',apiKeyEnv:'GATEPINE_KEY_APP'}
+  const blank = {id:'teams',apiKeyEnv:''}
+  const ai = {action:'ai',policyIds:['teams']}
+  for (const [a,b,conflict] of [
+    [key,key,false],[key,{...key,apiKeyEnv:'GATEPINE_KEY_OTHER'},true],
+    [key,callerPolicy,true],[blank,callerPolicy,false],[callerPolicy,callerPolicy,true],
+  ]) {
+    assert.equal(authConflict(a,b),conflict)
+    assert.equal(authConflict(b,a),conflict)
+  }
+  assert.equal(removesAiKey(ai,new Map([['teams',key]]),callerPolicy,true),false)
+  const map = new Map([['teams',callerPolicy]])
+  assert.equal(removesAiKey(ai,map,key,true),false)
+  assert.equal(removesAiKey(ai,map,callerPolicy,false),true)
+  assert.equal(removesAiKey(ai,map,blank,true),true)
+  assert.throws(() => consumerFields([caller], key.apiKeyEnv,0),validation)
+})
+
+test('invalid callers report the correct row without including supplied credentials', () => {
+  const errors = [
+    {id:'orders'}, {id:'.'}, {id:'..'}, {id:'a'.repeat(65)}, {id:'无效'}, {note:'\n'}, {note:'\u2028'}, {note:'a'.repeat(513)},
+    {keyEnvs:''}, {keyEnvs:'GATEPINE_KEY_APP'}, {keyEnvs:'GATEPINE_KEY_B,GATEPINE_KEY_B'},
+    {keyEnvs:'GATEPINE_KEY_'}, {keyEnvs:'GATEPINE_KEY_' + 'A'.repeat(116)},
+    {keyEnvs:'paste-test-do-not-echo'}, {keyEnvs:'GATEPINE_AI_PROVIDER'},
+    {keyEnvs:Array.from({length:5},(_,n) => 'GATEPINE_KEY_' + n).join(',')},
+    {rpm:-1},{rpm:1.2},{rpm:1_000_001},{rpm:NaN},{rpm:''},
+    ...['org//model','/','..','a/./b','x..y','a b','a,a',',','x'.repeat(129),
+      Array.from({length:129},(_,n)=>String(n)).join(',')].map(models => ({models})),
+  ]
+  for (const item of errors) {
+    const next = {...caller,id:'portal',keyEnvs:'GATEPINE_KEY_PORTAL',...item}
+    assert.throws(() => consumerFields([caller,next], '',0), error => {
+      assert.ok(error instanceof ConsumerIssue)
+      assert.equal(error.index,1)
+      assert.doesNotMatch(error.message,/paste-test-do-not-echo/)
+      assert.match(error.message,/第 2 项/)
+      return true
+    })
+  }
+})
+
+test('consumer group and total capacity include the edited group exactly once', () => {
+  const group = Array.from({length:64}, (_,n) => ({...caller,id:'u'+n,keyEnvs:'GATEPINE_KEY_' + n}))
+  group[0] = {
+    id:'a'.repeat(64), note:'😀'.repeat(512), rpm:1_000_000,
+    keyEnvs:Array.from({length:4},(_,n) => 'GATEPINE_KEY_' + 'A'.repeat(114) + n).join(','),
+    models:Array.from({length:128},(_,n) => 'x'.repeat(125) + n).join(','),
+  }
+  assert.equal(consumerFields(group,'',960).length,64)
+  assert.throws(() => consumerFields(group,'',961), /1024/)
+  assert.throws(() => consumerFields([...group,caller],'',0), /64/)
+})
 
 test('IP lists trim, split by mixed separators and deduplicate in original order', () => {
   const text = '  2001:db8::/48, 192.0.2.1  ::1\r\n192.0.2.1，10.0.0.0/8\n'
@@ -212,4 +287,7 @@ test('policy search includes notes and header names but never header values', ()
   for (const term of ['gateway','订单团队','x-team','x-client','server']) assert.ok(terms.includes(term))
   assert.ok(!terms.includes('internal'))
   assert.ok(policyTerms(p).includes('gateway'))
+  const callers = policyTerms({...p,...callerPolicy})
+  for (const term of ['orders','订单','team/model:1']) assert.ok(callers.includes(term))
+  assert.ok(!callers.includes(customer.keyEnvs[0]))
 })

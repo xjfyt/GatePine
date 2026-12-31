@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { compareItems, compareConfigs } from './ReleaseDiff.ts'
+import { compareItems, compareConfigs, fieldLabel } from './ReleaseDiff.ts'
+
+test('consumer rotation is visible as a localized field change without any key reference', () => {
+  const policy = key => ({id:'rule',consumers:[{id:'tenant',keyEnvs:[key]}]})
+  const {items} = compareItems([policy('GATEPINE_KEY_ONE')],[policy('GATEPINE_KEY_TWO')])
+  assert.deepEqual(items[0].fields.map(fieldLabel),['业务调用方'])
+  assert.doesNotMatch(JSON.stringify(items),/GATEPINE_KEY/)
+  assert.equal(fieldLabel('trustedProxies'),'可信代理')
+  assert.equal(fieldLabel('responseIdleMs'),'响应体空闲超时')
+  assert.equal(fieldLabel('unknownOption'),'unknownOption')
+})
 
 test('compares the selected version against the draft, keeping only names and notes', () => {
   const before = [{id:'alpha',weight:1},{id:'beta',note:'旧说明'},{id:'delta'}]

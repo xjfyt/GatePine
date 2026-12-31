@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { ArrowRight, ChevronDown, FileJson2 } from 'lucide-vue-next'
 import type { Config } from '../../types'
-import { compareConfigs } from './ReleaseDiff'
+import { compareConfigs, fieldLabel } from './ReleaseDiff'
 import { matches } from './shared'
 
 const props = defineProps<{ base:Config; snapshot:Config; current:number; version:number; dirty:boolean }>()
@@ -16,7 +16,7 @@ const json=ref(false)
 const shown=computed(()=>groups.value.map(group=>({
   ...group,
   rows:group.items.filter(item=>(!changedOnly.value || item.change!=='same') &&
-    matches(query.value,item.id,item.note || '',group.label,...(item.fields ?? []))),
+    matches(query.value,item.id,item.note || '',group.label,...(item.fields ?? []).flatMap(key=>[key,fieldLabel(key)]))),
 })).filter(group=>group.rows.length || (group.reordered && changedOnly.value && !query.value)))
 </script>
 <template>
@@ -33,7 +33,7 @@ const shown=computed(()=>groups.value.map(group=>({
       <div v-for="row in group.rows.slice(0,expanded[group.key] ?? 8)" :key="row.id" class="resource">
         <span :class="row.change">
           <code>{{ row.id }}</code><small v-if="row.note">{{ row.note }}</small>
-          <small v-if="row.fields" class="fields">变更字段 · {{ row.fields.join('、') }}</small>
+          <small v-if="row.fields" class="fields">变更字段 · {{ row.fields.map(fieldLabel).join('、') }}</small>
         </span>
         <small v-if="row.change!=='same'" :class="['op-tag',row.change]">{{ states[row.change] }}</small>
       </div>

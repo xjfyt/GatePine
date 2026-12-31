@@ -36,7 +36,7 @@ defineEmits<{navigate:[page:string];create:[]}>()
     </div>
     <div class="step">
       <i><Route :size="19"/></i>
-      <div><h3>创建 AI 路由</h3><p>{{ routes ? '已有 ' + routes + ' 条 AI 路由。每条路由至少需要一个部署。' : '选择「AI 网关」动作，并绑定含 API Key 的调用策略。' }}</p></div>
+      <div><h3>创建 AI 路由</h3><p>{{ routes ? '已有 ' + routes + ' 条 AI 路由。每条路由至少需要一个部署。' : '选择「AI 网关」动作，绑定含 API Key 或业务调用方的策略。' }}</p></div>
       <button @click="$emit('navigate','routes')">路由规则<ChevronRight :size="14"/></button>
     </div>
     <div class="step">

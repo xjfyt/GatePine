@@ -68,7 +68,10 @@ export function deploymentIssue(t:AiTarget, config:Config, original?:string) {
   if (targets.some(x => x.id === t.id && x.id !== original)) return '部署标识已被占用。'
   const route = config.routes.find(r => r.action === 'ai' && r.id === t.routeId)
   if (!route) return '请选择一条 AI 路由。'
-  if (!config.policies.some(p => route.policyIds.includes(p.id) && p.apiKeyEnv)) return '请先为 AI 路由绑定含 API Key 的访问策略。'
+  const auth = config.policies.filter(p => route.policyIds.includes(p.id) && (p.apiKeyEnv || p.consumers?.length))
+  if (!auth.length) return '请先为 AI 路由绑定含 API Key 或业务调用方的访问策略。'
+  if (auth.some(p => p.consumers?.length && (auth.length > 1 || p.apiKeyEnv)) ||
+      new Set(auth.map(p => p.apiKeyEnv)).size > 1) return '每条 AI 路由只能使用一组业务调用方或同一 API Key。'
   if (!Object.hasOwn(protocols,t.provider)) return '请选择支持的供应商协议。'
   if (t.task !== undefined && t.task !== '' && !Object.hasOwn(taskLabels,t.task)) return '请选择支持的任务类型。'
   if (t.provider !== 'openai' && t.task && t.task !== 'chat') return '向量和 Responses 仅可用于 OpenAI 兼容协议。'

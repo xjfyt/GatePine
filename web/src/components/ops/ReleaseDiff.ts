@@ -8,6 +8,13 @@ const resources = {
 type Resource = { id:string; note?:string }
 type Change = 'added' | 'removed' | 'modified' | 'same'
 export type CompareItem = Resource & { change:Change; fields?:string[] }
+const labels = new Map([
+  ['trustedProxies','可信代理'], ['maxInFlight','服务并发上限'], ['responseIdleMs','响应体空闲超时'],
+  ['requestId','生成请求 ID'], ['consumers','业务调用方'], ['apiKeyEnv','API Key 环境变量'],
+])
+export function fieldLabel(key:string) {
+  return labels.get(key) ?? key
+}
 
 // Header maps and other objects can arrive in different key orders. Arrays
 // remain ordered, e.g. endpoint preference and the sequence of route policies.

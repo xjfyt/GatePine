@@ -48,6 +48,19 @@ test('provider reference and origin match runtime convention including explicit 
   }
 })
 
+test('deployment accepts consumer authentication and rejects ambiguous auth policies', () => {
+  const group = {id:'auth',apiKeyEnv:'',consumers:[{id:'orders',models:[],keyEnvs:['GATEPINE_KEY_APP'],rpm:60}]}
+  const legacy = {id:'fallback',apiKeyEnv:'GATEPINE_KEY_OTHER'}
+  const draft = {...config,routes:[{...route,policyIds:['auth','fallback']}]}
+  const issue = (...policies) => deploymentIssue(target,{...draft,policies})
+  assert.equal(issue(group),'')
+  assert.equal(issue(group,{id:'fallback',apiKeyEnv:''}),'')
+  assert.match(issue({...group,consumers:[]}),/API Key/)
+  assert.match(issue(group,legacy),/只能/)
+  assert.match(issue(group,{...group,id:'fallback'}),/只能/)
+  assert.match(issue({...group,apiKeyEnv:legacy.apiKeyEnv}),/只能/)
+})
+
 test('deployment rejects unresolved references, invalid model names, paths and limits', () => {
   assert.equal(deploymentIssue(target,config),'')
   const change = edit => deploymentIssue({...target,...edit},config)

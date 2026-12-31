@@ -1,16 +1,74 @@
-import type { Policy, Route } from '../../types'
+import type { Consumer, Policy, Route } from '../../types'
+
+type Auth = Pick<Policy,'apiKeyEnv'|'consumers'>
+
+function authenticated(p?: Auth) {
+  return Boolean(p?.apiKeyEnv || p?.consumers?.length)
+}
+
+export function authConflict(a: Auth, b: Auth) {
+  return authenticated(a) && authenticated(b) &&
+    Boolean(a.consumers?.length || b.consumers?.length || a.apiKeyEnv !== b.apiKeyEnv)
+}
 
 // Only prevent the loss of an existing binding. A draft route that is still
 // being assembled remains editable until server-side publish validation.
 export function removesAiKey(
   route:Pick<Route,'action'|'policyIds'>,
-  policies:ReadonlyMap<string,Pick<Policy,'apiKeyEnv'>>,
-  next:Pick<Policy,'id'|'apiKeyEnv'>,
+  policies:ReadonlyMap<string,Auth>,
+  next:Auth & {id:string},
   bound:boolean,
 ) {
-  return route.action==='ai' && !!policies.get(next.id)?.apiKeyEnv &&
-    route.policyIds.includes(next.id) && (!bound || !next.apiKeyEnv) &&
-    !route.policyIds.some(id=>id!==next.id && policies.get(id)?.apiKeyEnv)
+  return route.action==='ai' && authenticated(policies.get(next.id)) &&
+    route.policyIds.includes(next.id) && (!bound || !authenticated(next)) &&
+    !route.policyIds.some(id=>id!==next.id && authenticated(policies.get(id)))
+}
+
+export type ConsumerRow = { id:string; note:string; keyEnvs:string; models:string; rpm:number }
+export function consumerRows(consumers: Consumer[] = []): ConsumerRow[] {
+  return consumers.map(c => ({
+    id:c.id, note:c.note ?? '', keyEnvs:c.keyEnvs.join('\n'), models:c.models.join('\n'), rpm:c.rpm,
+  }))
+}
+
+export class ConsumerIssue extends Error {
+  index: number
+  constructor(index: number, message: string) {
+    super('调用方第 ' + (index + 1) + ' 项' + message)
+    this.index = index
+  }
+}
+
+export function consumerFields(rows: ConsumerRow[], apiKeyEnv: string, others: number): Consumer[] {
+  if (rows.length && apiKeyEnv) throw Error('请先清空「访问控制」中的 API Key 环境变量，或移除业务调用方。')
+  if (rows.length > 64) throw Error('每个策略最多允许 64 个调用方。')
+  if (rows.length + others > 1024) throw Error('全部策略合计最多允许 1024 个调用方。')
+  const ids = new Set<string>()
+  const keys = new Set<string>()
+  return rows.map(({id,note,keyEnvs:refs,models:aliases,rpm}, i) => {
+    if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(id) || id === '.' || id === '..')
+      throw new ConsumerIssue(i, '标识需为 1–64 位英文字母、数字、点、横线或下划线，不能为 . 或 ..。')
+    if (ids.has(id)) throw new ConsumerIssue(i, '标识重复。')
+    ids.add(id)
+    if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(note) || [...note].length > 512)
+      throw new ConsumerIssue(i, '备注需为单行文字，最多 512 个字符。')
+    const keyEnvs = entries(refs)
+    if (keyEnvs.length < 1 || keyEnvs.length > 4 || keyEnvs.some(k => !/^GATEPINE_KEY_[A-Z0-9_]{1,115}$/.test(k)))
+      throw new ConsumerIssue(i, '需要 1–4 个以 GATEPINE_KEY_ 开头的环境变量名，只允许大写字母、数字和下划线，每个最多 128 位。')
+    for (const key of keyEnvs) {
+      if (keys.has(key)) throw new ConsumerIssue(i, '密钥环境变量名在同一策略中不能重复。')
+      keys.add(key)
+    }
+    const models = entries(aliases)
+    if ((aliases.trim() && !models.length) || models.length > 128 || new Set(models).size !== models.length)
+      throw new ConsumerIssue(i, '最多允许 128 个不同的模型别名，留空表示不限。')
+    if (models.some(name => !/^[\w.:/-]{1,128}$/.test(name) || name.includes('..') ||
+        name.split('/').some(segment => !segment || segment === '.')))
+      throw new ConsumerIssue(i, '模型别名需为 1–128 位英文、数字或 . _ : / - ，请检查路径分隔符。')
+    if (!Number.isInteger(rpm) || rpm < 0 || rpm > 1_000_000)
+      throw new ConsumerIssue(i, '每分钟请求数需为 0–1,000,000 的整数。')
+    return {id, ...(note ? {note} : {}), keyEnvs, models, rpm}
+  })
 }
 
 export interface CorsDraft {
@@ -169,6 +227,7 @@ export function headerFields(rows: HeaderRow[], label: string) {
 export function policyTerms(p: Policy) {
   return [
     p.id, p.note ?? '', p.apiKeyEnv, ...policyOrigins(p), ...p.allowIps, ...(p.denyIps ?? []),
+    ...(p.consumers ?? []).flatMap(c => [c.id, c.note ?? '', ...c.models]),
     ...Object.keys(p.requestHeaders), ...Object.keys(p.responseHeaders),
     ...(p.removeRequestHeaders ?? []), ...(p.removeResponseHeaders ?? []),
   ]
