@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = ["wire", "sdk", "examples"]
+
+[profile.release]
+strip = true
+lto = "thin"
+
+[profile.dev]
+debug = 0

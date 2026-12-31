@@ -1,4 +1,5 @@
 /target/
+/plugins/target/
 /work/
 /data/
 /web/dist/
