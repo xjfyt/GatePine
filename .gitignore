@@ -1,0 +1,16 @@
+/target/
+/work/
+/data/
+/web/dist/
+/web/node_modules/
+/web/.vite/
+.DS_Store
+*.tsbuildinfo
+*.db*
+*.sqlite*
+*.pem
+*.key
+*.log
+.env*
+!.env.example
+__pycache__/
