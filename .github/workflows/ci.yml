@@ -35,7 +35,7 @@ jobs:
         working-directory: web
         run: |
           npm ci --no-audit --no-fund
-          node --test src/components/net/resources.test.mjs
+          node --test src/components/*/*.test.mjs
           npm run build
           test -s dist/index.html
       - name: Select Rust toolchain
@@ -58,3 +58,9 @@ jobs:
           py="$RUNNER_TEMP/gatepine-protocols/bin/python"
           "$py" -m pip install --only-binary=:all: grpcio==1.76.0 websockets==15.0.1
           "$py" scripts/protocols.py --binary target/debug/gatepine --reloads 3
+      - name: Exercise the embedded console and single sign-on
+        run: |
+          npm ci --no-audit --no-fund
+          node_modules/.bin/playwright-core install --with-deps --only-shell chromium
+          node scripts/console-smoke.mjs target/debug/gatepine
+          node scripts/oidc-smoke.mjs target/debug/gatepine

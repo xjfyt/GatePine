@@ -6,7 +6,7 @@ import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { spawn } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -82,10 +82,8 @@ const provider=createServer(async(req,res)=>{
 })
 const issuer=await listen(provider)
 const account={username:'localowner',password:random()}
-let bearer
 async function api(path,body,method=body?'POST':'GET'){
  const headers={'content-type':'application/json'}
- if(bearer)headers.Authorization='Bearer '+bearer
  const res=await fetch(origin+'/admin/v1/'+path,{method,headers,body:body?JSON.stringify(body):undefined})
  assert.ok(res.ok,path+' HTTP '+res.status)
  return res.status===204?null:res.json()
@@ -110,6 +108,52 @@ async function stop(){
   await end
  }
 }
+async function screenshot(page, name) {
+ const dir=process.env.GATEPINE_SCREENSHOTS
+ if(!dir)return
+ await mkdir(dir,{recursive:true})
+ await page.screenshot({path:join(dir,name+'.png'),animations:'disabled'})
+}
+async function members(){
+ const page=await browser.newPage({viewport:{width:1440,height:940},locale:'zh-CN'})
+ page.setDefaultTimeout(12000)
+ page.on('pageerror',e=>errors.push(e.name))
+ await page.goto(origin)
+ await page.locator('input[name=username]').waitFor()
+ await screenshot(page,'sso')
+ await page.locator('input[name=username]').fill(account.username)
+ await page.locator('input[name=password]').fill(account.password)
+ await page.locator('form button[type=submit]').click()
+ await page.locator('nav a[href="#users"]').click()
+ const dialog=page.locator('dialog[open]')
+ const row=page.locator('tbody tr').filter({hasText:'linked'})
+ const click=(root,name)=>root.getByRole('button',{name,exact:true}).click()
+ const save=async(name)=>{
+   const saved=page.waitForResponse(r=>r.url().endsWith('/users/linked') && r.request().method()==='PUT')
+   await click(dialog,name)
+   assert.ok((await saved).ok(),'member change rejected')
+   await dialog.waitFor({state:'hidden'})
+ }
+ await click(page,'创建账号')
+ await dialog.getByLabel('账号名称').fill('linked')
+ await dialog.getByLabel('管理角色').selectOption('operator')
+ await click(dialog,'绑定 SSO')
+ await dialog.getByPlaceholder(/填写身份提供方/).fill(subject)
+ await save('创建账号')
+ await row.getByText('运维人员').waitFor()
+ await screenshot(page,'members')
+ await login('运维人员')
+ await click(row,'编辑')
+ await dialog.getByLabel('管理角色').selectOption('viewer')
+ await save('保存更改')
+ await row.getByText('观察者').waitFor()
+ await login('观察者')
+ await click(row,'停用')
+ await save('停用账号')
+ await row.getByText('已停用').waitFor()
+ await login(null)
+ await page.close()
+}
 async function login(expected){
  const context=await browser.newContext()
  try{
@@ -125,6 +169,7 @@ async function login(expected){
     await page.locator('nav').waitFor()
     const profile=await page.locator('.gp-profile').innerText()
     assert.ok(profile.includes(expected),'unexpected SSO role')
+    assert.equal(await page.locator('nav a[href="#users"], nav a[href="#keys"]').count(),0)
     assert.ok(!page.url().includes('?'))
   }
  }finally{await context.close()}
@@ -132,15 +177,10 @@ async function login(expected){
 try{
  const status=await start(false)
  assert.equal(status.initialized,false)
- bearer=(await api('bootstrap',account)).token
+ await api('bootstrap',account)
  browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH || undefined})
  await login(null)
- await api('users/linked',{role:'operator',disabled:false,oidcSubject:subject,createOnly:true},'PUT')
- await login('运维人员')
- await api('users/linked',{role:'viewer',disabled:false},'PUT')
- await login('观察者')
- await api('users/linked',{role:'viewer',disabled:true},'PUT')
- await login(null)
+ await members()
  await stop()
  await start(true)
  subject='local-oidc-02'
