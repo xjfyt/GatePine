@@ -54,6 +54,7 @@
 | 10 | [模型调用 API](./10-developer-api/03-ai-api.md) | 业务路由鉴权和数据面契约 |
 | 10 | [Rust 插件开发](./10-developer-api/04-plugins.md) | 版本化本机协议、SDK 与计量示例 |
 | 10 | [路由试算与对照](./10-developer-api/05-simulation.md) | 可重复样例、来源策略、灰度和发布前差异 |
+| 10 | [只读检查插件](./10-developer-api/07-plugin-check.md) | 安装检查、能力声明、兼容与故障排查 |
 | 10 | [点数插件示例](./10-developer-api/06-credits.md) | 原子预留、幂等终态、过期释放和重启验证 |
 | 11 | [控制台](./11-hosts/01-console.md) | 导航、管理操作与界面状态 |
 | 11 | [站点详情](./11-hosts/02-sites.md) | 按域名查看线上状态、查看草案和复制站点 |

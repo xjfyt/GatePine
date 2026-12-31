@@ -30,7 +30,7 @@ services:
       - GATEPINE_DEMO_BEARER
     healthcheck:
       <<: *ready
-      test: ["CMD", "test", "-S", "/run/gatepine/sockets/auth-v1.sock"]
+      test: ["CMD", "/usr/local/bin/gatepine-plugin", "info", "/run/gatepine/sockets/auth-v1.sock"]
     volumes:
       - sockets:/run/gatepine
 
@@ -40,7 +40,7 @@ services:
     command: ["/run/gatepine/sockets/meter-v1.sock", "/state/meter/usage.sqlite"]
     healthcheck:
       <<: *ready
-      test: ["CMD", "test", "-S", "/run/gatepine/sockets/meter-v1.sock"]
+      test: ["CMD", "/usr/local/bin/gatepine-plugin", "info", "/run/gatepine/sockets/meter-v1.sock"]
     volumes:
       - sockets:/run/gatepine
       - ledger_v1:/state
@@ -53,7 +53,7 @@ services:
     command: ["/run/gatepine/sockets/meter-v2.sock", "/state/meter/usage.sqlite"]
     healthcheck:
       <<: *ready
-      test: ["CMD", "test", "-S", "/run/gatepine/sockets/meter-v2.sock"]
+      test: ["CMD", "/usr/local/bin/gatepine-plugin", "info", "/run/gatepine/sockets/meter-v2.sock"]
     volumes:
       - sockets:/run/gatepine
       - ledger_v2:/state

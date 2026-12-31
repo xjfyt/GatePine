@@ -132,3 +132,74 @@ async fn binds_privately_and_only_removes_its_own_socket() {
     assert!(serve(&path, Handler, async {}).await.is_err());
     assert_eq!(fs::read(&path).unwrap(), b"replacement");
 }
+
+#[tokio::test]
+async fn describe_is_opt_in_and_rejects_another_version() {
+    let (mut client, server) = UnixStream::pair().unwrap();
+    write_frame(&mut client, &Incoming::Describe { version: VERSION })
+        .await
+        .unwrap();
+    let err = exchange(server, &Handler).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(read_frame::<Description>(&mut client).await.is_err());
+
+    let (mut client, server) = UnixStream::pair().unwrap();
+    write_frame(
+        &mut client,
+        &Incoming::Describe {
+            version: VERSION + 1,
+        },
+    )
+    .await
+    .unwrap();
+    let err = exchange(server, &Handler).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(read_frame::<Description>(&mut client).await.is_err());
+}
+
+#[tokio::test]
+async fn inspection_never_enters_either_handler_and_normal_calls_still_work() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    struct Demo(Arc<AtomicUsize>);
+
+    impl Plugin for Demo {
+        const CAPABILITIES: Option<Capabilities> = Some(Capabilities {
+            credential: Credential::None,
+            requires_consumer: false,
+            report: ReportMode::Optional,
+        });
+
+        async fn authorize(&self, _: &Authorize) -> io::Result<Decision> {
+            self.0.fetch_add(1, Relaxed);
+            Ok(Decision::Allow)
+        }
+
+        async fn finish(&self, _: Finish) -> io::Result<()> {
+            self.0.fetch_add(1, Relaxed);
+            Ok(())
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.path().join("test.sock");
+    serve(&path, Demo(calls.clone()), async {
+        let reply = describe(&path).await.unwrap();
+        assert_eq!(reply.version, VERSION);
+        assert_eq!(reply.max_frame_bytes, MAX_FRAME);
+        assert_eq!(reply.max_concurrent, CONCURRENCY);
+        assert_eq!(reply.deadline_ms, DEADLINE.as_millis() as u64);
+        assert_eq!(Some(reply.capabilities), Demo::CAPABILITIES);
+        assert_eq!(calls.load(Relaxed), 0);
+        let client = UnixStream::connect(&path).await.unwrap();
+        let reply = query(client, &Request::Authorize(auth("GET")))
+            .await
+            .unwrap();
+        assert_eq!(reply.action, Action::Allow);
+        describe(&path).await.unwrap();
+        assert_eq!(calls.load(Relaxed), 1);
+    })
+    .await
+    .unwrap();
+}

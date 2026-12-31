@@ -1,5 +1,7 @@
 //! Record observations, not charges. Missing reports require reconciliation.
-use gatepine_plugin_sdk::{Authorize, Decision, Finish, Plugin};
+use gatepine_plugin_sdk::{
+    Authorize, Capabilities, Credential, Decision, Finish, Plugin, ReportMode,
+};
 use rusqlite::{Connection, OpenFlags, params};
 use std::{env, fs, io, os::unix::fs::MetadataExt, path::Path, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -101,6 +103,12 @@ fn record(db: &Connection, report: Finish) -> io::Result<()> {
 }
 
 impl Plugin for Meter {
+    const CAPABILITIES: Option<Capabilities> = Some(Capabilities {
+        credential: Credential::None,
+        requires_consumer: true,
+        report: ReportMode::Required,
+    });
+
     async fn authorize(&self, request: &Authorize) -> io::Result<Decision> {
         if !request.report || request.bearer.is_some() {
             return Err(io::ErrorKind::InvalidInput.into());

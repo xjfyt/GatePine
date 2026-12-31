@@ -3,8 +3,12 @@
 //! include any of its fields in a panic or an error.
 #![forbid(unsafe_code)]
 
-use gatepine_plugin_wire::{Action, Reply, Request, VERSION, read_frame, write_frame};
-pub use gatepine_plugin_wire::{Authorize, Finish, Usage};
+use gatepine_plugin_wire::{
+    Action, Incoming, MAX_FRAME, Reply, Request, VERSION, read_frame, write_frame,
+};
+pub use gatepine_plugin_wire::{
+    Authorize, Capabilities, Credential, Description, Finish, ReportMode, Usage,
+};
 use std::{
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt},
@@ -20,6 +24,7 @@ use tokio::{
 
 const CONCURRENCY: usize = 64;
 const DEADLINE: Duration = Duration::from_secs(5);
+const CHECK_DEADLINE: Duration = Duration::from_millis(500);
 
 /// A successful decision. Return an I/O error instead if a dependency failed.
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +40,10 @@ pub enum Decision {
 /// returning success. If this plugin does not implement completion reporting,
 /// reject authorizations with `request.report` set.
 pub trait Plugin: Send + Sync + 'static {
+    /// Opt in to local, read-only checks. No callback runs for these requests.
+    /// Keep this declaration consistent with your authorize and finish methods.
+    const CAPABILITIES: Option<Capabilities> = None;
+
     fn authorize(&self, request: &Authorize) -> impl Future<Output = io::Result<Decision>> + Send;
 
     fn finish(&self, _report: Finish) -> impl Future<Output = io::Result<()>> + Send {
@@ -42,8 +51,25 @@ pub trait Plugin: Send + Sync + 'static {
     }
 }
 
-async fn exchange(mut stream: UnixStream, plugin: &impl Plugin) -> io::Result<()> {
-    let request: Request = read_frame(&mut stream).await?;
+async fn exchange<P: Plugin>(mut stream: UnixStream, plugin: &P) -> io::Result<()> {
+    let request = match read_frame(&mut stream).await? {
+        Incoming::Describe { version } => {
+            if version != VERSION {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let reply = Description {
+                version: VERSION,
+                max_frame_bytes: MAX_FRAME,
+                max_concurrent: CONCURRENCY,
+                deadline_ms: DEADLINE.as_millis() as u64,
+                authorize: true,
+                capabilities: P::CAPABILITIES.ok_or(io::ErrorKind::Unsupported)?,
+            };
+            return write_frame(&mut stream, &reply).await;
+        }
+        Incoming::Authorize(auth) => Request::Authorize(auth),
+        Incoming::Finish(report) => Request::Finish(report),
+    };
     if request.version() != VERSION || request.request_id().is_nil() {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -68,6 +94,38 @@ async fn exchange(mut stream: UnixStream, plugin: &impl Plugin) -> io::Result<()
     write_frame(&mut stream, &reply).await
 }
 
+/// Check a trusted local plugin explicitly, without sending any business data.
+/// After the local path checks, connecting, writing and reading share 500 ms.
+/// Older plugins may close the stream without a response. Never fall back to
+/// calling authorize or finish, which could reserve or consume a user's quota.
+pub async fn describe(path: impl AsRef<Path>) -> io::Result<Description> {
+    let path = path.as_ref();
+    let uid = private_dir(path)?.uid();
+    let file = fs::symlink_metadata(path)?;
+    if !file.file_type().is_socket() || file.uid() != uid {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    timeout(CHECK_DEADLINE, async {
+        let mut stream = UnixStream::connect(path).await?;
+        if stream.peer_cred()?.uid() != uid {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        write_frame(&mut stream, &Incoming::Describe { version: VERSION }).await?;
+        let reply = Description::read(&mut stream).await?;
+        if reply.version != VERSION
+            || reply.max_frame_bytes != MAX_FRAME
+            || reply.max_concurrent == 0
+            || reply.deadline_ms == 0
+            || !reply.authorize
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(reply)
+    })
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)?
+}
+
 // Remove only the socket we created. Never unlink anything to make bind succeed.
 struct SocketFile(PathBuf, u64, u64);
 impl Drop for SocketFile {
@@ -82,16 +140,7 @@ impl Drop for SocketFile {
     }
 }
 
-/// Bind a new absolute socket path under a private directory (mode 0700).
-/// All gateway clients must run under the directory owner's UID. Stop accepting
-/// new requests when `shutdown` resolves and drain active RPCs. Handlers must
-/// cooperate with cancellation and use shorter timeouts for external calls.
-pub async fn serve(
-    path: impl AsRef<Path>,
-    plugin: impl Plugin,
-    shutdown: impl Future<Output = ()>,
-) -> io::Result<()> {
-    let path = path.as_ref();
+fn private_dir(path: &Path) -> io::Result<fs::Metadata> {
     let parent = path.parent().filter(|p| p.is_absolute()).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "absolute socket path required")
     })?;
@@ -102,6 +151,20 @@ pub async fn serve(
             "use a private socket directory (0700)",
         ));
     }
+    Ok(dir)
+}
+
+/// Bind a new absolute socket path under a private directory (mode 0700).
+/// All gateway clients must run under the directory owner's UID. Stop accepting
+/// new requests when `shutdown` resolves and drain active RPCs. Handlers must
+/// cooperate with cancellation and use shorter timeouts for external calls.
+pub async fn serve(
+    path: impl AsRef<Path>,
+    plugin: impl Plugin,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let path = path.as_ref();
+    let dir = private_dir(path)?;
     let listener = UnixListener::bind(path)?;
     let file = fs::symlink_metadata(path)?;
     let _guard = SocketFile(path.into(), file.dev(), file.ino());

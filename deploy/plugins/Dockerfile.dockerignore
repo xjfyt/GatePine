@@ -26,3 +26,4 @@ plugins/examples/src/**
 plugins/examples/src/bin/**
 !plugins/examples/src/bin/gatepine-auth.rs
 !plugins/examples/src/bin/gatepine-meter.rs
+!plugins/examples/src/bin/gatepine-plugin.rs

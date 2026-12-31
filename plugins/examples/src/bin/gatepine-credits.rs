@@ -2,7 +2,9 @@
 //! No money, external accounts, response bodies, or per-token prices.
 #![forbid(unsafe_code)]
 
-use gatepine_plugin_sdk::{Authorize, Decision, Finish, Plugin};
+use gatepine_plugin_sdk::{
+    Authorize, Capabilities, Credential, Decision, Finish, Plugin, ReportMode,
+};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
     env, fs, io,
@@ -344,6 +346,12 @@ fn settle(db: &Connection, r: Finish, now: i64) -> io::Result<Decision> {
 }
 
 impl Plugin for Credits {
+    const CAPABILITIES: Option<Capabilities> = Some(Capabilities {
+        credential: Credential::None,
+        requires_consumer: true,
+        report: ReportMode::Required,
+    });
+
     async fn authorize(&self, r: &Authorize) -> io::Result<Decision> {
         if !r.report
             || r.bearer.is_some()

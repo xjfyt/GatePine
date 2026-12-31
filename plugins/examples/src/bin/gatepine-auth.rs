@@ -1,5 +1,5 @@
 //! Minimal authorization plugin. Replace the decision with your identity service.
-use gatepine_plugin_sdk::{Authorize, Decision, Plugin};
+use gatepine_plugin_sdk::{Authorize, Capabilities, Credential, Decision, Plugin, ReportMode};
 use sha2::{Digest, Sha256};
 use std::{env, io, path::Path};
 use subtle::ConstantTimeEq;
@@ -19,6 +19,12 @@ impl BusinessLogin {
 }
 
 impl Plugin for BusinessLogin {
+    const CAPABILITIES: Option<Capabilities> = Some(Capabilities {
+        credential: Credential::Bearer,
+        requires_consumer: false,
+        report: ReportMode::Disabled,
+    });
+
     async fn authorize(&self, request: &Authorize) -> io::Result<Decision> {
         if request.report {
             return Err(io::ErrorKind::Unsupported.into());

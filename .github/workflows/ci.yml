@@ -59,6 +59,7 @@ jobs:
         run: |
           cargo build --locked --bin gatepine
           python3 scripts/smoke.py --binary target/debug/gatepine --require-tls
+          python3 -B scripts/plugin-info-smoke.py --plugin-dir plugins/target/debug
           python3 -B scripts/plugin-smoke.py --binary target/debug/gatepine --plugin-dir plugins/target/debug
           python3 -B scripts/credits-smoke.py --binary target/debug/gatepine --plugin-dir plugins/target/debug
           python3.12 -m venv "$RUNNER_TEMP/gatepine-fixtures"
