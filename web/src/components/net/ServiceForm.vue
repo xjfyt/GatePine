@@ -5,7 +5,7 @@ import type { Config, Context, GatewayMetrics, Service } from '../../types'
 import { serviceIssue } from '../ai/targets'
 import { address, checkService, httpService, parseIpList, validAddress } from './resources'
 import { aggregateServiceIssue, withAggregatePaths } from './Aggregate'
-import { allocation, publishedHealth, serviceDraft, type Sample } from './ServiceLifecycle'
+import { allocation, hostSelection, hostSummary, publishedHealth, serviceDraft, type Sample } from './ServiceLifecycle'
 
 const props = defineProps<{ config: Config, initial?: Service, published?: Config, ctx?: Context }>()
 const emit = defineEmits<{ save:[value:Service], cancel:[] }>()
@@ -16,6 +16,7 @@ const value = ref<Service>(props.initial ? JSON.parse(JSON.stringify(props.initi
 const allowInput = ref(value.value.allowIps?.join('\n') ?? '')
 const denyInput = ref(value.value.denyIps?.join('\n') ?? '')
 const pathInput = ref(value.value.aggregatePaths?.join('\n') ?? '')
+const host = ref(hostSelection(value.value))
 const permissions = ref<HTMLDetailsElement>()
 value.value.maxInFlight ??= 0
 value.value.responseIdleMs ??= 0
@@ -46,11 +47,14 @@ const noteSize = computed(() => [...(value.value.note ?? '')].length)
 const singleNode = computed(() => deployments.value.some(t => t.keyEnv))
 const draft = computed(() => withAggregatePaths(serviceDraft({
   ...value.value, note:value.value.note ?? '', allowIps:allow.value, denyIps:deny.value,
-}, webPath.value, tcpPath.value),pathInput.value))
+}, webPath.value, tcpPath.value, host.value),pathInput.value))
+const nodeOnly = computed(() => !!(deployments.value.length || draft.value.aggregatePaths?.length))
+const nodeHint = computed(() => (deployments.value.length ? '模型部署' : '聚合读取') + '要求回源 Host 使用目标节点。')
 const permissionIssue = computed(() => aggregateServiceIssue(draft.value, props.config.listeners, linked.value, validAddress))
 const budget = computed(() => value.value.timeoutMs || 30000)
 const error = computed(() => {
   if (!submitted.value) return ''
+  if (http.value && nodeOnly.value && host.value.mode !== 'node') return nodeHint.value
   const issue = checkService(draft.value, props.config, props.initial?.id) || permissionIssue.value
   if (issue) return issue
   for (const target of deployments.value) {
@@ -231,10 +235,35 @@ function save() {
       <label v-if="value.protocol === 'https' && (!deployments.length || value.serverName)">回源 TLS 校验名
         <input v-model.trim="value.serverName" placeholder="origin.example.com" spellcheck="false">
       </label>
-      <div v-if="http" class="service-flags">
-        <label class="net-check"><input v-model="value.preserveHost" type="checkbox" :disabled="!!deployments.length">转发客户端原始 Host</label>
-        <label class="net-check"><input v-model="value.llm" type="checkbox">标记为推理服务</label>
-      </div>
+      <template v-if="http">
+        <div :class="{'net-grid':host.mode === 'fixed'}">
+          <label>回源 Host
+            <select v-model="host.mode" aria-label="回源 Host" aria-describedby="host-rule" :disabled="nodeOnly && host.mode === 'node'">
+              <option value="node">目标节点</option>
+              <option value="preserve" :disabled="nodeOnly">客户端原始 Host</option>
+              <option value="requestName" :disabled="nodeOnly">客户端主机名</option>
+              <option value="fixed" :disabled="nodeOnly">指定 Host</option>
+            </select>
+          </label>
+          <label v-if="host.mode === 'fixed'">指定 Host
+            <input v-model="host.value" placeholder="origin.example.org:8443" spellcheck="false" required
+              :disabled="nodeOnly" autocapitalize="off" autocomplete="off" aria-describedby="host-rule"
+              :aria-invalid="error.startsWith('指定 Host')">
+          </label>
+        </div>
+        <p id="host-rule" class="net-note limits-note" aria-live="polite">
+          <template v-if="nodeOnly">
+            {{ nodeHint }}
+            <template v-if="host.mode !== 'node'">请手动切换后再保存。</template>
+          </template>
+          <template v-else-if="host.mode === 'preserve'">转发客户端原始 Host，保留显式端口。请确认上游接受客户端传入的主机。</template>
+          <template v-else-if="host.mode === 'requestName'">使用客户端主机名，转为小写并去掉端口和末尾的点，保留 IPv6 方括号。</template>
+          <template v-else-if="host.mode === 'fixed'">仅填主机和可选端口，例如 [2001:db8::1]:8443。不会修改连接地址、探活主机或 TLS 校验名。</template>
+          <template v-else>按选中的上游节点发送 Host。探活主机独立配置。</template>
+        </p>
+        <label class="net-check service-flag"><input v-model="value.llm" type="checkbox">标记为推理服务</label>
+      </template>
+      <p v-else-if="host.mode !== 'node'" class="net-note limits-note" role="status">切换协议并保存后将移除自定义回源 Host 设置。</p>
       <section v-if="http" class="isolation">
         <h3 class="net-subtitle"><Gauge :size="16" aria-hidden="true"/>服务保护
           <span>{{ value.maxInFlight || value.responseIdleMs ? '已配置' : '0 表示关闭' }}</span>
@@ -267,7 +296,7 @@ function save() {
             placeholder="/v1/catalog&#10;/notice" aria-describedby="permission-guide"></textarea>
         </label>
         <p id="permission-guide" class="net-note">每行一条精确路径，每条最多 256 字节。留空关闭。聚合只执行入口路由的认证，请确认调用方可读取完整响应。</p>
-        <p class="net-note">请使用固定单播 IP，避开管理端口及所有 TCP 监听端口。关闭重试、原始 Host 转发和推理标记。HTTPS 还需填写回源 TLS 校验名。</p>
+        <p class="net-note">请使用固定单播 IP，避开管理端口及所有 TCP 监听端口。回源 Host 选择目标节点，关闭重试和推理标记。HTTPS 还需填写回源 TLS 校验名。</p>
         <p v-if="permissionIssue && !submitted" class="net-error">{{ permissionIssue }}</p>
       </details>
       <details ref="acl" class="acl accordion" :open="!!(initial?.allowIps?.length || initial?.denyIps?.length)">
@@ -315,10 +344,11 @@ function save() {
         <strong>{{ deployments.length }} 个模型部署</strong>
         <div v-for="t in deployments.slice(0,3)" :key="t.id" :title="t.id">{{ t.alias }} · {{ t.id }}</div>
         <small v-if="deployments.length > 3">另有 {{ deployments.length - 3 }} 个</small>
-        <p class="net-note">仅支持 HTTP 或 HTTPS，不可保留 Host 或改写 TLS 校验名。<template v-if="singleNode">供应商密钥限绑定单个节点。修改地址后请同步核对来源环境变量。</template></p>
+        <p class="net-note">仅支持 HTTP 或 HTTPS，回源 Host 使用目标节点，留空 TLS 校验名。<template v-if="singleNode">供应商密钥限绑定单个节点。修改地址后请同步核对来源环境变量。</template></p>
       </div>
       <h3 class="net-subtitle"><GitFork :size="16"/>{{ value.protocol.toUpperCase() }} 回源</h3>
       <p class="net-note">{{ protocolHelp[value.protocol] }}</p>
+      <p v-if="http" class="net-note">{{ hostSummary(draft) || '回源 Host · 目标节点' }}</p>
       <p v-if="http && value.llm" class="net-note">单独统计推理请求和流量，令牌数取自上游实际返回的用量。</p>
     </aside>
     <div class="net-foot">
@@ -330,7 +360,7 @@ function save() {
 </template>
 
 <style scoped>
-.note-label,.net-node-heading,.service-flags,.accordion summary{display:flex;align-items:center;gap:8px}
+.note-label,.net-node-heading,.accordion summary{display:flex;align-items:center;gap:8px}
 .note-label,.net-node-heading{justify-content:space-between}
 .note-label span,.accordion summary span{font-size:12px;font-weight:450;color:var(--net-muted)}
 .net-nodes{border-block:1px solid var(--subline);padding:14px 0 16px;display:grid;gap:10px}
@@ -355,9 +385,8 @@ function save() {
 .limits{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
 .limits.pair{grid-template-columns:repeat(2,minmax(0,1fr))}
 .limits-note{margin-top:-6px;font-size:12px}
-.net-main input:disabled{background:#f5f7fb;color:var(--net-muted);cursor:not-allowed}
-.service-flags{flex-wrap:wrap;gap:10px 24px}
-.service-flags .net-check{font-weight:500;min-height:22px}
+.net-main :is(input,select):disabled{background-color:#f5f7fb;color:var(--net-muted);cursor:not-allowed}
+.net-main .service-flag{font-weight:500;min-height:22px}
 .isolation{display:grid;gap:10px;border-radius:11px;border:1px solid #dfe8f8;background:#f7faff;padding:13px 14px}
 .isolation h3 span,.isolation small,.isolation .net-note{color:var(--net-muted);font-weight:400;font-size:12px;line-height:1.55}
 .isolation h3 span{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--net-accent)}

@@ -106,6 +106,10 @@ export function validAddress(input: string) {
 
 function validHost(input: string) {
   if (/^[.\d]+$/.test(input) || input.includes(':')) return validAddress(input)
+  return validLabels(input)
+}
+
+function validLabels(input: string) {
   return input.length <= 253 && input.split('.').every(
     x => /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/i.test(x)
   )
@@ -295,6 +299,18 @@ export function checkListener(value: Listener, config: Config, original?: string
   return ''
 }
 
+// Keep the existing probe form rules. Fixed Host accepts numeric DNS labels
+// and a decimal port with leading zeros, within the authority size bound.
+function validAuthority(value: string, kind:'probe'|'fixed') {
+  if (typeof value !== 'string' || value.length > 259) return false
+  const parts = /^(\[[a-f\d.:]+\]|[a-z\d._-]+)(?::(\d+))?$/i.exec(value)
+  if (!parts) return false
+  const [,host,port] = parts
+  if (port && ((kind === 'probe' && port.length > 5) || !inRange(Number(port),1))) return false
+  if (host.startsWith('[')) return host.includes(':') && validAddress(host.slice(1,-1))
+  return kind === 'probe' ? validHost(host) : validLabels(host)
+}
+
 export function checkService(value: Service, config: Config, original?: string) {
   const error = checkId(value.id, config.services, original) || checkNote(value.note || '') ||
     checkIpList(value.allowIps ?? [], '白名单') || checkIpList(value.denyIps ?? [], '黑名单')
@@ -332,13 +348,20 @@ export function checkService(value: Service, config: Config, original?: string) 
   }
   if (value.healthHost) {
     if (!httpService(value) || !value.healthPath) return '探活主机需要先配置 HTTP、HTTPS 或 H2C 健康检查路径。'
-    const parts = /^(\[[a-f\d.:]+\]|[a-z\d._-]+)(?::(\d{1,5}))?$/i.exec(value.healthHost)
-    const host = parts?.[1] ?? ''
-    const ok = host.startsWith('[')
-      ? host.includes(':') && validAddress(host.slice(1, -1))
-      : validHost(host)
-    if (!ok || (parts?.[2] !== undefined && !inRange(Number(parts[2]), 1)))
+    if (!validAuthority(value.healthHost,'probe'))
       return '探活主机须为域名或 IP，可附加 1–65535 端口。IPv6 请使用方括号。'
+  }
+  const header = value.hostHeader
+  if (!httpService(value) && (value.preserveHost || header !== undefined))
+    return '回源 Host 仅适用于 HTTP、HTTPS 和 H2C 服务。'
+  if (header !== undefined) {
+    if (value.preserveHost) return '回源 Host 不能同时保留客户端原始值并设置改写。'
+    if (header?.mode === 'fixed') {
+      if (Object.keys(header).length !== 2 || !validAuthority(header.value,'fixed'))
+        return '指定 Host 须为域名或 IP，可附加 1–65535 端口。IPv6 请使用方括号。'
+    } else if (header?.mode !== 'requestName' || Object.keys(header).length !== 1) {
+      return '回源 Host 设置无效，请重新选择。'
+    }
   }
   if (value.serverName && (!validHost(value.serverName) || value.serverName.includes('_'))) return '回源校验名须为域名或 IP。'
   if (!inRange(value.timeoutMs, 0, 3600000)) return '超时时间须在 0–3,600,000 毫秒之间。'

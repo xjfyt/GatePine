@@ -14,7 +14,8 @@ import SourceList from '../components/net/SourceList.vue'
 import TrafficSplit from '../components/net/TrafficSplit.vue'
 import SiteWizard from '../components/net/SiteWizard.vue'
 import SiteInsight from '../components/net/SiteInsight.vue'
-import { address, collectSites, describeTarget, resourceLinks, routeBehavior, type Site } from '../components/net/resources'
+import { hostSummary } from '../components/net/ServiceLifecycle'
+import { address, collectSites, describeTarget, httpService, resourceLinks, routeBehavior, type Site } from '../components/net/resources'
 import '../components/net/forms.css'
 
 const props = defineProps<{ctx: Context, published?: Config}>()
@@ -154,7 +155,7 @@ const rows = computed<Row[]>(() => {
     protected:!!(s.maxInFlight || s.responseIdleMs),
     sublabel:[s.aggregatePaths?.length && '聚合许可 ' + s.aggregatePaths.length + ' 项', s.endpoints.some(e=>e.drain) && '节点维护',
       s.maxInFlight && '并发 ' + s.maxInFlight, s.responseIdleMs && '空闲 ' + s.responseIdleMs + ' ms',
-      s.healthPath && '探活 ' + s.healthPath].filter(Boolean).join(' · '),
+      hostSummary(s), s.healthPath && '探活 ' + s.healthPath].filter(Boolean).join(' · '),
     targets:links.byService.get(s.id) || [],
     ...uses([...(links.perService.get(s.id) || [])])
   }))
@@ -463,6 +464,7 @@ function remove() {
           <span>{{ selected.firstHint }}</span>
           <span>{{ selected.label }}</span>
           <span v-if="selected.llm">推理服务</span>
+          <span v-if="page==='services' && service && httpService(service)">{{ hostSummary(service) || '回源 Host · 目标节点' }}</span>
         </div>
         <div v-if="page==='services' && service" class="net-refs">
           <div v-if="service.aggregatePaths?.length" class="net-ip-detail">

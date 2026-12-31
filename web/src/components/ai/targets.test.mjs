@@ -36,6 +36,13 @@ test('empty provider key requires every endpoint to be literal loopback', () => 
   assert.match(serviceIssue({...remote,endpoints:[...remote.endpoints,...local.endpoints]},key),/一个上游节点/)
 })
 
+test('AI deployments keep the endpoint authority even without a provider key', () => {
+  for (const hostHeader of [{mode:'requestName'},{mode:'fixed',value:'llm.example.org'}]) {
+    assert.match(serviceIssue({...remote,hostHeader},key),/回源 Host.*目标节点/)
+    assert.match(deploymentIssue(target,{...config,services:[{...local,hostHeader}]}),/回源 Host.*目标节点/)
+  }
+})
+
 test('provider reference and origin match runtime convention including explicit ports', () => {
   assert.equal(providerOrigin(remote),'https://llm.example.org:443')
   assert.equal(providerOrigin({...local,endpoints:[{host:'::1',port:3000}]}),'http://[::1]:3000')

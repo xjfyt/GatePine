@@ -57,8 +57,10 @@ export function aggregateServiceIssue(
     if (issue) return '第 ' + (i+1) + ' 项 · ' + issue
   }
   if (!['http','https'].includes(service.protocol)) return '聚合读取仅支持 HTTP 或 HTTPS，请切回原协议或清空路径。'
-  if (service.llm || service.preserveHost || service.retries)
-    return '允许聚合读取时，请关闭推理服务标记、原始 Host 转发，并将重试次数设为 0。'
+  if (service.preserveHost || service.hostHeader !== undefined)
+    return '允许聚合读取时，请将回源 Host 切换为目标节点。'
+  if (service.llm || service.retries)
+    return '允许聚合读取时，请关闭推理服务标记并将重试次数设为 0。'
   if (service.protocol === 'https' && !service.serverName) return '允许聚合读取的 HTTPS 服务必须填写回源 TLS 校验名。'
   const ports = new Map(listeners.filter(l => l.protocol !== 'udp').map(l => [l.port,l.id]))
   for (const [i,node] of service.endpoints.entries()) {
@@ -88,6 +90,8 @@ export function aggregateOptions(value: Aggregate | undefined, services: Service
     names.add(source.name)
     const service = services.find(s => s.id === source.serviceId)
     if (!service || !['http','https'].includes(service.protocol)) throw Error(label + ' 请选择 HTTP 或 HTTPS 服务。')
+    if (service.preserveHost || service.hostHeader !== undefined)
+      throw Error(label + ' 的回源 Host 必须使用目标节点。')
     if (aggregatePathIssue(source.path) || !service.aggregatePaths?.includes(source.path))
       throw Error(label + ' 的路径未获服务许可，请重新选择。')
     const target = service.id + source.path

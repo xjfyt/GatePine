@@ -8,6 +8,7 @@ import type { Config, Context, Preview, Revision } from './types'
 import { ApiError } from './client'
 import ComparePanel from './components/simulation/ComparePanel.vue'
 import { affinityLabel } from './components/net/affinity'
+import { hostSummary } from './components/net/ServiceLifecycle'
 import { clearSamples } from './components/simulation/session'
 import RecoveryCopy from './components/merge/RecoveryCopy.vue'
 import { readCopy, type PausedDraft } from './components/ops/DraftRecovery'
@@ -59,18 +60,25 @@ const changes = computed(() => {
   const report = result.value
   if (!report || !proposal.value) return []
   const config = report.config ?? proposal.value.config
-  const hints = new Map<string,{summary:string;note?:string}>()
+  const hints = new Map<string,{summary:string;note?:string;hostChanged?:boolean}>()
   const sourceChanges = new Set(report.trustedProxyChanges)
   for (const l of config.listeners) {
     const source = l.trustedProxies?.length ? '可信代理 ' + l.trustedProxies.length + ' 项' : '使用直连 IP'
     hints.set('监听 · ' + l.id, {summary:sourceChanges.has(l.id) ? source : l.protocol.toUpperCase() + ' · ' + l.port})
   }
-  const previouslyPermitted = new Set(props.published.services.filter(s => s.aggregatePaths?.length).map(s => s.id))
+  const previousServices = new Map(props.published.services.map(s => [s.id,s]))
   for (const s of config.services) {
-    const paths = s.aggregatePaths?.length ? '聚合许可 ' + s.aggregatePaths.length + ' 项' : previouslyPermitted.has(s.id) && '撤销聚合许可'
-    const limits = [paths,
+    const previous = previousServices.get(s.id)
+    const paths = s.aggregatePaths?.length ? '聚合许可 ' + s.aggregatePaths.length + ' 项' : previous?.aggregatePaths?.length && '撤销聚合许可'
+    const before = previous && hostSummary(previous)
+    const after = hostSummary(s)
+    const hostChanged = (before ?? '') !== after
+    const host = hostChanged && previous
+      ? (before || '回源 Host · 目标节点') + ' → ' + (after || '目标节点（取消自定义回源 Host）')
+      : after
+    const limits = [paths, host,
       s.maxInFlight && '并发 ' + s.maxInFlight, s.responseIdleMs && '空闲 ' + s.responseIdleMs + ' ms'].filter(Boolean)
-    hints.set('服务 · ' + s.id, {summary:limits.join(' · ') || s.note || s.protocol.toUpperCase() + ' · ' + s.endpoints.length + ' 个节点', note:s.note})
+    hints.set('服务 · ' + s.id, {hostChanged, summary:limits.join(' · ') || s.note || s.protocol.toUpperCase() + ' · ' + s.endpoints.length + ' 个节点', note:s.note})
   }
   const previouslyGrouped = new Set(props.published.routes.filter(r => r.affinity).map(r => r.id))
   for (const r of config.routes) {
@@ -112,7 +120,9 @@ const visible = computed(() => {
   const q = query.value.trim().toLowerCase()
   return filtered.value.slice((page.value - 1)*pageSize,page.value*pageSize).map(change => ({
     ...change,
-    detail:q && change.hint?.note?.toLowerCase().includes(q) ? change.hint.note : change.hint?.summary,
+    detail:q && change.hint?.note?.toLowerCase().includes(q)
+      ? (change.hint.hostChanged ? change.hint.summary + ' · ' : '') + change.hint.note
+      : change.hint?.summary,
   }))
 })
 const pages = computed(() => Math.ceil(filtered.value.length/pageSize))
@@ -292,7 +302,7 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
                     </span>
                     <span class="kind">{{ change.kind }}</span>
                     <code>{{ change.id }}</code>
-                    <small v-if="change.hint" :title="[change.hint.summary,change.hint.note].filter(Boolean).join(' · ')">{{ change.detail }}</small>
+                    <small v-if="change.hint" :class="{authority:change.hint.hostChanged}" :title="[change.hint.summary,change.hint.note].filter(Boolean).join(' · ')">{{ change.detail }}</small>
                   </template>
                   <p v-else>{{ change.text }}</p>
                 </div>
@@ -459,6 +469,7 @@ textarea { margin-top:7px;padding:10px 12px }
 .item .kind { color:var(--muted);font-size:12px }
 .item code { font-size:12px }
 .item small { color:var(--muted);font-size:12px;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;text-align:right }
+.item small.authority { grid-column:2/-1;text-align:left;white-space:normal;overflow-wrap:anywhere;line-height:1.55 }
 .item p { grid-column:1/-1 }
 .empty { border-top:1px solid var(--subline);padding:13px 14px;color:var(--muted) }
 .empty button { color:var(--blue);margin-left:5px }

@@ -1,8 +1,25 @@
-import type { Endpoint, GatewayMetrics, Service } from '../../types'
+import type { Endpoint, GatewayMetrics, HostHeader, Service } from '../../types'
+
+type HostSelection = { mode:'node' | 'preserve' | HostHeader['mode']; value:string }
+
+export function hostSelection(service: Service): HostSelection {
+  return {
+    mode:service.hostHeader?.mode ?? (service.preserveHost ? 'preserve' : 'node'),
+    value:service.hostHeader?.mode === 'fixed' ? service.hostHeader.value : '',
+  }
+}
+
+export function hostSummary(service: Service) {
+  if (service.hostHeader?.mode === 'fixed') return '回源 Host · ' + (service.hostHeader.value || '待填写')
+  if (service.hostHeader?.mode === 'requestName') return '回源 Host · 客户端主机名'
+  return service.preserveHost ? '回源 Host · 客户端原始值' : ''
+}
 
 /** Keep the original editor values when swapping protocols. Strip options
  * only on the outgoing copy, just as serde omits their default values. */
-export function serviceDraft(input: Service, webPath: string, tcpPath: string): Service {
+export function serviceDraft(
+  input: Service, webPath: string, tcpPath: string, host = hostSelection(input),
+): Service {
   const http = input.protocol !== 'tcp' && input.protocol !== 'udp'
   const draft = {
     ...input,
@@ -14,9 +31,12 @@ export function serviceDraft(input: Service, webPath: string, tcpPath: string): 
     healthPath: http ? webPath : input.protocol === 'tcp' ? tcpPath : '',
     serverName: input.protocol === 'https' ? input.serverName : '',
     retries: input.protocol === 'udp' ? 0 : input.retries,
-    preserveHost: http && input.preserveHost,
+    preserveHost: http && host.mode === 'preserve',
     llm: http && !!input.llm,
   }
+  if (http && host.mode === 'fixed') draft.hostHeader = { mode:'fixed', value:host.value }
+  else if (http && host.mode === 'requestName') draft.hostHeader = { mode:'requestName' }
+  else delete draft.hostHeader
   if (!http || !draft.healthPath || !draft.healthHost) delete draft.healthHost
   if (!http || draft.maxInFlight === 0) delete draft.maxInFlight
   if (!http || draft.responseIdleMs === 0) delete draft.responseIdleMs

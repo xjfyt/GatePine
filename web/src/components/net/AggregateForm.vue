@@ -11,7 +11,7 @@ const timeout = computed({
   set: (ms: number) => { value.value.timeoutMs = ms },
 })
 const choices = computed(() => props.services.filter(s =>
-  ['http','https'].includes(s.protocol) && s.aggregatePaths?.length))
+  ['http','https'].includes(s.protocol) && s.aggregatePaths?.length && !s.preserveHost && s.hostHeader === undefined))
 const paths = computed(() => new Map(choices.value.map(s => [s.id,s.aggregatePaths!])))
 const required = computed(() => value.value.sources.filter(s => s.required !== false).length)
 const area = ref<HTMLElement>()

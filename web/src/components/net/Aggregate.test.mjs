@@ -60,6 +60,14 @@ test('only enabled services need fixed unicast addresses, distinct TCP ports and
   assert.match(check({endpoints:[{...endpoint,port:8080}]}),/端口.*web/)
 })
 
+test('custom Host requires withdrawing aggregate permissions before switching', () => {
+  for (const change of [{preserveHost:true},{hostHeader:{mode:'requestName'}},{hostHeader:{mode:'fixed',value:'shop.example.org'}}]) {
+    assert.match(check(change),/回源 Host.*目标节点/)
+    assert.equal(check({...change,aggregatePaths:undefined}),'')
+    assert.throws(()=>aggregateOptions(value,[{...service,...change}]),/回源 Host.*目标节点/)
+  }
+})
+
 test('aggregate drafts and saved sources are independent and omitted defaults stay effective', () => {
   const draft = blankAggregate()
   assert.deepEqual(draft,{timeoutMs:1000,sources:[blankSource(),blankSource()]})

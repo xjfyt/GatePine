@@ -33,8 +33,8 @@ export function keyName(name: string) {
 
 export function serviceIssue(service: Service, keyEnv: string) {
   if (!['http','https'].includes(service.protocol) || !service.endpoints.length ||
-      service.preserveHost || service.serverName) {
-    return '请选择 HTTP 或 HTTPS 服务，关闭原始 Host 转发并留空回源校验名。'
+      service.preserveHost || service.hostHeader !== undefined || service.serverName) {
+    return '请选择 HTTP 或 HTTPS 服务，回源 Host 使用目标节点并留空回源校验名。'
   }
   const local = isLocal(service)
   if (!local && service.protocol !== 'https') return '非回环地址必须使用 HTTPS。'

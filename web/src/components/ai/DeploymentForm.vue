@@ -141,7 +141,7 @@ function save() {
         <span>{{ protocols[preset.provider] }} · {{ origin || preset.host }}</span>
         <a :href="preset.docs" target="_blank" rel="noopener noreferrer">供应商文档 <ExternalLink :size="12"/></a>
       </p>
-      <small v-else-if="!services.length">暂无合适的上游。可选择供应商预设，或先在「上游服务」创建单节点 HTTPS 服务或回环 IP 服务。</small>
+      <small v-else-if="!services.length">暂无合适的上游。可选择供应商预设，或先在「上游服务」创建单节点 HTTPS 服务或回环 IP 服务。回源 Host 选择目标节点，留空 TLS 校验名。</small>
       <small v-else-if="service">{{ origin || '回环服务 · ' + service.endpoints.length + ' 个节点' }}{{ service.allowIps?.length || service.denyIps?.length ? ' · 已配置 IP 访问控制' : '' }}</small>
       <div class="pair">
         <label>上游模型

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { address, checkService } from './resources.ts'
-import { allocation, publishedHealth, serviceDraft } from './ServiceLifecycle.ts'
+import { allocation, hostSelection, hostSummary, publishedHealth, serviceDraft } from './ServiceLifecycle.ts'
 
 const config = { services:[], routes:[] }
 const a = { host:'a', port:8000, weight:3, backup:false }
@@ -31,6 +31,63 @@ test('probe authorities are independent of the TLS name and require an HTTP prob
     assert.match(check({healthHost}), /探活主机/)
   for (const protocol of ['tcp','udp','https'])
     assert.match(check({protocol, llm:false, healthHost:'a', healthPath:protocol === 'tcp' ? 'tcp' : ''}), /探活主机/)
+})
+
+test('Host choices round-trip legacy settings and keep a fixed value only in the editor when inactive', () => {
+  const old = { ...service, healthHost:'ready.example.org' }
+  const plain = { ...old, preserveHost:false }
+  const name = { ...plain, hostHeader:{mode:'requestName'} }
+  const fixed = { ...plain, hostHeader:{mode:'fixed',value:'Tier_2.example.org:8443'} }
+  for (const [source, mode, hint] of [
+    [old, 'preserve', '回源 Host · 客户端原始值'],
+    [plain, 'node', ''],
+    [name, 'requestName', '回源 Host · 客户端主机名'],
+    [fixed, 'fixed', '回源 Host · Tier_2.example.org:8443'],
+  ]) {
+    assert.equal(hostSelection(source).mode,mode)
+    assert.equal(hostSummary(source),hint)
+    const edited = { ...source, note:'仅改备注' }
+    assert.deepEqual(serviceDraft(edited,'/ready',''),edited)
+  }
+  const choice = hostSelection(fixed)
+  for (const [mode,expected] of [['node',plain],['requestName',name],['preserve',old],['fixed',fixed]]) {
+    choice.mode = mode
+    assert.deepEqual(serviceDraft(fixed,'/ready','',choice),expected)
+  }
+  for (const protocol of ['tcp','udp']) {
+    const draft = serviceDraft({...fixed,protocol},'/ready','',choice)
+    assert.ok(!('hostHeader' in draft))
+    assert.equal(draft.preserveHost,false)
+  }
+  assert.deepEqual(serviceDraft(plain,'/ready','',choice),fixed)
+  assert.equal(fixed.hostHeader.value,'Tier_2.example.org:8443')
+})
+
+test('Host overrides allow ordinary inference proxies and enforce strict, mutually exclusive fields', () => {
+  const name = {mode:'requestName'}
+  const fixed = {mode:'fixed',value:'origin.example.org'}
+  for (const hostHeader of [name,fixed]) {
+    for (const protocol of ['http','https','h2c'])
+      assert.equal(check({protocol,serverName:'',preserveHost:false,hostHeader}), '')
+    for (const protocol of ['tcp','udp'])
+      assert.match(check({protocol,llm:false,healthPath:'',serverName:'',preserveHost:false,hostHeader}), /回源 Host/)
+    assert.match(check({hostHeader}), /回源 Host/)
+  }
+  for (const hostHeader of [null,{},false,'fixed',{mode:'requestname'},{...name,value:''},{...fixed,extra:true}])
+    assert.match(check({preserveHost:false,hostHeader}), /Host/)
+})
+
+test('fixed Host allows a literal DNS name or IP, an optional port and no URI syntax', () => {
+  const fixed = value => check({preserveHost:false,hostHeader:{mode:'fixed',value}})
+  const max = ['a'.repeat(63),'b'.repeat(63),'c'.repeat(63),'d'.repeat(61)].join('.')
+  for (const value of [max+':65535','Tier_2:1','123','192.0.2.1:0000080','[::1]','[2001:db8::3]:8443'])
+    assert.equal(fixed(value),'',value)
+  for (const value of [null,42,undefined,'',' ',max+'d',max+':000080','-host','host-','host.','host..test',
+    'host:0','host:-80','host:+80','host:65536','host:', 'host:１２', 'host:80:80', 'host\r\n', 'ü.test',
+    '$host','*.example.org','http://origin','user@host','host?q','host#hash','host/path','[::1]x:80',
+    '[::1]:','[::1]:-1','[127.0.0.1]','::1','[::1','[::gg]','[fe80::1%lo0]'])
+    assert.match(fixed(value), /指定 Host/, String(value))
+  for (const healthHost of ['123','host:0000080']) assert.match(check({healthHost}),/探活主机/)
 })
 
 test('switching protocols in the editor does not mutate the original or leak hidden fields', () => {

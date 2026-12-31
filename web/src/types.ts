@@ -1,6 +1,7 @@
 export interface Listener {trustedProxies?:string[];id:string;bind:string;port:number;protocol:string;certificateIds:string[];maxConnections:number}
 export interface Endpoint {drain?:boolean;host:string;port:number;weight:number;backup:boolean}
-export interface Service {aggregatePaths?:string[];healthHost?:string;attemptTimeoutMs?:number;maxInFlight?:number;responseIdleMs?:number;note?:string;allowIps?:string[];denyIps?:string[];llm?:boolean;id:string;protocol:string;endpoints:Endpoint[];healthPath:string;timeoutMs:number;retries:number;preserveHost:boolean;serverName:string}
+export type HostHeader = {mode:'requestName'} | {mode:'fixed';value:string}
+export interface Service {hostHeader?:HostHeader;aggregatePaths?:string[];healthHost?:string;attemptTimeoutMs?:number;maxInFlight?:number;responseIdleMs?:number;note?:string;allowIps?:string[];denyIps?:string[];llm?:boolean;id:string;protocol:string;endpoints:Endpoint[];healthPath:string;timeoutMs:number;retries:number;preserveHost:boolean;serverName:string}
 export interface Affinity {source:'clientIp'|'consumer';sticky?:boolean}
 export interface AggregateSource {name:string;serviceId:string;path:string;required?:boolean}
 export interface Aggregate {timeoutMs?:number;sources:AggregateSource[]}
