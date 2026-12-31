@@ -1,6 +1,6 @@
 //! HTTP/1 has one in-flight exchange per connection. Drive Hyper in the calling
 //! task through the response head. A complete frame can be handed straight back
-//! to the pool. Only a still-streaming exchange needs an independent task.
+//! to the pool. Only an unfinished, potentially duplex upload needs a task.
 use crate::pool::Resolver;
 use anyhow::Result;
 use axum::{
@@ -124,6 +124,7 @@ impl Pool {
             None => self.connect().await?,
         };
 
+        let bodyless = request.body().is_end_stream();
         let mut closed = false;
         let response = {
             let mut response = pin!(socket.sender.send_request(request));
@@ -144,6 +145,17 @@ impl Pool {
         if socket.sender.is_ready() {
             self.recycle(socket);
             return Ok(response.map(Body::new));
+        }
+        if bodyless {
+            // Drive a download on the downstream task. When the consumer
+            // stops reading, upstream reads stop too, without a queue/task.
+            return Ok(response.map(|body| {
+                Body::new(Download {
+                    body,
+                    socket: Some(socket),
+                    pool: self.clone(),
+                })
+            }));
         }
         let cancel = CancellationToken::new();
         let guard = cancel.clone().drop_guard();
@@ -166,6 +178,54 @@ impl Pool {
                 _guard: guard,
             })
         }))
+    }
+}
+
+struct Download {
+    body: Incoming,
+    socket: Option<Socket>,
+    pool: Arc<Pool>,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        // Hyper need not poll again after it receives the last declared byte.
+        // An incomplete body, in contrast, must never reenter the idle pool.
+        if self.body.is_end_stream()
+            && let Some(socket) = self.socket.take()
+        {
+            self.pool.recycle(socket);
+        }
+    }
+}
+impl HttpBody for Download {
+    type Data = Bytes;
+    type Error = hyper::Error;
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let mut frame = Pin::new(&mut self.body).poll_frame(cx);
+        if frame.is_pending()
+            && let Some(socket) = self.socket.as_mut()
+        {
+            if socket.driver.as_mut().poll(cx).is_ready() {
+                self.socket = None;
+            }
+            // The driver may have satisfied the pending read or sent the
+            // terminal error on Hyper's body channel, even after an EOF.
+            frame = Pin::new(&mut self.body).poll_frame(cx);
+        }
+        if matches!(frame, Poll::Ready(Some(Err(_)))) {
+            self.socket = None;
+        }
+        frame
     }
 }
 

@@ -477,3 +477,58 @@ async fn provider_posts_do_not_export_client_identity() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn http1_fragmented_downloads_reuse_only_completed_connections() {
+    timeout(BUDGET, async {
+        let (listener, endpoint) = listen().await;
+        let origin = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for index in 0..2 {
+                let request = read_head(&mut stream).await;
+                assert!(request.contains(&format!("x-real-ip: 192.0.2.{}\r\n", index + 1)));
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n")
+                    .await
+                    .unwrap();
+                for _ in 0..(if index == 0 { 128 } else { 3 }) {
+                    stream.write_all(&[42; 8192]).await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+            }
+            stream.shutdown().await.unwrap();
+            let (mut fresh, _) = listener.accept().await.unwrap();
+            read_head(&mut fresh).await;
+            fresh
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        let client = Client::new().unwrap();
+        for n in 1..=3 {
+            let req = Request::get("/download").body(Body::empty()).unwrap();
+            let result = exchange(
+                &client,
+                &CancellationToken::new(),
+                &service("http"),
+                &endpoint,
+                req,
+                format!("192.0.2.{n}:4000").parse().unwrap(),
+                false,
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .collect()
+            .await;
+            match n {
+                1 => assert_eq!(result.unwrap().to_bytes(), vec![42; 1_048_576]),
+                2 => assert!(result.is_err()),
+                _ => assert_eq!(result.unwrap().to_bytes(), "ok"),
+            }
+        }
+        origin.await.unwrap();
+    })
+    .await
+    .expect("fragmented download stalled");
+}

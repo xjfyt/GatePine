@@ -117,6 +117,15 @@ impl Group {
     fn choose_index(&self, now: Instant) -> Option<usize> {
         let mut nodes = self.states();
         let active = !self.spec.health_path.is_empty();
+        if let [only] = nodes.as_mut_slice() {
+            if !only.eligible(now, active) {
+                return None;
+            }
+            if only.down_since.is_some() {
+                only.down_since = Some(now);
+            }
+            return Some(0);
+        }
         for standby in [false, true] {
             let mut best = None;
             let mut best_score = i64::MIN;

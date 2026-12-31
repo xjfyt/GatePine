@@ -3,7 +3,25 @@ use axum::http::{
     HeaderMap, HeaderName, HeaderValue,
     header::{CONNECTION, TE, UPGRADE},
 };
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+
+// Keep a single formatted address per worker. Always compare the socket IP
+// first, including its address family. No client header is used as a source.
+fn client_ip(peer: IpAddr) -> anyhow::Result<HeaderValue> {
+    thread_local! {
+        static LAST:std::cell::RefCell<Option<(IpAddr,HeaderValue)>>=const{std::cell::RefCell::new(None)};
+    }
+    LAST.with_borrow_mut(|slot| {
+        if let Some((addr, header)) = slot
+            && *addr == peer
+        {
+            return Ok(header.clone());
+        }
+        let header = HeaderValue::from_maybe_shared(Bytes::from(peer.to_string()))?;
+        *slot = Some((peer, header.clone()));
+        Ok(header)
+    })
+}
 
 fn has_token(headers: &HeaderMap, name: HeaderName, needle: &str) -> bool {
     headers
@@ -78,7 +96,7 @@ pub(super) fn prepare(
     if trailers && !ws {
         headers.insert(TE, HeaderValue::from_static("trailers"));
     }
-    let ip = HeaderValue::from_maybe_shared(Bytes::from(peer.ip().to_string()))?;
+    let ip = client_ip(peer.ip())?;
     headers.insert("x-real-ip", ip.clone());
     headers.insert("x-forwarded-for", ip);
     headers.insert(
