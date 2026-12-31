@@ -1,19 +1,20 @@
 <script setup lang="ts">
-import { computed, reactive, shallowRef } from 'vue'
-import { ArrowDownWideNarrow, ChevronDown, Download, ListFilter, Pause, Play, Search, X } from 'lucide-vue-next'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef } from 'vue'
+import { ArrowDownWideNarrow, Check, ChevronDown, Copy, Download, ListFilter, Pause, Play, Search, X } from 'lucide-vue-next'
 import type { Config, GatewayMetrics, LogEntry } from '../../types'
 import { precise } from './display'
-import { branch, filterLogs, version, type LogScope } from './logFilter'
+import { branchLabel, filterLogs, reasonLabel, version, type LogScope } from './logFilter'
 import { label } from './ranking'
 
 const props = defineProps<{ metrics: GatewayMetrics; published: Config; revision:number; initial:LogScope }>()
-const defaults = { query:'', status:'all', method:'', service:'', revision:'', route:'', withUpstream:false, minimumMs:0 }
+const defaults = { query:'', status:'all', method:'', service:'', revision:'', route:'', reason:'', withUpstream:false, minimumMs:0 }
 const filters = reactive({ ...defaults, ...props.initial, slowestFirst:false })
-const hasFilters = computed(() => filters.query || filters.method || filters.status !== 'all' || filters.minimumMs || filters.service || filters.revision || filters.route || filters.withUpstream)
+const hasFilters = computed(() => filters.query || filters.method || filters.status !== 'all' || filters.minimumMs || filters.service || filters.revision || filters.route || filters.reason || filters.withUpstream)
 const frozen = shallowRef<LogEntry[] | null>(null)
 const logs = computed(() => frozen.value ?? props.metrics.logs)
 const methods = computed(() => [...new Set([...logs.value.map(row => row.method), filters.method].filter(Boolean))].sort())
 const services = computed(() => [...new Set([...logs.value.map(row => row.service ?? ''), filters.service].filter(Boolean))].sort())
+const reasons = computed(() => [...new Set([...logs.value.map(row => row.reason ?? ''), filters.reason].filter(Boolean))].sort())
 const versions = computed(() => [...new Set([...logs.value.map(row => version(row) || '0'), filters.revision].filter(Boolean))].sort((a,b) => Number(b)-Number(a)))
 const definitions = computed(() => new Map(props.published.routes.map(row => [row.id,row])))
 const serviceNotes = computed(() => new Map(props.published.services.map(row => [row.id,row.note?.trim() ?? ''])))
@@ -36,7 +37,28 @@ function serviceName(row:LogEntry) {
   return [row.service,text].filter(Boolean).join(' · ')
 }
 function side(row:LogEntry) {
-  return branch(row,definitions.value.get(row.route),props.revision)
+  return branchLabel(row,definitions.value.get(row.route),props.revision)
+}
+const copied = ref('')
+const manualCopy = ref('')
+const copyField = ref<HTMLInputElement>()
+let timer:number | undefined
+onBeforeUnmount(() => window.clearTimeout(timer))
+async function copy(id:string) {
+  copied.value = manualCopy.value = ''
+  window.clearTimeout(timer)
+  try {
+    await navigator.clipboard.writeText(id)
+    copied.value = id
+    timer = window.setTimeout(() => { copied.value = '' }, 1800)
+  } catch {
+    // Clipboard writing requires a secure context. A plain HTTP intranet
+    // deployment must still offer the full, selectable identifier.
+    manualCopy.value = id
+    await nextTick()
+    copyField.value?.focus()
+    copyField.value?.select()
+  }
 }
 function displayTime(time: string) {
   const value = Date.parse(time)
@@ -61,7 +83,7 @@ function download() {
     <div class="filters">
       <label class="lookup">
         <Search :size="16" />
-        <input v-model="filters.query" type="search" aria-label="搜索访问日志" placeholder="路由、服务、备注或状态码">
+        <input v-model="filters.query" type="search" aria-label="搜索访问日志" placeholder="请求 ID、路由、服务或备注">
       </label>
       <label class="by-service">
         <select v-model="filters.service" aria-label="按命中服务筛选" :title="filters.service">
@@ -74,6 +96,13 @@ function download() {
         <select v-model="filters.revision" aria-label="按配置版本筛选">
           <option value="">全部版本</option>
           <option v-for="v in versions" :key="v" :value="v">{{ v === '0' ? '未记录' : 'v' + v }}</option>
+        </select>
+        <ChevronDown :size="14" />
+      </label>
+      <label>
+        <select v-model="filters.reason" aria-label="按处理原因筛选" :disabled="!reasons.length">
+          <option value="">全部原因</option>
+          <option v-for="reason in reasons" :key="reason" :value="reason">{{ reasonLabel(reason) }}</option>
         </select>
         <ChevronDown :size="14" />
       </label>
@@ -106,6 +135,11 @@ function download() {
         <button class="btn" :disabled="!rows.length" title="导出当前列表的原始记录，不含路由备注" @click="download"><Download :size="15" />导出 JSON</button>
       </div>
     </div>
+    <div v-if="manualCopy" class="manual">
+      <label for="manual-request-id">请手动复制请求 ID</label>
+      <input id="manual-request-id" ref="copyField" class="mono" readonly :value="manualCopy" @focus="copyField?.select()">
+      <button class="icon-btn" aria-label="关闭手动复制" @click="manualCopy=''"><X :size="14"/></button>
+    </div>
     <div v-if="filters.route || filters.withUpstream" class="constraints">
       <button v-if="filters.route" @click="filters.route=''">路由 {{ label(filters.route) }} <X :size="13" /></button>
       <button v-if="filters.withUpstream" @click="filters.withUpstream=false">有上游地址 <X :size="13" /></button>
@@ -124,12 +158,18 @@ function download() {
     </div>
     <table v-if="rows.length" aria-label="访问日志">
       <thead><tr>
-        <th class="time">本地时间</th><th class="method">方法</th><th>路由</th><th>命中服务</th><th class="revision">版本</th><th class="status">状态码</th>
+        <th class="time">本地时间</th><th class="method">方法</th><th>路由</th><th>命中服务</th><th class="revision">版本</th><th class="status">状态与原因</th>
         <th class="elapsed" title="横条长度相对当前列表中的最大耗时">耗时</th><th>上游地址</th>
       </tr></thead>
       <tbody>
         <tr v-for="(row, index) in rows" :key="row.time + '-' + index">
-          <td :title="row.time" class="time mono">{{ displayTime(row.time) }}</td>
+          <td :title="row.time" class="time mono">
+            {{ displayTime(row.time) }}
+            <button v-if="row.requestId" class="trace" :title="row.requestId" :aria-label="'复制请求 ID '+row.requestId" @click="copy(row.requestId)">
+              <template v-if="copied === row.requestId"><Check :size="12"/>已复制</template>
+              <template v-else><Copy :size="12"/>ID {{ row.requestId.slice(0,8) }}…</template>
+            </button>
+          </td>
           <td class="method mono" :title="row.method">{{ row.method }}</td>
           <td class="route" :title="[row.route, note(row)].filter(Boolean).join(' · ')">
             {{ label(row.route) || '—' }}
@@ -138,7 +178,7 @@ function download() {
           <td class="service" :title="serviceName(row)">
             <template v-if="row.service">
               <button class="focus" @click="filters.service=row.service">{{ row.service }}</button>
-              <small v-if="side(row)" :class="side(row)">{{ side(row) === 'canary' ? '灰度' : '主服务' }}</small>
+              <small v-if="side(row)" :class="side(row).endsWith('灰度') ? 'canary' : 'primary'">{{ side(row) }}</small>
             </template>
             <span v-else>—</span>
           </td>
@@ -148,6 +188,7 @@ function download() {
           </td>
           <td class="status">
             <span class="badge mono" :class="row.status >= 500 ? 'bad' : row.status >= 400 ? 'warn' : 'ok'">{{ row.status }}</span>
+            <button v-if="row.reason" class="focus cause" :title="row.reason" @click="filters.reason=row.reason">{{ reasonLabel(row.reason) }}</button>
           </td>
           <td class="elapsed" :title="row.durationMs + ' ms'">
             <div>
@@ -172,9 +213,14 @@ function download() {
 <style scoped>
 .log-panel { overflow:hidden; container:log / inline-size; font-variant-numeric:tabular-nums }
 .filters,.actions,.caption,.readout,.elapsed > div { display:flex; align-items:center; gap:9px }
-.filters { padding:18px 20px 0; display:grid; grid-template-columns:minmax(180px,1fr) minmax(111px,.65fr) repeat(4,102px) auto }
+.filters { padding:18px 20px 0; display:grid; grid-template-columns:minmax(210px,1fr) minmax(111px,.65fr) 102px 132px repeat(3,102px) auto }
 .filters label:has(select:focus-visible) svg { color:var(--blue) }
 .filters label select:focus,.filters label select:hover { border-color:#89acfa }
+.manual { padding:12px 20px 0; display:flex; flex-wrap:wrap; align-items:center; gap:8px; font-size:12px; color:var(--muted) }
+.manual input { flex:1; min-width:min(100%,210px); max-width:315px; color:var(--text) }
+.trace,.cause { font-size:11.5px; color:var(--muted); font-weight:450; margin-top:2px; gap:4px }
+.trace { display:flex; color:var(--blue) }
+.trace:hover { text-decoration:underline; text-underline-offset:3px }
 .constraints { padding:10px 20px 0; display:flex; flex-wrap:wrap; gap:6px }
 .constraints button { font-size:12px; font-weight:550; max-width:100%; overflow-wrap:anywhere; color:var(--blue); border-radius:6px; padding:3px 8px; background:var(--soft) }
 .focus { display:block; max-width:100%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:500; text-align:left }
@@ -202,7 +248,8 @@ function download() {
 table { table-layout:fixed; border-top:1px solid var(--subline) }
 td,th { padding:11px 12px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
 .time { width:184px; padding-left:20px }
-.method,.status { width:74px }
+.method { width:74px }
+.status { width:112px }
 .elapsed { width:clamp(110px,13cqw,158px) }
 .mono { font-size:12px }
 td.time,.upstream,small { color:var(--muted) }
@@ -215,55 +262,50 @@ small { display:block; font-size:11.5px; font-weight:400; overflow:hidden; text-
 .blank { display:grid; justify-items:center; align-content:center; text-align:center; border-top:1px solid var(--subline); min-height:230px; padding:28px; color:var(--muted); font-size:13px; gap:6px }
 .blank b { color:var(--text); font-size:14px }
 .blank svg { color:var(--blue); margin-bottom:8px }
-@container log (width < 1060px) {
-  .filters { grid-template-columns:minmax(0,1fr) repeat(3,110px) }
+@container log (width < 1210px) {
+  .filters { grid-template-columns:repeat(5,minmax(0,1fr)) }
   .filters .lookup { grid-column:1/3 }
-  .filters .by-service { grid-column:3 }
-  .filters .actions { grid-area:2 / 1 / 3 / 2; margin-left:0 }
+  .filters .actions { grid-column:4 / -1 }
 }
 @container log (width < 940px) {
-  .filters .lookup { max-width:none }
-
-
   .filters { padding:14px 14px 0 }
   .caption { padding-inline:14px; gap:5px 12px }
   td,th { padding-inline:6px }
   .time { width:168px; padding-left:14px }
-  .status,.method { width:72px }
+  .status { width:102px }
+  .method { width:66px }
   .elapsed { width:110px }
 }
 @container log (width < 820px) {
   .filters { grid-template-columns:repeat(3,minmax(0,1fr)) }
-  .filters .lookup { grid-column:1 / 2 }
-  .filters .by-service { grid-column:auto }
+  .filters .lookup { grid-column:1 / -1 }
   .filters .actions { grid-area:auto; grid-column:1/-1; justify-content:flex-end }
-  .constraints { padding-inline:14px }
+  .constraints,.manual { padding-inline:14px }
   table,tbody { display:block }
   thead { display:none }
   tr { display:grid; grid-template-columns:auto minmax(0,1fr) auto; grid-template-areas:'time time status' 'method route route' 'service service revision' 'upstream upstream elapsed'; align-items:center; padding:14px; gap:6px 10px }
   tbody tr td[class] { width:auto; white-space:normal; overflow-wrap:anywhere; padding:0; overflow:visible }
   td.time { grid-area:time }
   td.method { grid-area:method; align-self:start; line-height:20px; max-width:20cqw }
-  td.status { grid-area:status; justify-self:end }
+  td.status { grid-area:status; justify-self:end; text-align:right; max-width:35cqw }
+  .cause { margin-left:auto }
   .route { grid-area:route }
-  .service { grid-area:service; display:flex; align-items:center; min-width:0; gap:6px }
+  .service { grid-area:service; display:flex; align-items:start; min-width:0; gap:6px }
   .service small { flex-shrink:0 }
-  .revision { grid-area:revision; justify-self:end }
+  .revision { grid-area:revision; place-self:start end }
   .service .focus { white-space:normal; overflow-wrap:anywhere }
   .elapsed { grid-area:elapsed; justify-self:end }
   .upstream { grid-area:upstream }
   .upstream::before { content:'上游 '; font-family:inherit }
   .track { width:40px }
 }
-@container log (width < 600px) {
-  .filters { gap:8px 6px }
-  .filters { grid-template-columns:repeat(6,minmax(0,1fr)) }
-  .filters .lookup { grid-column:1 / -1 }
-  .filters label { grid-column:span 2 }
-  .filters .by-service,.filters .by-service+label { grid-column:span 3 }
+@container log (width < 455px) {
+  .filters { gap:8px 6px; grid-template-columns:repeat(2,minmax(0,1fr)) }
   .filters select { padding-inline:7px 19px; font-size:12px }
   .filters label:not(.lookup) svg { right:5px }
+  .filters .actions { margin-left:0 }
   .actions button { flex:1 }
+  .manual label { width:100% }
   .caption .readout { width:100% }
 }
 @container log (width < 340px) {

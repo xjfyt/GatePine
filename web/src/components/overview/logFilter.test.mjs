@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { branch, filterLogs, rollouts } from './logFilter.ts'
+import { branch, branchLabel, filterLogs, reasonLabel, rollouts } from './logFilter.ts'
 
 const entry = { method:'GET', route:'catalog', status:200, durationMs:0.7, upstream:'svc.local:80' }
 const rows = [
@@ -64,4 +64,31 @@ test('canary analysis excludes older revisions, ambiguous services and pre-forwa
   assert.deepEqual(rollouts(split,[{...route,canaryPercent:0}],3),[])
   assert.deepEqual(rollouts(split,[route],4),[])
   assert.deepEqual(rollouts([entry],[route],3),[])
+})
+
+test('only the recorded routing decision can label historic traffic after a rollback', () => {
+  assert.equal(branchLabel(split[1],route,3),'灰度')
+  assert.equal(branchLabel(split[2],route,3),'')
+  assert.equal(branchLabel({...split[2],canary:true},undefined,3),'历史灰度')
+  assert.equal(branchLabel({...split[2],canary:false},undefined,3),'历史主服务')
+  assert.equal(rollouts([{...split[2],canary:true}],[route],3).length,0)
+})
+
+test('request identifiers, raw reasons and translated causes distinguish errors with the same HTTP code', () => {
+  const trace = '126ac3bd-d471-4cda-a253-8f148521cc61'
+  const items = [
+    {...split[1],reason:'upstream',requestId:trace},
+    {...split[1],reason:'service_busy',upstream:''},
+    {...split[1],reason:'no_healthy',upstream:''},
+    split[1],
+  ]
+  const find = options => filterLogs(items,notes,{...all, ...options})
+  assert.deepEqual(find({status:'5',query:trace.toUpperCase().slice(-8)}),[items[0]])
+  assert.deepEqual(find({reason:'service_busy',service:'green',query:'服务并发'}),[items[1]])
+  assert.deepEqual(find({query:'NO_HEALTHY'}),[items[2]])
+  assert.deepEqual(find({reason:'service_busy',withUpstream:true}),[])
+  assert.deepEqual(find({query:'503'}),items)
+  assert.equal(reasonLabel('new_reason'),'new_reason')
+  assert.equal(reasonLabel('constructor'),'constructor')
+  assert.equal(reasonLabel(undefined),'')
 })

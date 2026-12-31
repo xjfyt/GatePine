@@ -6,6 +6,7 @@ import {
 } from 'lucide-vue-next'
 import Traffic from './Traffic.vue'
 import RolloutTraffic from './components/overview/RolloutTraffic.vue'
+import FlowLimits from './components/overview/FlowLimits.vue'
 import type { LogScope } from './components/overview/logFilter'
 import AccessLog from './components/overview/AccessLog.vue'
 import Summary from './components/overview/Summary.vue'
@@ -77,6 +78,7 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
         </div>
       </template>
       <RolloutTraffic v-if="!firstRoute" :published="published" :revision="ctx.revision" :logs="metrics.logs" @logs="openLogs" />
+      <FlowLimits v-if="metrics.serviceLimits?.length || metrics.consumers?.length" :metrics="metrics" @logs="openLogs" />
       <LlmPanel v-if="metrics.llm && metrics.llm.requests > 0" :llm="metrics.llm" :services="published.services" />
       <div v-if="!firstRoute || health.length" class="split">
         <Ranking :metrics="metrics" :ctx="ctx" :published="published" @logs="openLogs" />

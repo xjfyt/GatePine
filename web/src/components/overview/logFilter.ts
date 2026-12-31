@@ -2,11 +2,26 @@ import type { LogEntry, Route } from '../../types'
 
 export type LogScope = {
   status?:string
+  reason?:string
   route?:string
   method?:string
   service?:string
   revision?:string
   withUpstream?:boolean
+}
+
+const reasons = new Map([
+  ['upstream','上游响应'], ['idle_timeout','响应体空闲超时'], ['service_busy','服务并发已满'],
+  ['no_healthy','无可用节点'], ['upstream_timeout','等待响应头超时'], ['upstream_error','上游连接失败'],
+  ['shutdown','网关停机'], ['invalid_request','请求无效'], ['body_limit','请求体超限'],
+  ['forbidden','访问被拒绝'], ['unmatched','未匹配路由'], ['policy','策略处理'],
+  ['preflight','跨域预检'], ['static','静态资源'], ['redirect','重定向'], ['ai','AI 网关'],
+  ['cancelled','客户端取消'], ['internal','内部错误'], ['invalid_source','来源信息无效'],
+  ['stream_error','响应流异常'],
+])
+
+export function reasonLabel(reason?:string) {
+  return reason ? reasons.get(reason) ?? reason : ''
 }
 type Filters = LogScope & {
   query:string
@@ -35,6 +50,17 @@ export function branch(row:LogEntry, route:Route | undefined, revision:number):B
       route.action !== 'proxy' || !route.canaryServiceId || !route.canaryPercent) return
   if (row.service === route.canaryServiceId) return 'canary'
   if (row.service === route.serviceId) return 'primary'
+}
+
+// Historical labels require an explicit decision recorded by the gateway.
+// Never infer an earlier version's routing from the current service map.
+export function branchLabel(row:LogEntry, route:Route | undefined, revision:number) {
+  if (!row.service || !version(row)) return ''
+  if (typeof row.canary === 'boolean') {
+    return (row.revision === revision ? '' : '历史') + (row.canary ? '灰度' : '主服务')
+  }
+  const side = branch(row,route,revision)
+  return side === 'canary' ? '灰度' : side === 'primary' ? '主服务' : ''
 }
 
 export function rollouts(rows:readonly LogEntry[], routes:readonly Route[], revision:number) {
@@ -72,6 +98,7 @@ export function filterLogs(
     if (method && row.method !== method) return false
     if (route && row.route !== route) return false
     if (service && row.service !== service) return false
+    if (filters.reason && row.reason !== filters.reason) return false
     if (filters.revision && (version(row) || '0') !== filters.revision) return false
     if (filters.withUpstream && !hasUpstream(row)) return false
     if (row.durationMs < minimumMs) return false
@@ -79,7 +106,8 @@ export function filterLogs(
     if (status !== 'all' && status !== 'error' && Math.floor(row.status / 100) !== Number(status)) return false
     if (!term) return true
     const showNote = !row.revision || !revision || row.revision === revision
-    return [row.route, row.upstream, row.method, String(row.status), row.service ?? '',
+    return [row.route, row.upstream, row.method, String(row.status), row.service, row.requestId,
+      row.reason, reasonLabel(row.reason),
       version(row) ? 'v' + version(row) : '', showNote ? notes.get(row.route) : '',
       showNote && row.service ? services?.get(row.service) : '']
       .some(field => field?.toLowerCase().includes(term))
