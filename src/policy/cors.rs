@@ -1,10 +1,40 @@
-//! Fixed origins only. A preflight is answered locally and cannot invoke an upstream action.
-use crate::model::Route;
+//! Origins are selected from an explicit list or a non-credentialed wildcard. A preflight is answered locally and cannot invoke an upstream action.
+use crate::model::{Policy, Route};
 use axum::{
     extract::Request,
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header::*},
     response::{IntoResponse, Response},
 };
+
+pub(super) fn enabled(p: &Policy) -> bool {
+    !p.cors_origin.is_empty() || !p.cors_origins.is_empty()
+}
+
+pub(super) fn origins(p: &Policy) -> &[String] {
+    if p.cors_origin.is_empty() {
+        &p.cors_origins
+    } else {
+        std::slice::from_ref(&p.cors_origin)
+    }
+}
+
+fn allowed(p: &Policy, incoming: &HeaderValue) -> Option<HeaderValue> {
+    if incoming.is_empty() {
+        return None;
+    }
+    origins(p).iter().find_map(|candidate| {
+        if candidate == "*" && !p.cors_credentials {
+            Some(HeaderValue::from_static("*"))
+        } else if candidate.as_bytes() == incoming.as_bytes() {
+            Some(incoming.clone())
+        } else {
+            None
+        }
+    })
+}
+
+#[derive(Clone)]
+struct RejectedPreflight;
 
 #[derive(Clone)]
 struct Preflight {
@@ -21,9 +51,9 @@ fn single(headers: &HeaderMap, name: HeaderName) -> Result<Option<&HeaderValue>,
     Ok(value)
 }
 
-fn check(req: &Request, route: &Route, origin: &str) -> Result<Preflight, StatusCode> {
+fn check(req: &Request, route: &Route, p: &Policy) -> Result<Preflight, StatusCode> {
     let incoming = single(req.headers(), ORIGIN)?.ok_or(StatusCode::BAD_REQUEST)?;
-    if (origin != "*" && incoming != origin) || incoming.is_empty() {
+    if allowed(p, incoming).is_none() {
         return Err(StatusCode::FORBIDDEN);
     }
     let requested =
@@ -41,12 +71,21 @@ fn check(req: &Request, route: &Route, origin: &str) -> Result<Preflight, Status
     let fields = single(req.headers(), ACCESS_CONTROL_REQUEST_HEADERS)?;
     if let Some(names) = fields {
         let names = names.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
-        if names.len() > 2048
-            || names
-                .split(',')
-                .any(|s| HeaderName::from_bytes(s.trim().as_bytes()).is_err())
-        {
+        if names.len() > 2048 {
             return Err(StatusCode::BAD_REQUEST);
+        }
+        for requested in names.split(',').map(str::trim) {
+            if requested == "*" || HeaderName::from_bytes(requested.as_bytes()).is_err() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            if !p.cors_headers.is_empty()
+                && !p
+                    .cors_headers
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(requested))
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
         }
     }
     Ok(Preflight {
@@ -55,22 +94,31 @@ fn check(req: &Request, route: &Route, origin: &str) -> Result<Preflight, Status
     })
 }
 
-pub(super) fn preflight(req: &Request, route: &Route, origin: &str) -> Option<Response> {
+pub(super) fn preflight(req: &Request, route: &Route, p: &Policy) -> Option<Response> {
     if req.method() != Method::OPTIONS || !req.headers().contains_key(ACCESS_CONTROL_REQUEST_METHOD)
     {
         return None;
     }
-    Some(match check(req, route, origin) {
+    Some(match check(req, route, p) {
         Ok(meta) => {
             let mut response = StatusCode::NO_CONTENT.into_response();
             response.extensions_mut().insert(meta);
             response
         }
-        Err(status) => status.into_response(),
+        Err(status) => {
+            let mut response = status.into_response();
+            response.extensions_mut().insert(RejectedPreflight);
+            response
+        }
     })
 }
 
-pub(super) fn respond(res: &mut Response, origin: &str) -> Result<(), ()> {
+pub(super) fn respond(
+    res: &mut Response,
+    policy: &Policy,
+    incoming: Option<&HeaderValue>,
+) -> Result<(), ()> {
+    let rejected = res.extensions_mut().remove::<RejectedPreflight>().is_some();
     let preflight = res.extensions_mut().remove::<Preflight>();
     let h = res.headers_mut();
     for field in [
@@ -84,11 +132,30 @@ pub(super) fn respond(res: &mut Response, origin: &str) -> Result<(), ()> {
         h.remove(field);
     }
     h.remove("access-control-allow-private-network");
-    h.try_insert(
-        ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_str(origin).map_err(|_| ())?,
-    )
-    .map_err(|_| ())?;
+    // Vary even for absent or rejected origins. Preserve upstream Vary fields.
+    let preflight_request = rejected || preflight.is_some();
+    let vary = if preflight_request {
+        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+    } else {
+        "Origin"
+    };
+    h.try_append(VARY, HeaderValue::from_static(vary))
+        .map_err(|_| ())?;
+    if rejected {
+        return Ok(());
+    }
+    let Some(origin) = incoming.and_then(|v| allowed(policy, v)) else {
+        return Ok(());
+    };
+    h.try_insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin)
+        .map_err(|_| ())?;
+    if policy.cors_credentials {
+        h.try_insert(
+            ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        )
+        .map_err(|_| ())?;
+    }
     if let Some(meta) = preflight {
         h.try_insert(ACCESS_CONTROL_ALLOW_METHODS, meta.method)
             .map_err(|_| ())?;
@@ -96,13 +163,13 @@ pub(super) fn respond(res: &mut Response, origin: &str) -> Result<(), ()> {
             h.try_insert(ACCESS_CONTROL_ALLOW_HEADERS, fields)
                 .map_err(|_| ())?;
         }
-        h.try_append(
-            VARY,
-            HeaderValue::from_static(
-                "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
-            ),
-        )
-        .map_err(|_| ())?;
+        if policy.cors_max_age > 0 {
+            h.try_insert(
+                ACCESS_CONTROL_MAX_AGE,
+                HeaderValue::from(policy.cors_max_age),
+            )
+            .map_err(|_| ())?;
+        }
     }
     Ok(())
 }

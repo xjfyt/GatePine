@@ -27,11 +27,12 @@ fn fixture(policies: Vec<Policy>) -> Config {
 
 fn dispatch(c: &Config, req: &mut Request) -> Response {
     let route = &c.routes[0];
+    let incoming = origin(req.headers());
     let mut res = match Policies::new().apply(c, route, "127.0.0.1:4100".parse().unwrap(), req) {
         Ok(()) => StatusCode::OK.into_response(),
         Err(res) => res,
     };
-    after(c, route, &mut res);
+    after(c, route, incoming.as_ref(), &mut res);
     res
 }
 
@@ -171,7 +172,12 @@ fn after_replaces_upstream_cors_even_for_error_status() {
         ACCESS_CONTROL_ALLOW_CREDENTIALS,
         HeaderValue::from_static("true"),
     );
-    after(&c, &c.routes[0], &mut res);
+    after(
+        &c,
+        &c.routes[0],
+        Some(&HeaderValue::from_static("https://portal.example")),
+        &mut res,
+    );
     assert_eq!(res.status(), 403);
     assert_eq!(
         res.headers()[ACCESS_CONTROL_ALLOW_ORIGIN],
@@ -248,4 +254,172 @@ fn reject_protected_and_malformed_header_settings() {
     c.policies[0].response_headers =
         BTreeMap::from([("X-Team".into(), "a".into()), ("x-team".into(), "b".into())]);
     assert!(validate(&c).is_err());
+}
+
+#[test]
+fn route_denials_take_priority_and_match_mapped_peers() {
+    let mut allow = policy("allow");
+    allow.allow_ips = vec!["127.0.0.0/8".into()];
+    allow.deny_ips = vec!["::ffff:127.0.0.1/128".into()];
+    let mut c = fixture(vec![allow]);
+    validate(&c).unwrap();
+    assert_eq!(dispatch(&c, &mut Request::default()).status(), 403);
+    c.policies[0].allow_ips.clear();
+    c.policies[0].deny_ips = vec!["127.0.0.0/8".into()];
+    assert!(!allows(&c.policies[0], "::ffff:127.0.0.1".parse().unwrap()));
+    assert!(allows(&c.policies[0], "::1".parse().unwrap()));
+    c.policies[0].deny_ips = vec!["192.0.2.0/40".into()];
+    assert!(validate(&c).is_err());
+    c.policies[0].deny_ips = vec!["127.0.0.1".into(); 257];
+    assert!(validate(&c).is_err());
+}
+
+fn browser_policy() -> Policy {
+    Policy {
+        cors_origins: vec!["https://one.example".into(), "https://two.example".into()],
+        cors_headers: vec!["X-App".into(), "content-type".into()],
+        cors_max_age: 900,
+        cors_credentials: true,
+        ..policy("browser")
+    }
+}
+
+#[test]
+fn preflight_checks_requested_headers_and_hides_denied_grants() {
+    let mut c = fixture(vec![browser_policy()]);
+    validate(&c).unwrap();
+    let mut req = axum::http::Request::builder()
+        .method("OPTIONS")
+        .header(ORIGIN, "https://two.example")
+        .header(ACCESS_CONTROL_REQUEST_METHOD, "POST")
+        .header(ACCESS_CONTROL_REQUEST_HEADERS, "x-app, Content-Type")
+        .body(Body::empty())
+        .unwrap();
+    let res = dispatch(&c, &mut req);
+    assert_eq!(res.status(), 204);
+    assert_eq!(
+        res.headers()[ACCESS_CONTROL_ALLOW_ORIGIN],
+        "https://two.example"
+    );
+    assert_eq!(res.headers()[ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
+    assert_eq!(
+        res.headers()[ACCESS_CONTROL_ALLOW_HEADERS],
+        "x-app, Content-Type"
+    );
+    assert_eq!(res.headers()[ACCESS_CONTROL_MAX_AGE], "900");
+    assert!(
+        res.headers()[VARY]
+            .to_str()
+            .unwrap()
+            .contains("Access-Control-Request-Headers")
+    );
+    c.policies[0].cors_max_age = 0;
+    assert!(
+        !dispatch(&c, &mut req)
+            .headers()
+            .contains_key(ACCESS_CONTROL_MAX_AGE)
+    );
+    for (fields, status) in [("x-app, x-billing", 403), ("x-app, ", 400), ("*", 400)] {
+        req.headers_mut().insert(
+            ACCESS_CONTROL_REQUEST_HEADERS,
+            HeaderValue::from_static(fields),
+        );
+        let res = dispatch(&c, &mut req);
+        assert_eq!(res.status(), status);
+        assert!(!res.headers().contains_key(ACCESS_CONTROL_ALLOW_CREDENTIALS));
+        assert!(!res.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
+        assert!(res.headers().contains_key(VARY));
+    }
+}
+
+#[test]
+fn cors_uses_original_origin_and_preserves_cache_variants() {
+    let mut p = browser_policy();
+    p.request_headers
+        .insert("origin".into(), "https://one.example".into());
+    let c = fixture(vec![p]);
+    let mut req = axum::http::Request::builder()
+        .header(ORIGIN, "https://two.example")
+        .body(Body::empty())
+        .unwrap();
+    let res = dispatch(&c, &mut req);
+    assert_eq!(req.headers()[ORIGIN], "https://one.example");
+    assert_eq!(
+        res.headers()[ACCESS_CONTROL_ALLOW_ORIGIN],
+        "https://two.example"
+    );
+    assert!(!res.headers().contains_key(ACCESS_CONTROL_MAX_AGE));
+    req.headers_mut()
+        .append(ORIGIN, HeaderValue::from_static("https://two.example"));
+    assert!(origin(req.headers()).is_none());
+    for actual in [
+        None,
+        Some(&HeaderValue::from_static("https://other.example")),
+    ] {
+        let mut res = StatusCode::OK.into_response();
+        res.headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        res.headers_mut()
+            .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        res.headers_mut().insert(
+            ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        );
+        after(&c, &c.routes[0], actual, &mut res);
+        assert!(!res.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
+        assert!(!res.headers().contains_key(ACCESS_CONTROL_ALLOW_CREDENTIALS));
+        assert_eq!(
+            res.headers().get_all(VARY).iter().collect::<Vec<_>>(),
+            ["Accept-Encoding", "Origin"]
+        );
+    }
+}
+
+#[test]
+fn cors_binding_equivalence_ignores_list_order_and_header_case() {
+    let a = browser_policy();
+    let mut b = a.clone();
+    b.id = "other".into();
+    b.cors_origins.reverse();
+    b.cors_headers = vec!["Content-Type".into(), "x-app".into()];
+    let mut c = fixture(vec![a, b]);
+    validate(&c).unwrap();
+    c.policies[1].cors_max_age = 60;
+    assert!(validate(&c).is_err());
+    c.policies[1].cors_max_age = 900;
+    c.policies[0].cors_origins.truncate(1);
+    c.policies[1].cors_origins.clear();
+    c.policies[1].cors_origin = "https://one.example".into();
+    validate(&c).unwrap();
+    c.policies[0].cors_credentials = false;
+    assert!(validate(&c).is_err());
+}
+
+#[test]
+fn reject_ambiguous_wildcards_and_orphan_cors_settings() {
+    let mut p = browser_policy();
+    let invalid = |p: &Policy| validate(&fixture(vec![p.clone()])).is_err();
+    p.cors_origins.push("*".into());
+    assert!(invalid(&p));
+    p.cors_origins = vec!["*".into()];
+    assert!(invalid(&p));
+    p.cors_credentials = false;
+    assert!(!invalid(&p));
+    p.cors_max_age = 86401;
+    assert!(invalid(&p));
+    p.cors_max_age = 0;
+    p.cors_headers.push("x-app".into());
+    assert!(invalid(&p));
+    p.cors_headers = vec!["*".into()];
+    assert!(invalid(&p));
+    p.cors_headers = vec!["X-B".into()];
+    p.cors_origins.clear();
+    assert!(invalid(&p));
+    p.cors_origin = "https://one.example".into();
+    p.cors_origins = vec![p.cors_origin.clone()];
+    assert!(invalid(&p));
+    p.cors_origins.clear();
+    p.cors_headers.clear();
+    p.cors_origin = "https://one.example/".into();
+    assert!(invalid(&p));
 }

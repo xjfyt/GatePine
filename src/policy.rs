@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use http_body_util::Limited;
-use ipnet::IpNet;
+
 use std::{
     collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr},
@@ -74,16 +74,16 @@ fn selected<'a>(config: &'a Config, route: &Route) -> Option<Vec<&'a Policy>> {
 }
 
 fn allows(p: &Policy, addr: IpAddr) -> bool {
-    let canonical = addr.to_canonical();
-    p.allow_ips.is_empty()
-        || p.allow_ips.iter().any(|rule| {
-            if let Ok(net) = rule.parse::<IpNet>() {
-                net.contains(&addr) || net.contains(&canonical)
-            } else {
-                rule.parse::<IpAddr>()
-                    .is_ok_and(|ip| ip.to_canonical() == canonical)
-            }
-        })
+    let peer = addr.to_canonical();
+    let matches = |rule: &String| crate::acl::parse(rule).is_some_and(|net| net.contains(&peer));
+    !p.deny_ips.iter().any(matches) && (p.allow_ips.is_empty() || p.allow_ips.iter().any(matches))
+}
+
+/// Capture the actual browser origin before request-header rewrites or forwarding.
+pub fn origin(headers: &HeaderMap) -> Option<HeaderValue> {
+    let mut entries = headers.get_all(header::ORIGIN).iter();
+    let entry = entries.next()?;
+    (entries.next().is_none() && !entry.is_empty()).then(|| entry.clone())
 }
 
 fn check_key(headers: &mut HeaderMap, expected: Option<&str>) -> Result<(), StatusCode> {
@@ -197,8 +197,8 @@ impl Policies {
         {
             limit_body(req, limit).map_err(IntoResponse::into_response)?;
         }
-        if let Some(p) = chain.iter().find(|p| !p.cors_origin.is_empty())
-            && let Some(response) = cors::preflight(req, route, &p.cors_origin)
+        if let Some(p) = chain.iter().find(|p| cors::enabled(p))
+            && let Some(response) = cors::preflight(req, route, p)
         {
             return Err(response);
         }
@@ -213,7 +213,7 @@ impl Policies {
     }
 }
 
-pub fn after(config: &Config, route: &Route, res: &mut Response) {
+pub fn after(config: &Config, route: &Route, origin: Option<&HeaderValue>, res: &mut Response) {
     if route.policy_ids.is_empty() {
         return;
     }
@@ -227,8 +227,8 @@ pub fn after(config: &Config, route: &Route, res: &mut Response) {
             return;
         }
     }
-    if let Some(p) = chain.iter().find(|p| !p.cors_origin.is_empty())
-        && cors::respond(res, &p.cors_origin).is_err()
+    if let Some(p) = chain.iter().find(|p| cors::enabled(p))
+        && cors::respond(res, p, origin).is_err()
     {
         *res = StatusCode::BAD_GATEWAY.into_response();
     }

@@ -50,14 +50,12 @@ fn check(policy: &Policy) -> Result<()> {
         policy.max_body_bytes as u64 <= 16 * 1024 * 1024 * 1024,
         "策略 {id} 请求体上限超过 16 GiB"
     );
-    ensure!(
-        policy.allow_ips.len() <= 256
-            && policy
-                .allow_ips
-                .iter()
-                .all(|entry| entry.parse::<IpAddr>().is_ok() || entry.parse::<IpNet>().is_ok()),
-        "策略 {id} 只允许最多 256 项 IP 或 CIDR"
-    );
+    for rules in [&policy.allow_ips, &policy.deny_ips] {
+        ensure!(
+            rules.len() <= 256 && rules.iter().all(|entry| crate::acl::parse(entry).is_some()),
+            "策略 {id} 的 IP 黑白名单各允许最多 256 项 IP 或 CIDR"
+        );
+    }
     let env = &policy.api_key_env;
     ensure!(
         env.is_empty()
@@ -70,25 +68,85 @@ fn check(policy: &Policy) -> Result<()> {
                             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))),
         "策略 {id} 的密钥环境变量须以 GATEPINE_KEY_ 开头，只允许大写字母、数字和下划线"
     );
-    let origin = &policy.cors_origin;
-    ensure!(
-        origin.is_empty()
-            || origin == "*"
-            || (origin.len() <= 512
-                && url::Url::parse(origin).is_ok_and(|url| matches!(
-                    url.scheme(),
-                    "http" | "https"
-                ) && url
-                    .origin()
-                    .ascii_serialization()
-                    == *origin)),
-        "策略 {id} 的 CORS 来源须是 * 或规范的 HTTP(S) 来源，不含路径"
-    );
     ensure!(
         headers_ok(&policy.request_headers) && headers_ok(&policy.response_headers),
         "策略 {id} 请求头或响应头格式无效、重复、受保护或超出限额"
     );
     Ok(())
+}
+
+/// Normalize once at publication so equivalent lists in a different order can coexist.
+#[derive(PartialEq, Eq)]
+struct CorsRule<'a> {
+    origins: Vec<&'a str>,
+    headers: Vec<String>,
+    credentials: bool,
+    max_age: u32,
+}
+
+fn check_cors(p: &Policy) -> Result<Option<CorsRule<'_>>> {
+    let id = &p.id;
+    ensure!(
+        p.cors_origin.is_empty() || p.cors_origins.is_empty(),
+        "策略 {id} 不能同时设置单个来源和来源列表"
+    );
+    if !cors::enabled(p) {
+        ensure!(
+            !p.cors_credentials && p.cors_max_age == 0 && p.cors_headers.is_empty(),
+            "策略 {id} 使用跨域选项时必须配置来源"
+        );
+        return Ok(None);
+    }
+    ensure!(
+        p.cors_max_age <= 86400,
+        "策略 {id} 预检缓存不能超过 86400 秒"
+    );
+    ensure!(
+        p.cors_origins.len() <= 64 && p.cors_headers.len() <= 64,
+        "策略 {id} 跨域来源及预检头各最多 64 项"
+    );
+    let mut origins = Vec::new();
+    for item in cors::origins(p) {
+        if item == "*" {
+            ensure!(
+                !p.cors_credentials && cors::origins(p).len() == 1,
+                "策略 {id} 跨域通配来源不能与凭据或其他来源组合"
+            );
+        } else {
+            ensure!(
+                item.len() <= 512
+                    && url::Url::parse(item).is_ok_and(|url| matches!(
+                        url.scheme(),
+                        "http" | "https"
+                    ) && url
+                        .origin()
+                        .ascii_serialization()
+                        == *item),
+                "策略 {id} 的跨域来源须是 * 或规范的 HTTP(S) 来源，不含路径"
+            );
+        }
+        origins.push(item.as_str());
+    }
+    let mut headers = Vec::new();
+    for item in &p.cors_headers {
+        ensure!(
+            item.len() <= 128 && item != "*" && HeaderName::from_bytes(item.as_bytes()).is_ok(),
+            "策略 {id} 的预检请求头必须是合法名称，不能使用 *"
+        );
+        headers.push(item.to_ascii_lowercase());
+    }
+    origins.sort_unstable();
+    headers.sort_unstable();
+    ensure!(
+        !origins.windows(2).any(|w| w[0] == w[1]) && !headers.windows(2).any(|w| w[0] == w[1]),
+        "策略 {id} 含有重复的跨域来源或预检头名称"
+    );
+    Ok(Some(CorsRule {
+        origins,
+        headers,
+        credentials: p.cors_credentials,
+        max_age: p.cors_max_age,
+    }))
 }
 
 pub fn validate(config: &Config) -> Result<()> {
@@ -99,7 +157,7 @@ pub fn validate(config: &Config) -> Result<()> {
     let mut index = HashMap::new();
     for p in &config.policies {
         ensure!(
-            index.insert(p.id.as_str(), p).is_none(),
+            index.insert(p.id.as_str(), (p, check_cors(p)?)).is_none(),
             "重复策略 {}",
             p.id
         );
@@ -113,14 +171,14 @@ pub fn validate(config: &Config) -> Result<()> {
             route.id
         );
         let mut key = "";
-        let mut origin = "";
+        let mut cors_rule = None;
         for (i, id) in ids.iter().enumerate() {
             ensure!(
                 !ids[..i].contains(id),
                 "路由 {} 重复绑定策略 {id}",
                 route.id
             );
-            let p = index
+            let (p, cors) = index
                 .get(id.as_str())
                 .ok_or_else(|| anyhow::anyhow!("路由 {} 缺失策略 {id}", route.id))?;
             if !p.api_key_env.is_empty() {
@@ -131,13 +189,13 @@ pub fn validate(config: &Config) -> Result<()> {
                 );
                 key = &p.api_key_env;
             }
-            if !p.cors_origin.is_empty() {
+            if let Some(rule) = cors {
                 ensure!(
-                    origin.is_empty() || origin == p.cors_origin,
-                    "路由 {} 指定了多个不同跨域来源",
+                    cors_rule.is_none() || cors_rule == Some(rule),
+                    "路由 {} 的跨域策略配置不一致",
                     route.id
                 );
-                origin = &p.cors_origin;
+                cors_rule = Some(rule);
             }
         }
     }
