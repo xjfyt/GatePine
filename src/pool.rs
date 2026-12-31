@@ -77,6 +77,19 @@ impl Group {
         }
     }
 
+    // Notes, inbound ACLs and telemetry affect neither upstream health nor
+    // the weighted schedule. Keep those lists out of per-request comparisons.
+    fn same_upstream(&self, service: &Service) -> bool {
+        self.spec.id == service.id
+            && self.spec.protocol == service.protocol
+            && self.spec.endpoints == service.endpoints
+            && self.spec.health_path == service.health_path
+            && self.spec.server_name == service.server_name
+            && self.spec.preserve_host == service.preserve_host
+            && self.spec.timeout_ms == service.timeout_ms
+            && self.spec.retries == service.retries
+    }
+
     fn states(&self) -> std::sync::MutexGuard<'_, Vec<State>> {
         self.nodes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -139,7 +152,9 @@ impl Pool {
 
     fn existing(&self, spec: &Service) -> Option<Arc<Group>> {
         let pool = self.groups.read().unwrap_or_else(|e| e.into_inner());
-        pool.get(&spec.id).filter(|g| g.spec == *spec).cloned()
+        pool.get(&spec.id)
+            .filter(|g| g.same_upstream(spec))
+            .cloned()
     }
 
     /// Called by the single publisher. Build fresh state off the hot path
@@ -150,7 +165,7 @@ impl Pool {
         let mut next = HashMap::with_capacity(config.services.len());
         for spec in &config.services {
             let group = match current.get(&spec.id) {
-                Some(group) if group.spec == *spec => group.clone(),
+                Some(group) if group.same_upstream(spec) => group.clone(),
                 _ => {
                     changed = true;
                     Arc::new(Group::new(spec))

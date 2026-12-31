@@ -141,3 +141,26 @@ fn publishing_unrelated_settings_keeps_scheduling_debt() {
     pool.reconcile(&cfg);
     assert_eq!(pool.pick(&primary).unwrap().port, 2);
 }
+
+#[test]
+fn editing_service_metadata_preserves_health_and_weight_state() {
+    let pool = Pool::new();
+    let mut config = Config {
+        services: vec![spec()],
+        ..Default::default()
+    };
+    pool.reconcile(&config);
+    let svc = &config.services[0];
+    for _ in 0..3 {
+        pool.report(svc, &svc.endpoints[0], false);
+    }
+    let state = pool.existing(svc).unwrap();
+    let svc = &mut config.services[0];
+    svc.note = "总部订单接口".into();
+    svc.allow_ips.push("192.0.2.0/24".into());
+    svc.llm = true;
+    pool.reconcile(&config);
+    let current = &config.services[0];
+    assert!(Arc::ptr_eq(&state, &pool.existing(current).unwrap()));
+    assert_eq!(pool.pick(current).unwrap().port, 2);
+}
