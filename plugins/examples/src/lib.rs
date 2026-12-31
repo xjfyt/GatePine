@@ -1,4 +1,4 @@
-//! Signal handling shared by the two example binaries.
+//! Signal handling shared by the example binaries.
 use std::{io, path::Path};
 use tokio::signal::unix::{SignalKind, signal};
 
