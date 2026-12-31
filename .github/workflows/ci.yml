@@ -47,10 +47,18 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --all-targets
+      - name: Check optional Rust extensions
+        working-directory: plugins
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace --all-targets
+          cargo build --locked --workspace --bins
       - name: Exercise an isolated gateway
         run: |
           cargo build --locked --bin gatepine
           python3 scripts/smoke.py --binary target/debug/gatepine --require-tls
+          python3 -B scripts/plugin-smoke.py --binary target/debug/gatepine --plugin-dir plugins/target/debug
           GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" python3 -B -m unittest discover -s tests
       - name: Exercise streaming protocols during configuration changes
         run: |
@@ -70,3 +78,5 @@ jobs:
           node scripts/draft-console-smoke.mjs target/debug/gatepine
           node scripts/operation-console-smoke.mjs target/debug/gatepine
           node scripts/oidc-smoke.mjs target/debug/gatepine
+          node scripts/compare-console-smoke.mjs target/debug/gatepine
+          node scripts/diagnostics-console-smoke.mjs target/debug/gatepine
