@@ -157,6 +157,8 @@ impl Histogram {
 #[derive(Clone, Default)]
 struct Event {
     unix_us: u64,
+    revision: u64,
+    service: String,
     route: String,
     method: String,
     status: u16,
@@ -317,6 +319,26 @@ impl Metrics {
         bytes_out: u64,
         service: &str,
     ) {
+        self.record_target_at(
+            route, method, status, duration, upstream, bytes_in, bytes_out, service, 0,
+        );
+    }
+
+    // Capture the revision used to route the request. A later publish can
+    // change the live service and route before the response stream finishes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_target_at(
+        &self,
+        route: &str,
+        method: &str,
+        status: u16,
+        duration: Duration,
+        upstream: &str,
+        bytes_in: u64,
+        bytes_out: u64,
+        service: &str,
+        revision: u64,
+    ) {
         let delta = Traffic {
             requests: 1,
             errors: u64::from(status >= 400),
@@ -381,7 +403,7 @@ impl Metrics {
         }
         minute.traffic.add(delta);
         minute.latency.increment(timing);
-        shard
+        let service = shard
             .targets
             .record(&self.registry, service, route, method, delta, timing);
 
@@ -397,8 +419,12 @@ impl Metrics {
         }
         let event = &mut shard.logs[0];
         event.unix_us = now;
+        event.revision = revision;
         event.status = status;
         event.duration = duration;
+        if event.service != service {
+            service.clone_into(&mut event.service);
+        }
         if event.route != route {
             route.clone_into(&mut event.route);
         }
@@ -481,6 +507,7 @@ impl Metrics {
         result["logs"] = Value::Array(data.logs.into_iter().take(LOGS).map(|event| {
             json!({
                 "time": timestamp(event.unix_us), "route": event.route, "method": event.method,
+                "service": event.service, "revision": event.revision,
                 "status": event.status, "durationMs": event.duration.as_nanos() as f64 / 1_000_000.0, "upstream": event.upstream
             })
         }).collect());

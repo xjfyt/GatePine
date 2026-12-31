@@ -46,6 +46,58 @@ fn time_labels_and_recent_log_bounds() {
 }
 
 #[test]
+fn logs_keep_the_routed_revision_in_completion_order_across_reuse() {
+    let m = Metrics::new();
+    let finish = |service: &str, revision: u64| {
+        m.record_target_at(
+            "orders",
+            "GET",
+            200,
+            Duration::from_millis(1),
+            "shared:8080",
+            0,
+            0,
+            service,
+            revision,
+        );
+    };
+    for _ in 0..LOGS {
+        finish("green", 4);
+    }
+    // An older stream finished after a new canary request on the same route.
+    finish("blue", 3);
+    finish("", 5);
+    finish("orders?token=private", 6);
+    finish(&"a".repeat(ID_BYTES + 1), 7);
+    m.record_target("db", "TCP", 200, Duration::ZERO, "", 0, 0, "primary");
+    let snapshot = m.snapshot();
+    let logs = snapshot["logs"].as_array().unwrap();
+    assert_eq!(logs.len(), LOGS);
+    let latest: Vec<_> = logs
+        .iter()
+        .take(6)
+        .map(|row| {
+            (
+                row["service"].as_str().unwrap(),
+                row["revision"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        latest,
+        [
+            ("primary", 0),
+            ("", 7),
+            ("", 6),
+            ("", 5),
+            ("blue", 3),
+            ("green", 4)
+        ]
+    );
+    assert!(!snapshot.to_string().contains("private"));
+}
+
+#[test]
 fn stale_slots_do_not_reappear_in_a_new_window() {
     let mut slots = [Minute::default(); MINUTES];
     slots[0].epoch = 60;
@@ -392,6 +444,10 @@ fn target_budgets_are_global_and_preserve_overflow_counts() {
     assert_eq!(v["apis"][0]["route"], OTHER);
     assert_eq!(v["apis"][0]["method"], "*");
     assert_eq!(v["apis"][0]["requests"], 2400 - 2048);
+    for row in v["logs"].as_array().unwrap() {
+        assert_eq!(row["service"], row["route"]);
+        assert!(row["service"].as_str().unwrap().starts_with("endpoint-"));
+    }
 }
 
 #[test]

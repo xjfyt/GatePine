@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 struct Access {
     active: Active,
     start: Instant,
+    revision: u64,
     method: http::Method,
     route: String,
     service: String,
@@ -63,7 +64,7 @@ impl Drop for Access {
         if let Some(lease) = self.ai.take() {
             lease.finish(self.status, usage);
         }
-        self.active.record_target(
+        self.active.record_target_at(
             if self.route.is_empty() {
                 "<unmatched>"
             } else {
@@ -76,6 +77,7 @@ impl Drop for Access {
             received,
             self.sent,
             &self.service,
+            self.revision,
         );
     }
 }
@@ -219,6 +221,7 @@ async fn process(conn: &Connection, req: Request) -> Response<Measured> {
     let mut log = Access {
         active: conn.rt.metrics.enter(),
         start: Instant::now(),
+        revision: 0,
         method: req.method().clone(),
         route: String::new(),
         service: String::new(),
@@ -307,6 +310,7 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
         return StatusCode::BAD_REQUEST.into_response();
     };
     let snap = rt.snapshot();
+    log.revision = snap.revision;
     let cfg = &snap.config;
     let Some(route) = snap.index.find(cfg, &l.id, host, &path, &req) else {
         return StatusCode::NOT_FOUND.into_response();

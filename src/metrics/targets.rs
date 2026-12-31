@@ -148,34 +148,40 @@ pub(super) struct Snapshot {
 }
 
 impl Targets {
-    pub fn record(
+    // Reuse the label check for the access log. Keep valid names even if
+    // the corresponding counters were pooled into the overflow bucket.
+    pub fn record<'a>(
         &mut self,
         registry: &Registry,
-        service: &str,
+        service: &'a str,
         route: &str,
         method: &str,
         traffic: Traffic,
         timing: Timing,
-    ) {
+    ) -> &'a str {
         let observe = |row: &mut Counters| {
             row.traffic.add(traffic);
             row.latency.increment(timing);
         };
-        if let Some((id, row)) = self.services.recent()
+        let service = if let Some((id, row)) = self.services.recent()
             && id == service
             && id != OTHER
         {
             observe(row);
+            service
         } else if valid_id(service) {
             observe(
                 self.services
                     .resolve(service, || registry.services.admit(service)),
             );
-        }
+            service
+        } else {
+            ""
+        };
         // The caller already reduced invalid routes and synthetic names to
         // markers with a leading '<'. They must never create API rows.
         if route.starts_with('<') || matches!(method, "" | "TCP" | "TLS" | "UDP") {
-            return;
+            return service;
         }
         if let Some((key, row)) = self.apis.recent()
             && key
@@ -184,7 +190,7 @@ impl Targets {
                 == Some(method)
         {
             observe(row);
-            return;
+            return service;
         }
         // Inputs have already been reduced to ASCII IDs and sanitized methods.
         // Spaces cannot occur in either component, so the key is unambiguous.
@@ -197,6 +203,7 @@ impl Targets {
         if let Ok(name) = std::str::from_utf8(&key[..len]) {
             observe(self.apis.resolve(name, || registry.apis.admit(name)));
         }
+        service
     }
 
     pub fn snapshot(&self) -> Snapshot {
