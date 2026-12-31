@@ -14,6 +14,9 @@ use rustls::pki_types::DnsName;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Routes {
