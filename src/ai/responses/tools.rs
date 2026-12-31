@@ -1,6 +1,7 @@
 //! The gateway validates the function envelope only. It does not resolve JSON
 //! Schema references or execute calls. Keep the returned policy tiny enough to
 //! move into a long-lived response without retaining request data.
+mod shape;
 #[cfg(test)]
 mod tests;
 
@@ -15,7 +16,7 @@ pub(super) const ARGUMENT_LIMIT: usize = 64 * 1024;
 pub(super) fn valid_arguments(arguments: &str) -> bool {
     arguments.len() <= ARGUMENT_LIMIT
         && crate::ai::json_within_budget(arguments.as_bytes(), 16_384)
-        && serde_json::from_str::<Value>(arguments).is_ok_and(|v| v.is_object())
+        && shape::object(arguments)
 }
 
 enum Choice {
