@@ -14,7 +14,10 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -47,6 +50,10 @@ impl Selection {
 struct Group {
     spec: Service,
     nodes: Mutex<Vec<State>>,
+    // With one choice there is no weight cursor. While healthy, successful
+    // requests have no effect on the state. All transitions still take the
+    // nodes lock, including the first failure and the last recovery probe.
+    single_clean: AtomicBool,
 }
 
 #[derive(Default, Clone)]
@@ -88,6 +95,7 @@ impl Group {
     fn new(spec: &Service) -> Self {
         Self {
             spec: spec.clone(),
+            single_clean: AtomicBool::new(spec.endpoints.len() == 1),
             nodes: Mutex::new(vec![State::default(); spec.endpoints.len()]),
         }
     }
@@ -115,6 +123,9 @@ impl Group {
     }
 
     fn choose_index(&self, now: Instant) -> Option<usize> {
+        if self.single_clean.load(Ordering::Acquire) {
+            return Some(0);
+        }
         let mut nodes = self.states();
         let active = !self.spec.health_path.is_empty();
         if let [only] = nodes.as_mut_slice() {
@@ -163,12 +174,21 @@ impl Group {
     }
 
     fn record_node(&self, i: usize, probe: bool, success: bool) {
+        if success && self.single_clean.load(Ordering::Acquire) {
+            return;
+        }
         let mut states = self.states();
         // Late replies from in-flight traffic must not bypass probe recovery.
         if !probe && !self.spec.health_path.is_empty() && states[i].down_since.is_some() {
             return;
         }
         states[i].record(Instant::now(), probe, success);
+        if let [node] = states.as_slice() {
+            self.single_clean.store(
+                node.failures == 0 && node.down_since.is_none(),
+                Ordering::Release,
+            );
+        }
     }
 }
 

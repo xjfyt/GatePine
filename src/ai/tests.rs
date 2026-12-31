@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::Config;
 use axum::body::{Body, to_bytes};
+use std::sync::Arc;
 
 fn config() -> Config {
     serde_json::from_value(json!({

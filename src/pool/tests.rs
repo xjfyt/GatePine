@@ -191,3 +191,31 @@ fn delayed_http_reports_remain_with_the_selected_generation() {
     }
     assert!(pool.select(&service).is_none());
 }
+
+#[test]
+fn single_node_fast_path_resets_streak_and_respects_probe_recovery() {
+    let mut s = spec();
+    s.endpoints.truncate(1);
+    s.health_path = "/check".into();
+    let g = Group::new(&s);
+    let ep = &s.endpoints[0];
+    assert!(g.single_clean.load(Ordering::Acquire));
+    assert_eq!(g.choose_index(Instant::now()), Some(0));
+    g.record(ep, false, true);
+    for _ in 0..2 {
+        g.record(ep, false, false);
+    }
+    g.record(ep, false, true);
+    for _ in 0..2 {
+        g.record(ep, false, false);
+    }
+    assert_eq!(g.choose_index(Instant::now()), Some(0));
+    g.record(ep, true, false);
+    assert!(g.choose(Instant::now() + INTERVAL).is_none());
+    g.record(ep, true, true);
+    g.record(ep, false, true);
+    assert!(g.choose(Instant::now() + INTERVAL).is_none());
+    g.record(ep, true, true);
+    assert_eq!(g.choose_index(Instant::now()), Some(0));
+    assert!(g.single_clean.load(Ordering::Acquire));
+}

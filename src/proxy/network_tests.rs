@@ -8,7 +8,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioExecutor;
-use std::{convert::Infallible, io::ErrorKind};
+use std::{convert::Infallible, io::ErrorKind, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -587,4 +587,46 @@ async fn keepalive_connections_are_reused_on_their_own_worker() {
     })
     .await
     .expect("worker-local pool stalled");
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_pending_headers_across_connection_scopes() {
+    timeout(BUDGET, async {
+        let (origin, endpoint) = listen().await;
+        let mut spec = service("http");
+        spec.endpoints.push(endpoint);
+        let pool = Pool::new();
+        let client = Client::new().unwrap();
+        let shutdown = CancellationToken::new();
+        let a = shutdown.child_token();
+        let b = shutdown.child_token();
+        let send = |cancel| {
+            forward(
+                &client,
+                &pool,
+                cancel,
+                &spec,
+                Request::get("/slow").body(Body::empty()).unwrap(),
+                "127.0.0.1:5555".parse().unwrap(),
+                false,
+            )
+        };
+        let observe = async {
+            let (mut x, _) = origin.accept().await.unwrap();
+            let (mut y, _) = origin.accept().await.unwrap();
+            read_head(&mut x).await;
+            read_head(&mut y).await;
+            shutdown.cancel();
+            for mut io in [x, y] {
+                assert_eq!(io.read(&mut [0; 1]).await.unwrap(), 0);
+            }
+        };
+        let (first, second, ()) = tokio::join!(send(&a), send(&b), observe);
+        for (response, target) in [first, second] {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!target.is_empty());
+        }
+    })
+    .await
+    .expect("shutdown did not close pending upstreams");
 }

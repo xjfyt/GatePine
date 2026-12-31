@@ -152,6 +152,15 @@ pub async fn connection(
         serve(rt, listener, peer, socket, stop, None).await;
     }
 }
+struct Connection {
+    rt: Arc<Runtime>,
+    listener: Listener,
+    peer: SocketAddr,
+    sni: Option<String>,
+    host: OnceLock<Authority>,
+    shutdown: CancellationToken,
+}
+
 async fn serve<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     rt: Arc<Runtime>,
     listener: Listener,
@@ -172,12 +181,20 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .max_header_list_size(32768);
     // Hyper can keep many requests on one connection. Share its immutable
     // options, including the certificate list, across all streams.
-    let options = Arc::new((listener, sni, OnceLock::new()));
+    // Register once per transport with global shutdown. Each request can
+    // then wait on the connection-local queue. Listener retirement still
+    // drains in-flight requests independently via `stop`.
+    let options = Arc::new(Connection {
+        shutdown: rt.cancel.child_token(),
+        rt,
+        listener,
+        peer,
+        sni,
+        host: OnceLock::new(),
+    });
     let service = service_fn(move |raw: hyper::Request<Incoming>| {
-        let rt = rt.clone();
         let options = options.clone();
         async move {
-            let (listener, sni, host_cache) = &*options;
             let req = raw.map(|body| {
                 if body.is_end_stream() {
                     Body::empty()
@@ -185,7 +202,7 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     Body::new(body)
                 }
             });
-            Ok::<_, Infallible>(process(rt, listener, peer, sni.as_deref(), host_cache, req).await)
+            Ok::<_, Infallible>(process(&options, req).await)
         }
     });
     let conn = builder.serve_connection_with_upgrades(TokioIo::new(socket), service);
@@ -198,16 +215,9 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
       }
     }
 }
-async fn process(
-    rt: Arc<Runtime>,
-    l: &Listener,
-    peer: SocketAddr,
-    sni: Option<&str>,
-    host_cache: &OnceLock<Authority>,
-    req: Request,
-) -> Response<Measured> {
+async fn process(conn: &Connection, req: Request) -> Response<Measured> {
     let mut log = Access {
-        active: rt.metrics.enter(),
+        active: conn.rt.metrics.enter(),
         start: Instant::now(),
         method: req.method().clone(),
         route: String::new(),
@@ -232,7 +242,7 @@ async fn process(
             })
         }
     });
-    let response = dispatch(rt, l, peer, sni, host_cache, req, &mut log).await;
+    let response = dispatch(conn, req, &mut log).await;
     log.status = response.status().as_u16();
     response.map(|body| {
         log.incomplete = log.ai.is_some() && !body.is_end_stream();
@@ -278,20 +288,19 @@ fn authority(req: &Request, cache: &OnceLock<Authority>) -> Option<Authority> {
     }
     Some(a)
 }
-async fn dispatch(
-    rt: Arc<Runtime>,
-    l: &Listener,
-    peer: SocketAddr,
-    sni: Option<&str>,
-    host_cache: &OnceLock<Authority>,
-    mut req: Request,
-    log: &mut Access,
-) -> Response {
-    let Some(authority) = authority(&req, host_cache) else {
+async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Response {
+    let rt = &conn.rt;
+    let l = &conn.listener;
+    let peer = conn.peer;
+    let Some(authority) = authority(&req, &conn.host) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let host = authority.host().trim_end_matches('.');
-    if sni.is_some_and(|name| !name.trim_end_matches('.').eq_ignore_ascii_case(host)) {
+    if conn
+        .sni
+        .as_deref()
+        .is_some_and(|name| !name.trim_end_matches('.').eq_ignore_ascii_case(host))
+    {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
     }
     let Ok(path) = routing::normalize_path(req.uri().path()) else {
@@ -356,8 +365,16 @@ async fn dispatch(
                         return StatusCode::BAD_GATEWAY.into_response();
                     };
                     let observation = service.llm.then(|| rt.llm.clone());
-                    let (res, target) =
-                        proxy::forward(rt, service, req, peer, l.protocol == "https").await;
+                    let (res, target) = proxy::forward(
+                        &rt.client,
+                        &rt.pool,
+                        &conn.shutdown,
+                        service,
+                        req,
+                        peer,
+                        l.protocol == "https",
+                    )
+                    .await;
                     if let Some(registry) = observation {
                         log.llm = Some(Box::new(registry.start(&service.id, res.headers())));
                     }
@@ -369,7 +386,8 @@ async fn dispatch(
                     let observation = rt.llm.clone();
                     let (res, endpoint, service, lease) = Box::pin(crate::ai::forward(
                         rt,
-                        snap.clone(),
+                        &conn.shutdown,
+                        &snap,
                         route,
                         req,
                         peer,

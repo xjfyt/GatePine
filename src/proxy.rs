@@ -9,7 +9,7 @@ mod tests;
 
 use crate::{
     model::{Endpoint, Service},
-    runtime::Runtime,
+    pool::Pool,
 };
 use anyhow::ensure;
 use axum::{
@@ -21,7 +21,7 @@ use axum::{
 pub use client::Client;
 use hyper::body::Body as _;
 use hyper_util::rt::TokioIo;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
@@ -123,7 +123,9 @@ fn failure(code: StatusCode, endpoint: String) -> (Response, String) {
 }
 
 pub async fn forward(
-    rt: Arc<Runtime>,
+    client: &Client,
+    pool: &Pool,
+    shutdown: &CancellationToken,
     service: &Service,
     mut req: Request,
     peer: SocketAddr,
@@ -140,15 +142,16 @@ pub async fn forward(
     let mut retries = service.retries.min(5);
     let mut target = String::new();
     loop {
-        let Some(selection) = rt.pool.select(service) else {
+        let Some(selection) = pool.select(service) else {
             return failure(StatusCode::SERVICE_UNAVAILABLE, target);
         };
         let endpoint = selection.endpoint();
         target = client::address(&endpoint.host, endpoint.port);
         let next = if retries > 0 { replay(&req) } else { None };
-        let request = exchange(&rt.client, &rt.cancel, service, endpoint, req, peer, secure);
+        let request = exchange(client, shutdown, service, endpoint, req, peer, secure);
         let result = tokio::select! {
-            ()=rt.cancel.cancelled()=>return failure(StatusCode::SERVICE_UNAVAILABLE,target),
+            biased;
+            ()=shutdown.cancelled()=>return failure(StatusCode::SERVICE_UNAVAILABLE,target),
             result=timeout_at(deadline,request)=>result,
         };
         match result {

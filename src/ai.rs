@@ -22,7 +22,7 @@ use axum::{
 };
 use rand::Rng;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, net::SocketAddr, sync::Arc};
+use std::{collections::BTreeSet, net::SocketAddr};
 
 type Outcome = (Response, String, String, Option<stats::Lease>);
 
@@ -202,8 +202,9 @@ fn request_shape(input: &Value, embeddings: bool) -> Option<(&str, bool)> {
 }
 
 pub async fn forward(
-    rt: Arc<Runtime>,
-    snap: Arc<Snapshot>,
+    rt: &Runtime,
+    shutdown: &tokio_util::sync::CancellationToken,
+    snap: &Snapshot,
     route: &Route,
     req: Request,
     peer: SocketAddr,
@@ -213,7 +214,7 @@ pub async fn forward(
         return reject(StatusCode::BAD_REQUEST, "unsupported_query");
     }
     let embeddings = match (req.method(), req.uri().path()) {
-        (&Method::GET, "/v1/models") => return models(&snap, route, peer),
+        (&Method::GET, "/v1/models") => return models(snap, route, peer),
         (&Method::POST, "/v1/chat/completions") => false,
         (&Method::POST, "/v1/embeddings") => true,
         (_, "/v1/models" | "/v1/chat/completions" | "/v1/embeddings") => {
@@ -233,7 +234,7 @@ pub async fn forward(
     let Some((alias, stream)) = request_shape(&input, embeddings) else {
         return reject(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    let mut choices = match match_model(&snap, route, peer, alias, embeddings) {
+    let mut choices = match match_model(snap, route, peer, alias, embeddings) {
         Ok(list) => list,
         Err(status) => return reject(status, "model_unavailable"),
     };
@@ -267,7 +268,8 @@ pub async fn forward(
             previous.finish(status.as_u16(), None);
         }
         attempts += 1;
-        let (response, endpoint) = proxy::forward(rt.clone(), service, next, peer, https).await;
+        let (response, endpoint) =
+            proxy::forward(&rt.client, &rt.pool, shutdown, service, next, peer, https).await;
         let status = response.status();
         // Never replay a POST on a timeout, transport error, decode failure,
         // or after accepting a provider's stream.
@@ -275,7 +277,7 @@ pub async fn forward(
             status,
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
         ) && !endpoint.is_empty()
-            && !rt.cancel.is_cancelled()
+            && !shutdown.is_cancelled()
             && attempts < MAX_ATTEMPTS
             && !choices.is_empty()
         {
