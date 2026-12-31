@@ -9,7 +9,7 @@
 > - `tests/test_migrate_runtime.py` — 隔离实例预览、发布与请求回放
 >
 > **维护提示** — 修改匹配规则、服务源、静态挂载、命令行参数或配置字段时更新
-> **最后验证** — 2026-12-31
+> **最后验证** — 2027-01-01
 
 ## 一、先检查报告
 
@@ -64,12 +64,17 @@ python3 scripts/migrate.py nginx site.conf --sites-root /srv/sites
 | `proxy_pass http://backend` | 保留路径，复核路径规范化与实际回源 Host |
 | `proxy_pass http://backend/` | 配合 `location /api/` 去除 `/api` |
 | `proxy_pass http://backend/internal/` | 示例的 `/api/orders?n=1` 回源到 `/internal/orders?n=1`。固定替换路径与 location 必须同时有尾斜杠或同时没有 |
-| `proxy_http_version 1.1` 和常用 `proxy_set_header` | 支持 Host 的 `$host`、`$http_host`，X-Real-IP 的 `$remote_addr`，X-Forwarded-For 的 `$remote_addr`、`$proxy_add_x_forwarded_for` 以及 X-Forwarded-Proto 的 `$scheme`。Host 可能包含端口，来源头按直连 IP 重建，原转发链会被清除 |
+| `proxy_set_header Host $host` | 新草案选择 `hostHeader.mode=requestName`。取已核对的客户端主机，去端口和末尾的点，转为 ASCII 小写。不补缺失主机。已发布的旧配置保持原样 |
+| `proxy_set_header Host $http_host` | 使用旧的 `preserveHost=true`。HTTP/1 回源可能省略默认端口，依赖显式 `:80` 或 `:443` 时要做对照 |
+| `proxy_set_header Host Origin.Example.Test:8443` | 使用 `hostHeader.mode=fixed` 和原值。转换器仅识别普通 DNS 名、IPv4 与方括号内纯十六进制和冒号组成的 IPv6，可跟 1 至 5 位有效数字端口。其他变量、混合表达式或特殊名称要手工处理 |
+| `proxy_http_version 1.1` 和其他常用 `proxy_set_header` | 支持 X-Real-IP 的 `$remote_addr`，X-Forwarded-For 的 `$remote_addr`、`$proxy_add_x_forwarded_for` 以及 X-Forwarded-Proto 的 `$scheme`。来源头按直连 IP 重建，原转发链会被清除 |
 | `location = /ready` | 仅支持明确分开的等号与规范绝对路径，转换为 `exactPath: true`。可使用固定反代、受支持的路径替换或固定跳转，允许与同名普通前缀共存 |
 | 独立 `return` | 支持 301、302、303、307 和 308 的固定 HTTP(S) 绝对地址。地址仅含主机、可选端口及普通路径。站点级跳转不能混用 location |
 | `root`、`index.html`、简单 `try_files` | 生成相对挂载路径，支持首页回退。复核缺失资源的 404、HTML 导航、目录首页和缓存行为 |
 
 GatePine 按完整路径段匹配。请分别测试 `/api`、`/api/`、`/apix` 和带查询参数的请求，特别留意前缀本身是否会跳转、回源尾斜杠及默认站点。精确位置带非根尾斜杠、精确静态或内部跳转语义无法确认时跳过站点。精确位置也应核对大小写与路径规范化差异。正则、命名位置、变量目标、鉴权和未知指令等会令对应站点整体跳过。HTTPS 入口需重新导入证书并绑定域名。工具不运行 Nginx 配置检查，源行为参考 NGINX 在线文档的 [location](https://nginx.org/en/docs/http/ngx_http_core_module.html#location)、[proxy_pass](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass) 和 [return](https://nginx.org/en/docs/http/ngx_http_rewrite_module.html#return)。
+
+新 Host 设置只影响请求。端点、证书校验名和 `healthHost` 仍需分别确认。请用[同端口回放](./10-rehearsal.md)核对默认端口、主机大小写和跳转。没有 `proxy_set_header Host` 时，特别注意原配置中上游组名与实际节点名可能不同。
 
 ### 2、TCP、UDP 与来源限制
 

@@ -42,8 +42,10 @@ class Comparison(unittest.TestCase):
             (("skipped",), [dict(reason="omitted")]),
             (("config", "listeners", 0, "bind"), "0.0.0.0"),
             (("config", "services", 0, "endpoints", 0, "host"), "192.0.2.1"),
+            (("config", "services", 1, "preserveHost"), True),
+            (("config", "services", 2, "hostHeader", "value"), "different.example.test"),
             (("config", "routes", 0, "host"), "other.example.test"),
-            (("config", "routes", 5, "mount"), "different-site"),
+            (("config", "routes", -1, "mount"), "different-site"),
         ]:
             draft = copy.deepcopy(report)
             cursor = draft
@@ -61,11 +63,26 @@ class Comparison(unittest.TestCase):
         self.assertEqual((result["unexpectedCases"], result["knownDifferences"]), (0, 7))
         self.assertFalse(result["equivalent"])
         self.assertEqual({row["path"] for row in result["cases"] if row["reason"]},
-                         {"/api", "/apix", "/host", "/v1x", "/legacy" + tool.QUERY,
+                         {"/api", "/apix", "/api/default-port", "/v1x", "/legacy" + tool.QUERY,
                           "/docs" + tool.QUERY, "/"})
-        self.assertEqual(len(self.cases), 16)
+        self.assertEqual(len(self.cases), 21)
         self.before[0] = self.after[0]  # A known redirect disappeared on the reference.
         self.assertIn("nginx.status", self.result()["cases"][0]["unexpected"])
+
+    def test_normalized_literal_and_raw_authorities_are_distinct(self):
+        raw = f"{tool.HOST.upper()}.:{PORT}"
+        expected = {
+            "/host": f"GET {tool.HOST} /echo",
+            "/fixed": "GET Origin.Example.Test:8443 /echo",
+            "/api/list": f"GET {raw} /v2/list",
+        }
+        actual = {case.path: case.gatepine.upstream for case in self.cases if case.host == raw}
+        self.assertEqual(actual, {path: (value,) for path, value in expected.items()})
+        index = next(i for i, case in enumerate(self.cases) if case.path == "/api/default-port")
+        self.assertEqual(self.before[index].upstream, (f"GET {tool.HOST}:80 /v2/default-port",))
+        self.assertEqual(self.after[index].upstream, (f"GET {tool.HOST} /v2/default-port",))
+        self.after[index] = self.before[index]
+        self.assertEqual(self.result()["cases"][index]["unexpected"], ["gatepine.body", "gatepine.upstream"])
 
     def test_identical_regression_and_extra_origin_call_are_not_matches(self):
         wrong = tool.Reply(200, "do-not-report")
@@ -119,8 +136,7 @@ class Comparison(unittest.TestCase):
         self.assertEqual(domain, tool.HOST)
         self.assertTrue(1024 <= int(port) <= 65535)
         expected = self.result()["cases"]
-        for row in expected:
-            if row["host"] == f"{tool.HOST}:{PORT}":
-                row["host"] = f"{tool.HOST}:{int(port)}"
+        for row, probe in zip(expected, tool.probes(int(port), TARGET)):
+            row["host"] = probe.host
         self.assertEqual(data["cases"], expected)
         self.assertFalse(data["equivalent"])

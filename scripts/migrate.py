@@ -213,6 +213,20 @@ def directives(text):
     return block(0)
 
 
+def nginx_host(value):
+    if value == "$http_host":
+        return dict(preserveHost=True)
+    if value == "$host":
+        return dict(preserveHost=False, hostHeader=dict(mode="requestName"))
+    # Validate as a literal authority but retain the original spelling on the wire.
+    try:
+        require(value.isascii() and len(value) <= 259, "Host 需手工迁移")
+        endpoint(value, 80)
+    except Unsupported:
+        raise Unsupported("Host 仅支持 $host、$http_host 或固定主机和可选端口") from None
+    return dict(preserveHost=False, hostHeader=dict(mode="fixed", value=value))
+
+
 def group(nodes, allowed, blocks=()):
     result = {}
     for node in nodes:
@@ -225,13 +239,16 @@ def group(nodes, allowed, blocks=()):
             headers = result.setdefault("proxy_set_header", {})
             require(len(node.args) == 2, "自定义代理头需手工迁移")
             key, value = node.args[0].lower(), node.args[1]
+            require(key not in headers, f"第 {node.line} 行重复设置代理头")
+            if key == "host":
+                headers[key] = nginx_host(value)
+                continue
             allowed_values = {
-                "host": ("$host", "$http_host"),
                 "x-real-ip": ("$remote_addr",),
                 "x-forwarded-for": ("$remote_addr", "$proxy_add_x_forwarded_for"),
                 "x-forwarded-proto": ("$scheme",),
             }
-            require(key not in headers and value in allowed_values.get(key, ()),
+            require(value in allowed_values.get(key, ()),
                     f"第 {node.line} 行自定义代理头需手工迁移")
             headers[key] = value
             continue
@@ -323,8 +340,9 @@ def nginx_action(path, options, groups, sites_root, *, exact=False):
             if uri != "/":
                 action["rewritePrefix"] = uri.rstrip("/")
         nodes = resolve_nodes(target, groups, 443 if protocol == "https" else 80)
+        headers = options.get("proxy_set_header", {})
         return action, dict(protocol=protocol, endpoints=nodes,
-                            preserveHost="host" in options.get("proxy_set_header", {}),
+                            **headers.get("host", dict(preserveHost=False)),
                             **access_rules(options.get("access")))
     require(not exact, "精确 location 仅支持固定代理或重定向，静态目录和内部跳转需复核")
     require("access" not in options, "静态站点来源限制需手工配置策略")
@@ -391,14 +409,20 @@ def nginx_server(report, node, groups, sites_root):
             report.warn(where, "只迁移挂载关系，请另行复制静态文件，复核 SPA 导航、索引及缺失文件")
         if "rewritePrefix" in action:
             report.warn(where, "代理 URI 按路径段替换，需对比前缀本身、尾斜杠及查询参数")
-        if "proxy_set_header" in effective:
-            report.warn(where, "Host 透传可能含端口。来源头按直连 IP 重建，不保留原转发链")
+        if service and "proxy_set_header" in effective:
+            report.warn(where, "请复核回源 Host 和 TLS 名称。来源头按直连 IP 重建，不保留原转发链")
+            if service["preserveHost"]:
+                report.warn(where, "$http_host 转为 preserveHost。HTTP/1 回源可能省略默认端口 "
+                            "（HTTP 的 80 或 HTTPS 的 443），请核对上游收到的 Host")
+            if "proxy_set_header" in local and "proxy_set_header" in options:
+                report.warn(where, "location 的 proxy_set_header 按整组替换站点设置，请复核实际回源头")
         targets.append((path, [], action, service))
     if any(action["action"] == "static" for _, _, action, _ in targets):
         require(not any(action.get("exactPath") and path.endswith("/index.html")
                         for path, _, action, _ in targets),
                 "精确索引与静态目录共存，需复核内部跳转后的路由")
     report.add(where, port, domains, targets)
+    report.warn("nginx", "未知域名不会自动回退到首个 HTTP 站点，请核对显式域名路由")
 
 
 def timeout_ms(args, maximum):

@@ -59,7 +59,8 @@ class Nginx(unittest.TestCase):
         result = nginx(site("location /api {proxy_pass https://origin.example; proxy_set_header Host $host;}"))
         cfg = result["config"]
         self.assertFalse(cfg["routes"][0]["stripPrefix"])
-        self.assertTrue(cfg["services"][0]["preserveHost"])
+        self.assertFalse(cfg["services"][0]["preserveHost"])
+        self.assertEqual(cfg["services"][0]["hostHeader"], {"mode": "requestName"})
         self.assertEqual(cfg["services"][0]["endpoints"][0]["port"], 443)
         self.assertIn("完整路径段", str(result["warnings"]))
 

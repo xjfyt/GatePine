@@ -20,6 +20,7 @@ from scripts import migrate, smoke  # noqa: E402
 LOCAL, HOST, check = smoke.LOCAL, smoke.HOST, smoke.check
 QUERY = "?page=2&page=3&next=%2Fstatus"
 REDIRECT = f"https://{HOST}/current"
+FIXED = "Origin.Example.Test:8443"
 ASSETS = {"index.html": "home", "app.js": "// home",
           "docs/index.html": "manual", "docs/app.js": "// manual"}
 # A private marker cannot collide with any wire body, even a literal status label.
@@ -43,6 +44,10 @@ def fixture(port, target, sites):
             proxy_set_header Host $host;
             proxy_pass {origin}/echo;
         }}
+        location = /fixed {{
+            proxy_set_header Host {FIXED};
+            proxy_pass {origin}/echo;
+        }}
         location = /direct {{ proxy_pass {origin}/echo; }}
         location /v1 {{ proxy_pass {origin}/srv; }}
         location = /legacy {{ return 308 {REDIRECT}; }}
@@ -52,20 +57,28 @@ def fixture(port, target, sites):
 
 def validate(report, port, target):
     cfg = report["config"]
-    check(not report["skipped"] and len(cfg["routes"]) == 6, "站点未完整转换")
+    check(not report["skipped"] and len(cfg["routes"]) == 7, "站点未完整转换")
     listener = f"http-{port}"
     check(cfg["listeners"] == [dict(id=listener, bind=LOCAL, port=port, protocol="http")]
           and not cfg["policies"] and not cfg["certificates"], "迁移草案含额外资源")
-    services = cfg["services"]
+    services = {s["id"]: s for s in cfg["services"]}
     endpoint = dict(host=LOCAL, port=target, weight=1, backup=False)
-    check(services and all(s["protocol"] == "http" and s["endpoints"] == [endpoint]
-                           for s in services), "回源地址不属于本次样本")
+    check(len(services) == len(cfg["services"]) == 4
+          and all(s["protocol"] == "http" and s["endpoints"] == [endpoint]
+                  for s in services.values()), "回源地址不属于本次样本")
+    modes = {"/api": (True, None), "/host": (False, dict(mode="requestName")),
+             "/fixed": (False, dict(mode="fixed", value=FIXED)),
+             "/direct": (False, None), "/v1": (False, None)}
     for route in cfg["routes"]:
         check(route["host"] == HOST and route["listenerId"] == listener, "站点或监听不符")
         check((route["action"] == "static" and route["mount"] == "portal")
-              or (route["action"] == "proxy" and route["serviceId"] in {s["id"] for s in services})
+              or (route["action"] == "proxy" and route["serviceId"] in services)
               or (route["action"] == "redirect" and route["redirect"] == REDIRECT),
               "路由目标不属于本次样本")
+        if route["action"] == "proxy":
+            service = services[route["serviceId"]]
+            check((service["preserveHost"], service.get("hostHeader")) == modes.get(route["pathPrefix"]),
+                  "回源 Host 规则不属于本次样本")
 
 
 class Origin(smoke.HttpOrigin):
@@ -98,6 +111,7 @@ class Probe(NamedTuple):
 def probes(port, target):
     # Expectations are independent of both the conversion and the live responses.
     authority = f"{HOST}:{port}"
+    variant = f"{HOST.upper()}.:{port}"
     origin = f"{LOCAL}:{target}"
     base = f"http://{authority}"
 
@@ -116,7 +130,14 @@ def probes(port, target):
         case("/api/list?limit=10", proxy("/v2/list?limit=10")),
         case("/api/list" + QUERY, proxy("/v2/list" + QUERY)),
         case("/api/missing", proxy("/v2/missing", status=404)),
-        case("/host", proxy("/echo", HOST), proxy("/echo"), "$host 去掉端口，候选保留端口"),
+        case("/api/list", proxy("/v2/list", variant), host=variant),
+        case("/api/default-port", proxy("/v2/default-port", HOST + ":80"),
+             proxy("/v2/default-port", HOST), "$http_host 保留显式 :80，候选 HTTP/1 回源省略默认端口",
+             HOST + ":80"),
+        case("/host", proxy("/echo", HOST)),
+        case("/host", proxy("/echo", HOST), host=HOST.upper()),
+        case("/host", proxy("/echo", HOST), host=variant),
+        case("/fixed", proxy("/echo", FIXED), host=variant),
         case("/direct", proxy("/echo", origin)),
         case("/v1x", proxy("/srvx", origin), Reply(404), "普通前缀比完整路径段匹配更多路径"),
         case("/legacy" + QUERY, Reply(308, DEFAULT_PAGE, REDIRECT), Reply(308, "", REDIRECT),

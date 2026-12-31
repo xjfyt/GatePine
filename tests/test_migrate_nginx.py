@@ -182,12 +182,60 @@ class NginxContexts(unittest.TestCase):
         """))
         self.assertFalse(result["skipped"])
         self.assertIn("直连 IP", str(result["warnings"]))
+        self.assertIn("省略默认端口", str(result["warnings"]))
         cfg = result["config"]
         self.assertEqual([r["rewritePrefix"] for r in cfg["routes"]], ["/current", "/new"])
         self.assertEqual(cfg["services"][0]["allowIps"], ["192.0.2.0/24"])
         self.assertTrue(cfg["services"][0]["preserveHost"])
         self.assertEqual(cfg["services"][1]["denyIps"], ["198.51.100.1"])
         self.assertEqual(cfg["services"][1]["allowIps"], [])
+
+    def test_distinct_host_modes_and_whole_header_group_inheritance(self):
+        report = nginx(site("""
+          proxy_set_header Host $host;
+          location / {proxy_pass http://app;}
+          location /same {proxy_set_header host $host; proxy_pass http://app;}
+          location /raw {proxy_set_header Host $http_host; proxy_pass http://app;}
+          location /fixed {proxy_set_header HOST "Origin.Example:8443"; proxy_pass http://app;}
+          location /target {proxy_set_header X-Real-IP $remote_addr; proxy_pass http://app;}
+        """))
+        self.assertFalse(report["skipped"])
+        self.assertIn("整组替换", str(report["warnings"]))
+        self.assertIn("未知域名", str(report["warnings"]))
+        services = report["config"]["services"]
+        self.assertEqual([(s["preserveHost"], s.get("hostHeader")) for s in services], [
+            (False, {"mode": "requestName"}), (True, None),
+            (False, {"mode": "fixed", "value": "Origin.Example:8443"}), (False, None),
+        ])
+        self.assertEqual([r["serviceId"] for r in report["config"]["routes"]],
+                         ["svc-1", "svc-1", "svc-2", "svc-3", "svc-4"])
+
+    def test_literal_host_retains_spelling_without_changing_the_target(self):
+        for value in ["Origin.Example", "localhost:1", "192.0.2.1:65535", "[2001:DB8::1]:443"]:
+            with self.subTest(value=value):
+                report = nginx(site("location / { proxy_pass https://app; proxy_set_header "
+                                    "Host " + value + "; }"))
+                self.assertFalse(report["skipped"])
+                self.assertNotIn("省略默认端口", str(report["warnings"]))
+                service, = report["config"]["services"]
+                self.assertEqual(service["hostHeader"], {"mode": "fixed", "value": value})
+                self.assertEqual(service["endpoints"], [dict(host="app", port=443, weight=1, backup=False)])
+                self.assertNotIn("serverName", service)
+
+    def test_invalid_host_rejects_entire_site_without_echoing_input(self):
+        for value in [
+            "$proxy_host", "$host:8443", "app.$host", "app:$port", '""', '"two hosts"',
+            "*.example", "https://app", "hidden-value@app", "app/hidden-value", "app?hidden-value",
+            "app:", "app:+80", "app:0", "app:65536", "app:80:80", "app:８０", "K.example",
+            "2001:db8::1", "[bad]", "[::1]:", "[::1]:80x", "a" * 64 + ".example",
+            "$http_host; proxy_set_header HOST hidden-value",
+        ]:
+            with self.subTest(value=value):
+                report = nginx(site("location / {proxy_pass http://fallback;} "
+                                    "location /api {proxy_pass http://app; proxy_set_header Host " + value + ";}"))
+                self.assertTrue(report["skipped"])
+                self.assertFalse(any(report["config"].values()))
+                self.assertNotIn("hidden-value", str(report))
 
     def test_reject_complex_actions_without_fallback_or_leaking_values(self):
         for args in [
