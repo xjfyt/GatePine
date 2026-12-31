@@ -1,4 +1,4 @@
-# GatePine · 松关
+# GatePine
 
 > **对应代码**
 > - `src/main.rs` — 启动、管理监听与数据目录
@@ -15,7 +15,8 @@ GatePine 是面向自托管网站、API 和内网端口的 Rust 网关。一个�
 - 同一域名下挂载静态前端、保留真实资源错误，按路径、方法、请求头及查询条件向后端分流。
 - 代理 HTTP/1.1、HTTP/2、HTTPS、WebSocket、SSE、gRPC、TCP、UDP 和基于 SNI 的 TLS 透传。
 - 按权重与主备调度，查看服务状态、流量、尾延迟、访问记录和证书到期信息。
-- 用预览检查配置依赖和端口，通过草案发布、历史回滚、角色、管理令牌与审计控制变更。
+- 用预览检查配置依赖和端口，通过草案发布、历史回滚、角色、访问密钥与审计控制变更。
+- 在“用户与权限”绑定 OIDC 身份，在“访问密钥”按用途给 MCP、Skill 和自动化客户端授予管理 API 权限。
 
 当前版本处于首版验证阶段。实测记录及已知边界见[工程进度](./PROGRESS.md)。采用 [MIT 许可](./LICENSE)。
 
@@ -39,6 +40,7 @@ cargo run --locked --release
 |---|---|
 | 发布一个站点 | [快速开始](./docs/02-getting-started/01-quick-start.md) · [控制台](./docs/11-hosts/01-console.md) |
 | 对照配置或搬迁 | [配置说明](./docs/03-config/01-configuration.md) · [混合示例](./examples/mixed-site.json) · [迁移](./docs/05-maintenance/02-migration.md) |
+| 管理登录与授权 | [单点登录](./docs/03-config/02-single-sign-on.md) · [访问密钥](./docs/10-developer-api/02-access-keys.md) |
 | 自动化管理 | [管理 API](./docs/10-developer-api/01-management-api.md) · [OpenAPI](./docs/10-developer-api/openapi.yaml) |
 | 查运行与故障恢复 | [运维手册](./docs/05-maintenance/01-operations.md) · [证书轮换](./docs/05-maintenance/03-certificates.md) |
 | 参与开发 | [文档中心](./docs/README.md) · [架构](./docs/01-overview/01-architecture.md) · [协作规范](./AGENTS.md) · [回归测试](./docs/08-progress/00-overview.md) |

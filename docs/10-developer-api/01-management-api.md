@@ -3,14 +3,19 @@
 > **对应代码**
 > - `src/admin.rs` — 管理路由、响应、角色检查与就绪探针
 > - `src/auth.rs`、`src/auth/login.rs`、`src/auth/accounts.rs` — 登录、凭据及账号管理
+> - `src/auth/keys.rs`、`src/auth/usage.rs` — 访问密钥、授权范围和使用统计
+> - `src/oidc.rs`、`src/oidc/provider.rs`、`src/oidc/state.rs`、`src/auth/federation.rs` — OIDC 回调、短期凭据与本地账号绑定
 > - `src/model.rs`、`src/routing/simulation.rs` — 配置模型与路由试算
 > - `src/runtime.rs`、`src/history.rs` — 预览、发布、版本与审计
-> - `src/tls.rs`、`src/metrics.rs` — 证书和统计
+> - `src/tls.rs`、`src/metrics.rs`、`src/metrics/dashboard.rs` — 证书和统计
+> - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
 >
 > **维护提示** — 调整路径、权限、字段、默认值或错误处理时，连同同目录的 OpenAPI 定义和控制台调用方一起核对
-> **最后验证** — 2026-12-31（macOS 下核对源码、OpenAPI 结构和请求示例，主要流程另经真实网关冒烟和浏览器测试）
+> **最后验证** — 2026-12-31（macOS 下核对源码、OpenAPI 结构和请求示例，原有管理流程另经真实网关冒烟和浏览器测试，新增单点登录未接入生产身份提供方）
 
 ## 一、确认管理入口
+
+按任务配置可参考[访问密钥](./02-access-keys.md)与[单点登录](../03-config/02-single-sign-on.md)。指标响应的 `startedAt` 表示本次网关进程统计开始时间，分钟图表据此排除启动之前的空白窗口。
 
 管理端默认使用 `http://127.0.0.1:9080`。可用 `--admin` 或 `GATEPINE_ADMIN` 改变监听地址。该端口直接提供 HTTP，跨主机访问时应在受控管理网络中使用加密通道。下文除 `/healthz` 外，路径都以 `/admin/v1` 为前缀。[OpenAPI 3.1 接口定义](./openapi.yaml)列出了完整路径、请求体和返回类型。
 
@@ -23,21 +28,69 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9080/healthz
 
 ## 二、建立身份并选择权限
 
+### 1、本地登录和权限
+
 首次使用时检查 `GET /status`。若 `initialized` 为 `false`，用 `POST /bootstrap` 提交 `username`、`password` 建立管理员。已配置非空 `GATEPINE_BOOTSTRAP_TOKEN` 时必须同时提交 `bootstrapToken`。未配置令牌时只能从回环地址直连，携带 `Forwarded`、`X-Forwarded-For` 或 `X-Real-IP` 的连接无法按本机初始化。远程看到 `requiresBootstrapToken` 为 `true` 时，应先核对服务端是否配置了初始化令牌。
 
-账号创建后用 `POST /login` 提交账号和密码。初始化和登录都返回 `token`、`username`、`role`。每次鉴权仅发送一个 `Authorization` 请求头，使用 `Bearer` 方案。会话有效期 12 小时，每个账号最多保留 16 个会话。服务令牌有效期 90 天，实例最多保留 256 个有效服务令牌。业务侧的 `X-API-Key` 由路由策略独立校验。
+已设置本地密码的账号用 `POST /login` 提交账号和密码。初始化和登录都返回 `token`、`username`、`role`。每次鉴权仅发送一个 `Authorization` 请求头，使用 `Bearer` 方案。会话有效期 12 小时，每个账号最多保留 16 个会话。访问密钥使用同一 Bearer 方案，并按单独授予的权限访问管理 API。业务侧的 `X-API-Key` 由路由策略独立校验。
 
-| 调用身份 | 允许的操作 |
+| 登录会话身份 | 允许的操作 |
 |---|---|
-| 无管理凭据 | `GET /healthz`、`GET /status`、`POST /bootstrap`、`POST /login`。初始化另有来源和令牌条件 |
-| 所有管理角色，包括 `viewer` | `GET /me`、`POST /logout`、读取配置和历史、预览、试算、查看证书、审计及统计 |
+| 无管理凭据 | `GET /healthz`、`GET /status`、`POST /bootstrap`、`POST /login` 和三个 `/oidc/` 接口。初始化和单点登录另有来源或凭据要求 |
+| 所有登录角色，包括 `viewer` | `GET /me`、`POST /logout`、读取配置和历史、预览、试算、查看证书、审计及统计 |
 | `operator` 和 `admin` | 额外允许 `POST /publish`、`POST /rollback` |
-| `admin` 会话或同角色服务令牌 | 额外允许 `POST /certificates/import` |
-| 仅 `admin` 登录会话 | `GET /users`、`PUT /users/{username}`、`DELETE /users/{username}`、`GET /tokens`、`POST /tokens`、`DELETE /tokens/{id}` |
+| `admin` 登录会话 | 额外允许 `POST /certificates/import` |
+| 仅 `admin` 登录会话 | `GET /users`、`PUT /users/{username}`、`DELETE /users/{username}`、`GET /tokens`、`POST /tokens`、`POST /tokens/{id}/rotate`、`DELETE /tokens/{id}` |
 
-账号名为 1 至 64 个英文字母、数字、点、下划线或短横线，排除 `.` 和 `..`。新密码为 12 至 256 个字符且不能全为空白。保存账号时 `role` 必填，省略 `disabled` 会将其设为 `false`。创建时请提交密码并设置 `createOnly` 为 `true`，以免覆盖同名账号。更新时省略密码即可保留原密码。修改密码、角色或停用状态会同时撤销该账号的会话和服务令牌。实例必须保留至少一名可用管理员。
+### 2、配置 OIDC 单点登录
 
-签发服务令牌时提交 `name` 和 `role`，仅签发响应包含明文。令牌列表返回 `id`、名称、角色、所有者、创建时间和过期时间。`GET /me` 对服务令牌返回的用户名为 `token:<id>`。`POST /logout` 撤销本次请求所用的凭据，自动化客户端使用长期令牌时要留意这一行为。
+先通过 `POST /bootstrap` 建立本地管理员。启用 OIDC 时设置 `GATEPINE_OIDC_ISSUER`、`GATEPINE_OIDC_CLIENT_ID`、`GATEPINE_OIDC_CLIENT_SECRET` 与 `GATEPINE_OIDC_REDIRECT_URI`。在身份提供方注册同一回调地址，例如 `https://gateway.example.org/admin/v1/oidc/callback`。发行方与回调地址使用 HTTPS，`localhost` 或回环 IP 可使用 HTTP。上述四项全部留空时关闭 OIDC，缺少部分参数会使启动失败。`GATEPINE_OIDC_LABEL` 可调整登录按钮文字，默认“企业登录”，最多 64 个字符。
+
+1. 已初始化且已配置 OIDC 时，`GET /status` 的 `oidc` 对象提供 `issuer`、`label` 与 `loginUrl`。浏览器访问 `GET /oidc/login` 后以 `303` 跳到身份提供方，登录流程有效期为 5 分钟。
+2. 身份提供方将浏览器带回 `GET /oidc/callback`，带上 `code`、`state` 和可选的 `iss`。如提供 `iss`，值必须与发行方完全一致。服务端检查回调和流程 Cookie，成功后以 `303` 跳转到 `/#oidc`，失败跳转到 `/#oidc-error`。
+3. 成功后浏览器在 60 秒内同源调用 `POST /oidc/exchange`，可留空请求体或像控制台一样发送 `{}`，允许携带同源 Cookie。`Origin` 必须与回调地址同源。一次性凭据由浏览器通过 HttpOnly Cookie 传递，兑换成功返回 `token`、`username` 和本地 `role`。凭据失效需重新发起登录。
+
+两个 HttpOnly Cookie 均限定在 `/admin/v1/oidc` 路径，HTTPS 回调另设 `Secure`。流程 Cookie `gp_oidc_flow` 使用 `SameSite=Lax`，交换 Cookie `gp_oidc_ticket` 使用 `SameSite=Strict`。两类临时数据各最多保留 256 条，进程重启会使未完成的登录失效。身份提供方需支持授权码流程及 PKCE，令牌端点优先使用 `client_secret_basic`，也支持 `client_secret_post`。发起登录时若身份提供方不可用或流程容量耗尽，返回 `503`。
+
+OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPINE_OIDC_AUTO_PROVISION=true` 后，首次出现且通过验证的身份可自动创建无本地密码的 `viewer`。解绑或删除账号后，原主体无法自动重建，管理员可以手动重新绑定。变更发行方或关闭 OIDC 后重启，旧发行方的 SSO 会话会被撤销。仅依赖该发行方、无本地密码的账号也会失去访问密钥。本地密码登录的会话保留。
+
+### 3、维护账号
+
+账号名为 1 至 64 个英文字母、数字、点、下划线或短横线，排除 `.` 和 `..`。新密码为 12 至 256 个字符且不能全为空白。`PUT /users/{username}` 要求 `role`，省略 `disabled` 或传 `null` 时新账号默认启用，已有账号保留原状态。新建时可设置 `createOnly` 为 `true` 防止覆盖同名账号，必须提供密码或有效的 OIDC 绑定。更新时省略密码即可保留原密码。
+
+- `GET /users` 返回 `username`、`role`、`disabled` 和 `hasPassword`，已绑定时另有 `oidcIssuer`、`oidcSubject`。保存成功的响应仅含前三项。
+- 绑定由发行方和主体 `sub` 共同标识，区分大小写。提交 `oidcSubject` 时使用当前配置的发行方。主体须为 1 至 255 个可打印 ASCII 字符，首尾不能有空格。单个主体只能关联一个账号。
+- 省略 `oidcSubject` 或传 `null` 保留原绑定，传空字符串解绑。无本地密码的账号须在解绑前或同一次保存时设置密码。
+- 修改密码、角色、停用状态或绑定会撤销该账号的全部会话和访问密钥。修改当前账号后可能需要重新登录。实例必须保留至少一名已启用且设有本地密码的管理员。
+
+### 4、签发和轮换访问密钥
+
+控制台的“访问密钥”菜单和 `/tokens` 管理接口仅供 `admin` 登录会话使用。访问密钥供自动化客户端调用管理 API，任何角色的密钥都不能管理账号或密钥。业务路由的 API Key 仍在访问策略中配置。`kind` 的 `automation`、`mcp`、`skill` 仅标记用途，不会改变权限或启用 MCP、Skill 协议。
+
+`POST /tokens` 需要 `name` 和 `role`。名称去除首尾空白后为 1 至 64 个字符，不能含控制字符。`ttlDays` 为 1 至 90 的整数。建议显式传入 `scopes`，以下请求只向监控采集器开放统计数据，含近期访问日志。
+
+```json
+{"name":"monitor","role":"viewer","kind":"automation","ttlDays":30,"scopes":["metrics:read"]}
+```
+
+| 权限 | 最低角色 | 允许的管理操作 |
+|---|---|---|
+| `metrics:read` | `viewer` | `GET /metrics`、`GET /metrics/prometheus` |
+| `config:read` | `viewer` | `GET /config`、`GET /revisions`、`GET /revisions/{revision}`、`POST /preview`、`POST /simulate`、`GET /certificates` |
+| `audit:read` | `viewer` | `GET /audit` |
+| `config:write` | `operator` | `POST /publish`、`POST /rollback`。可单独授予，成功响应包含生效的完整配置 |
+| `certificates:write` | `admin` | `POST /certificates/import`。启用证书仍须发布配置 |
+
+`operator` 可选 `viewer` 的全部权限，`admin` 可选全部五项。提供 `scopes` 时至少选一项，不得重复或超出角色上限。`kind`、`ttlDays`、`scopes` 均不接受显式 `null`。有效密钥无需额外授权即可调用 `GET /me` 和 `POST /logout`，前者返回的用户名是 `token:<id>`，后者会撤销当前密钥。
+
+**兼容旧调用时注意默认授权。** 只提交 `name` 与 `role` 仍可签发，默认用途 `automation`，有效期 90 天。省略 `scopes` 会授予角色下的全部可用权限。已有旧密钥保留原角色权限，归类为 `automation`。控制台新建表单默认选择 `viewer`、`mcp`、30 天和 `metrics:read`，显式发送所选权限。
+
+| 生命周期 | 行为 |
+|---|---|
+| 签发 | `POST /tokens` 返回 `id` 与 `token`，实例最多保留 256 个有效密钥。明文仅在签发或轮换当次响应可见，勿写入日志、浏览器本地存储或截图 |
+| 查询 | `GET /tokens` 仅列有效密钥，返回 `id`、`name`、`owner`、`role`、`kind`、`scopes`、`createdAt`、`expiresAt`、`lastUsedAt`、`useCount`。未使用时 `lastUsedAt` 为 `null`。计数按成功认证的请求累计，含 `GET /me`，不代表操作成功次数。通常约 5 秒批量写入，查询列表时先刷新。异常退出可能丢失尚未写入的统计 |
+| 轮换 | `POST /tokens/{id}/rotate` 无需新参数，控制台确认后发送 `{}`，返回 `id` 和新的 `token`。旧值立即失效，重置使用统计，保留 ID、名称、所有者、角色、权限、用途及原创建和到期时间。审计动作是 `token.rotate` |
+| 撤销 | `DELETE /tokens/{id}` 撤销指定密钥。对过期、已撤销或不存在的密钥发起轮换返回 `404` |
 
 ## 三、预览、试算和发布
 
@@ -67,20 +120,38 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9080/healthz
 | `POST /certificates/import` | 提交 `id`、`certPem` 和 `keyPem`。证书链上限 1 MiB，私钥上限 64 KiB。保存返回的 `id`、`certFile` 和 `keyFile`，将该对象写入 `config.certificates`，由 HTTPS 监听器引用，再预览发布 |
 | `GET /certificates` | 只列当前配置引用的证书。读取失败的条目返回 `status=unavailable` 和空 `expiresAt`。轮换步骤见[证书轮换](../05-maintenance/03-certificates.md) |
 | `GET /metrics` | 返回进程计数、最近 60 个分钟桶、路由统计、最多 100 条近期日志和上游状态。`rssBytes` 是进程常驻内存，读取失败或不支持的平台返回 0 |
-| `GET /metrics/prometheus` | 使用管理凭据拉取 Prometheus 0.0.4 文本，可为采集器单独签发 `viewer` 服务令牌 |
-| `GET /audit` | 合并配置事件和最近 200 条身份事件，按时间倒序返回最多 300 条。变更原因会进入审计，避免填写密钥 |
+| `GET /metrics/prometheus` | 使用管理凭据拉取 Prometheus 0.0.4 文本，可为采集器签发仅含 `metrics:read` 的 `viewer` 访问密钥 |
+| `GET /audit` | 合并配置事件和最近 200 条身份事件，按时间倒序返回最多 300 条。`user.role`、`user.disable`、`user.enable` 分别记录角色变更、停用和启用。变更原因会进入审计，避免填写密钥 |
 
-## 六、处理错误与验证契约
+## 六、区分业务并发与请求统计
 
-有请求体的操作使用 `application/json`。身份接口上限 8 KiB，配置、试算和导入操作上限 8 MiB。响应带有新生成的 `X-Request-Id`。业务错误通常以 JSON 的 `error` 字段说明原因，客户端应先检查状态和响应类型，再解析正文。
+`GET /metrics` 的 `connections.active` 计算业务入口占用的 TCP 连接及 UDP 会话名额，管理端口单独监听。顶层 `active` 计算处理中 HTTP 请求和四层会话。HTTP 长连接可以处于空闲状态，HTTP/2 在一条连接上也可以并发多个请求。判断并发余量时使用 `connections.limit` 和 `connections.active`。
+
+- 实例总上限由启动参数 `--max-connections` 或 `GATEPINE_MAX_CONNECTIONS` 设置，范围为 1 至 1,000,000，默认 8192。修改后重启进程生效。
+- 单监听上限通过 `config.listeners[].maxConnections` 随配置发布，范围为 0 至 1,000,000。省略或填 0 时，TCP 类入口遵循实例总上限，UDP 每个监听默认最多 1024 个会话。两个上限同时生效，降低上限只限制新连接或新会话。
+- 达到上限后新 TCP 连接被关闭，新 UDP 会话的数据报被丢弃。统计可能记录状态 503，客户端未必收到 HTTP 响应。
+
+进程重启后内存计数重新开始。除 HTTP 请求外，四层会话结束及限流丢弃等事件也进入 `requests`。`errors` 统计记录状态码大于等于 400 的事件。
+
+| 字段 | 统计口径 |
+|---|---|
+| `rps` | 最近已结束且完整覆盖的 UTC 自然分钟内事件数除以 60。窗口不足时按启动以来事件数和实际运行秒数折算 |
+| `statusCodes`、`protocols` | 按 2xx、3xx、4xx、5xx 和其他状态码分组。事件方法为 `TCP`、`UDP`、`TLS` 时按该名称归类，其余归为 `HTTP`，含 HTTPS 终止后的 HTTP 请求 |
+| `avgMs`、`p50Ms`、`p90Ms`、`p95Ms`、`p99Ms` | 从启动至今全部已记录事件的平均耗时和直方图估算分位值，单位毫秒。`series[].p95Ms` 仅对应该 UTC 分钟 |
+| `latencyBuckets` | `leMs` 为包含在内的区间上界，末桶为 `null`。`count` 是各区间独立计数。Prometheus 的耗时桶改用秒，按上界累计 |
+| `cpuPercent` | 相邻进程采样的 CPU 使用率，100 表示占满一个核心，多核时可超过 100。首次或无法采样时为 `null`，间隔不足 100 毫秒时复用上次结果 |
+
+## 七、处理错误与验证契约
+
+有请求体的操作使用 `application/json`。本地登录、账号及访问密钥管理接口上限 8 KiB，配置、试算和导入操作上限 8 MiB。响应带有新生成的 `X-Request-Id`。业务错误通常以 JSON 的 `error` 字段说明原因，客户端应先检查状态和响应类型，再解析正文。
 
 | 状态 | 处理方式 |
 |---|---|
 | `400`、`413`、`415` | 检查路径参数、JSON 语法、体积和内容类型，框架可能返回纯文本 |
-| `401`、`403` | 分别检查凭据是否有效、角色或初始化条件是否满足。账号和令牌管理要求管理员登录会话 |
-| `404` | 核对接口路径、待删除账号或待撤销令牌 ID |
-| `409` | 核对版本、初始化状态、账号是否重复、最后一名管理员保护或令牌数量 |
-| `422` | 检查字段、未知属性、资源引用、端口占用、文件或历史版本。身份接口的 JSON 提取失败统一返回此状态，其他接口的字段解码失败可能返回文本 |
+| `401`、`403` | 分别检查凭据是否有效、角色或初始化条件是否满足。账号和访问密钥管理要求管理员登录会话。用密钥调用其他接口时检查授权范围。SSO 兑换失败时还需检查一次性凭据、来源及本地账号授权 |
+| `404` | 核对接口路径、待删除账号、访问密钥 ID 和 OIDC 是否已启用 |
+| `409` | 核对版本、初始化状态、账号是否重复、本地管理员保护、OIDC 绑定冲突、解绑条件或访问密钥数量 |
+| `422` | 检查字段、未知属性、资源引用、端口占用、文件或历史版本。本地登录、账号及访问密钥管理接口的 JSON 提取失败统一返回此状态，其他接口的字段解码失败可能返回文本 |
 | `429` | 降低登录或密码操作频率，再退避重试 |
 | `500`、`503` | 检查身份服务、数据库与后台任务。`/healthz` 的 `503` 使用空响应体，恢复失败时仍可通过管理端修正配置 |
 

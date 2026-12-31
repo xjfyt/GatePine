@@ -1,10 +1,11 @@
 openapi: 3.1.0
 info:
-  title: GatePine 松关管理 API
+  title: GatePine 管理 API
   version: 0.1.0
   description: |
-    单实例管理接口。除明确公开的操作外，请使用管理会话或服务令牌。
-    身份请求体上限为 8 KiB，配置、模拟和证书导入请求体上限为 8 MiB。
+    单实例管理接口。除明确公开的操作外，请使用管理会话或访问密钥。
+    登录会话按角色授权。访问密钥还须具备操作中 x-access-key-scope 指定的权限。账号与密钥管理仅接受管理员登录会话。
+    本地身份、账号及密钥管理请求体上限为 8 KiB，配置、模拟和证书导入请求体上限为 8 MiB。
     配置按完整快照提交，资源引用、监听冲突与本机文件可用性由服务端预览和发布时检查。
 servers:
   - url: http://127.0.0.1:9080
@@ -21,7 +22,7 @@ paths:
         '200':
           description: 已就绪，无响应体
           headers: &headers
-            X-Request-Id: {description: 每次响应新生成的请求标识, schema: {type: string, format: uuid}}
+            X-Request-Id: &requestId {description: 每次响应新生成的请求标识, schema: {type: string, format: uuid}}
         '503': {description: 未就绪，无响应体, headers: *headers}
   /admin/v1/status:
     get:
@@ -41,6 +42,14 @@ paths:
                   initialized: {type: boolean}
                   version: {type: string}
                   requiresBootstrapToken: {type: boolean}
+                  oidc:
+                    description: 已完成初始化且已配置 OIDC 时提供
+                    type: object
+                    required: [issuer, label, loginUrl]
+                    properties:
+                      issuer: {type: string, format: uri}
+                      label: {type: string, maxLength: 64}
+                      loginUrl: {type: string, const: /admin/v1/oidc/login}
         default: {$ref: '#/components/responses/Error'}
   /admin/v1/bootstrap:
     post:
@@ -75,27 +84,83 @@ paths:
         '401': {$ref: '#/components/responses/Error'}
         '429': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
+  /admin/v1/oidc/login:
+    get:
+      operationId: startOidc
+      summary: 浏览器发起 OIDC 单点登录
+      security: []
+      responses:
+        '303':
+          description: 跳转到身份提供方
+          headers:
+            X-Request-Id: *requestId
+            Location: {schema: {type: string, format: uri}}
+            Set-Cookie: {description: 写入 gp_oidc_flow，有效期 300 秒，HttpOnly，SameSite=Lax, schema: {type: string}}
+        '404': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /admin/v1/oidc/callback:
+    get:
+      operationId: callbackOidc
+      summary: 处理身份提供方的授权回调
+      description: 成功回调需要 code、state 和此前登录流程的 Cookie。失败时跳转到控制台错误页。
+      security: []
+      parameters:
+        - {name: gp_oidc_flow, in: cookie, required: true, schema: {type: string, pattern: '^[a-fA-F0-9]{64}$'}}
+        - {name: state, in: query, required: true, schema: {type: string}}
+        - {name: code, in: query, schema: {type: string, minLength: 1, maxLength: 8192}, description: 成功回调时必填，最多 8192 字节}
+        - {name: iss, in: query, schema: {type: string, format: uri}, description: 提供时须与配置的发行方完全一致}
+        - {name: error, in: query, schema: {type: string}, description: 提供方拒绝授权时返回}
+      responses:
+        '303':
+          description: 跳转回控制台，成功时设置一次性交换凭据
+          headers:
+            X-Request-Id: *requestId
+            Location: {schema: {type: string, enum: ['/#oidc', '/#oidc-error']}}
+            Set-Cookie: {description: 清除流程 Cookie，成功时写入 gp_oidc_ticket，有效期 60 秒，HttpOnly，SameSite=Strict, schema: {type: string}}
+        '404': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /admin/v1/oidc/exchange:
+    post:
+      operationId: exchangeOidc
+      summary: 使用一次性 Cookie 换取管理会话
+      description: 由同源浏览器发送空请求体或空 JSON 对象，凭据有效期 60 秒。
+      security: []
+      parameters:
+        - {name: Origin, in: header, required: true, schema: {type: string}, description: 必须与回调地址同源}
+        - {name: gp_oidc_ticket, in: cookie, required: true, schema: {type: string, pattern: '^[a-fA-F0-9]{64}$'}}
+      requestBody:
+        required: false
+        content: {application/json: {schema: {type: object, maxProperties: 0}}}
+      responses:
+        '200': {$ref: '#/components/responses/Session'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
   /admin/v1/me:
     get:
       operationId: me
+      security: &sessionOrKey [{management: []}, {accessKey: []}]
       summary: 查询当前身份与角色
       responses:
         '200':
-          description: 服务令牌的 username 为 token 加冒号和令牌 ID
+          description: 访问密钥的 username 为 token 加冒号和密钥 ID
           headers: *headers
           content: {application/json: {schema: {$ref: '#/components/schemas/Identity'}}}
         default: {$ref: '#/components/responses/Error'}
   /admin/v1/logout:
     post:
       operationId: logout
-      summary: 注销当前会话或撤销当前服务令牌
+      security: *sessionOrKey
+      summary: 注销当前会话或撤销当前访问密钥
       responses:
         '200': {$ref: '#/components/responses/Ok'}
         default: {$ref: '#/components/responses/Error'}
   /admin/v1/users:
     get:
       operationId: listUsers
-      summary: 管理员会话列出本地账号
+      summary: 管理员会话列出账号及 OIDC 绑定
       responses:
         '200':
           description: 按账号名排序
@@ -109,7 +174,7 @@ paths:
     put:
       operationId: saveUser
       summary: 管理员会话新增或更新本地账号
-      description: 创建需设置密码。密码、角色或停用状态变化时撤销该账号的全部凭据。
+      description: 创建须设置密码或绑定 OIDC 主体。密码、角色、停用状态或绑定变化时撤销该账号的全部凭据。
       requestBody:
         required: true
         content:
@@ -124,13 +189,22 @@ paths:
                   writeOnly: true
                   description: 更新既有账号时省略、传空字符串或 null 表示保留原密码
                   anyOf: [{$ref: '#/components/schemas/NewPassword'}, {enum: ['', null]}]
-                disabled: {type: boolean, default: false}
+                oidcSubject:
+                  description: 省略或 null 保留绑定，非空值绑定到当前发行方，空字符串解绑。解绑时需要本地密码。
+                  anyOf: [{$ref: '#/components/schemas/OidcSubject'}, {enum: ['', null]}]
+                disabled: {type: [boolean, 'null'], description: 省略或 null 时新建默认启用，编辑保留原有状态}
                 createOnly: {type: boolean, default: false, description: 账号已存在时返回 409}
+              if: {required: [createOnly], properties: {createOnly: {const: true}}}
+              then:
+                anyOf:
+                  - {required: [password], properties: {password: {$ref: '#/components/schemas/NewPassword'}}}
+                  - {required: [oidcSubject], properties: {oidcSubject: {$ref: '#/components/schemas/OidcSubject'}}}
+            example: {role: viewer, oidcSubject: user-1042, createOnly: true}
       responses:
         '200':
-          description: 已保存的账号
+          description: 已保存的账号基本信息，绑定详情请读取账号列表
           headers: *headers
-          content: {application/json: {schema: {$ref: '#/components/schemas/User'}}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/SavedUser'}}}
         '403': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
         '429': {$ref: '#/components/responses/Error'}
@@ -138,7 +212,7 @@ paths:
     delete:
       operationId: deleteUser
       summary: 管理员会话删除账号及所属凭据
-      description: 必须保留至少一名可用管理员。
+      description: 必须保留至少一名已启用且有本地密码的管理员。
       responses:
         '200': {$ref: '#/components/responses/Ok'}
         '403': {$ref: '#/components/responses/Error'}
@@ -148,40 +222,53 @@ paths:
   /admin/v1/tokens:
     get:
       operationId: listTokens
-      summary: 管理员会话列出未过期的服务令牌
+      summary: 管理员会话列出有效访问密钥
       responses:
         '200':
-          description: 按签发时间倒序，仅含元数据
+          description: 仅返回元数据。旧密钥归为 automation，沿用所属角色的全部权限
           headers: *headers
           content: {application/json: {schema: {type: array, maxItems: 256, items: {$ref: '#/components/schemas/TokenInfo'}}}}
         '403': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
     post:
       operationId: createToken
-      summary: 管理员会话签发服务令牌
+      summary: 管理员会话签发访问密钥
+      description: 兼容仅传 name 和 role。省略 scopes 时授予该角色全部可用权限，建议显式指定。
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [name, role]
-              additionalProperties: false
-              properties:
-                name: {type: string, description: 去掉首尾空白后为 1 至 64 个字符，不含控制字符}
-                role: {$ref: '#/components/schemas/Role'}
+            schema: {$ref: '#/components/schemas/NewToken'}
+            example: {name: monitor, role: viewer, kind: automation, ttlDays: 30, scopes: ['metrics:read']}
       responses:
-        '200':
-          description: 明文仅在签发时返回，有效期 90 天
-          headers: *headers
-          content: {application/json: {schema: {$ref: '#/components/schemas/Credential'}}}
+        '200': {$ref: '#/components/responses/IssuedToken'}
         '403': {$ref: '#/components/responses/Error'}
         '409': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /admin/v1/tokens/{id}/rotate:
+    post:
+      operationId: rotateToken
+      summary: 管理员会话轮换指定访问密钥
+      description: 旧值立即失效。保留 ID、名称、所有者、权限、用途、签发时间和原到期时间，重置使用统计。已过期或已撤销时返回 404。
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        description: 控制台发送空对象，轮换不需要新参数
+        required: false
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+            example: {}
+      responses:
+        '200': {$ref: '#/components/responses/IssuedToken'}
+        '403': {$ref: '#/components/responses/Error'}
+        '404': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /admin/v1/tokens/{id}:
     delete:
       operationId: revokeToken
-      summary: 管理员会话按 ID 撤销服务令牌
+      summary: 管理员会话按 ID 撤销访问密钥
       parameters:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
       responses:
@@ -192,15 +279,20 @@ paths:
   /admin/v1/config:
     get:
       operationId: readConfig
+      security: *sessionOrKey
+      x-access-key-scope: config:read
       summary: 读取当前版本、完整配置与就绪状态
       responses:
         '200': {$ref: '#/components/responses/Snapshot'}
+        '403': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /admin/v1/preview:
     post:
       operationId: preview
+      security: *sessionOrKey
+      x-access-key-scope: config:read
       summary: 检查完整候选配置，预绑定新监听并返回差异
-      description: 所有管理角色均可调用。预览结束即释放临时监听，宿主机端口映射需独立核实。
+      description: 所有管理角色的登录会话均可调用。预览结束即释放临时监听，宿主机端口映射需独立核实。
       requestBody:
         required: true
         content:
@@ -238,10 +330,13 @@ paths:
                   warnings: {$ref: '#/components/schemas/Strings'}
         '409': {$ref: '#/components/responses/Error'}
         '422': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /admin/v1/simulate:
     post:
       operationId: simulate
+      security: *sessionOrKey
+      x-access-key-scope: config:read
       summary: 模拟候选配置的路由匹配
       requestBody:
         required: true
@@ -260,10 +355,13 @@ paths:
           headers: *headers
           content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}
         '422': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /admin/v1/publish:
     post:
       operationId: publish
+      security: *sessionOrKey
+      x-access-key-scope: config:write
       summary: admin 或 operator 发布完整配置
       requestBody:
         required: true
@@ -285,16 +383,21 @@ paths:
   /admin/v1/revisions:
     get:
       operationId: listRevisions
+      security: *sessionOrKey
+      x-access-key-scope: config:read
       summary: 查询最近 100 个发布版本
       responses:
         '200':
           description: 按版本号倒序，不含初始版本 0
           headers: *headers
           content: {application/json: {schema: {type: array, maxItems: 100, items: {$ref: '#/components/schemas/RevisionInfo'}}}}
+        '403': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /admin/v1/revisions/{revision}:
     get:
       operationId: readRevision
+      security: *sessionOrKey
+      x-access-key-scope: config:read
       summary: 读取指定历史配置，版本 0 返回初始空配置
       parameters:
         - {name: revision, in: path, required: true, schema: {$ref: '#/components/schemas/UInt'}}
@@ -304,10 +407,13 @@ paths:
           headers: *headers
           content: {application/json: {schema: {$ref: '#/components/schemas/Revision'}}}
         '422': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /admin/v1/rollback:
     post:
       operationId: rollback
+      security: *sessionOrKey
+      x-access-key-scope: config:write
       summary: admin 或 operator 以旧配置创建新版本
       requestBody:
         required: true
@@ -326,18 +432,23 @@ paths:
   /admin/v1/certificates:
     get:
       operationId: listCertificates
+      security: *sessionOrKey
+      x-access-key-scope: config:read
       summary: 读取当前配置中证书的公开信息
       responses:
         '200':
           description: 单项读取失败时该项状态为 unavailable
           headers: *headers
           content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/CertificateInfo'}}}}
+        '403': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /admin/v1/certificates/import:
     post:
       operationId: importCertificate
+      security: *sessionOrKey
+      x-access-key-scope: certificates:write
       summary: admin 导入 PEM 文件并取得配置引用
-      description: 管理员角色的服务令牌也可使用。成功落盘后仍需通过配置发布启用。
+      description: 管理员访问密钥需要 certificates:write 权限。成功落盘后仍需通过配置发布启用。
       requestBody:
         required: true
         content:
@@ -361,26 +472,34 @@ paths:
   /admin/v1/audit:
     get:
       operationId: listAudit
+      security: *sessionOrKey
+      x-access-key-scope: audit:read
       summary: 查询合并后的配置和身份事件
       responses:
         '200':
           description: 按创建时间降序，最多 300 条
           headers: *headers
           content: {application/json: {schema: {type: array, maxItems: 300, items: {$ref: '#/components/schemas/Event'}}}}
+        '403': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /admin/v1/metrics:
     get:
       operationId: metrics
+      security: *sessionOrKey
+      x-access-key-scope: metrics:read
       summary: 获取当前进程的统计、日志和上游状态
       responses:
         '200':
           description: 内存统计快照
           headers: *headers
           content: {application/json: {schema: {$ref: '#/components/schemas/Metrics'}}}
+        '403': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /admin/v1/metrics/prometheus:
     get:
       operationId: prometheus
+      security: *sessionOrKey
+      x-access-key-scope: metrics:read
       summary: 导出 Prometheus 指标
       responses:
         '200':
@@ -389,18 +508,23 @@ paths:
           content:
             text/plain:
               schema: {type: string}
+        '403': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
 components:
   securitySchemes:
     management:
       type: http
       scheme: bearer
-      description: 只传一个 Authorization 头。用户和令牌管理仅接受管理员登录会话。
+      description: 只传一个 Authorization 头。使用本地登录或 OIDC 换取的管理会话。
+    accessKey:
+      type: http
+      scheme: bearer
+      description: 管理 API 访问密钥。仅用于列明此方式的操作，与业务路由 X-API-Key 分开。
   responses:
     Error:
       description: |
-        401 凭据无效，403 权限不足，404 账号或令牌不存在，409 状态冲突，422 输入或资源校验失败，
-        429 请求过频，500 内部错误，503 身份服务繁忙。框架拒绝请求时也可能返回 400、413、415 或 422 文本。
+        401 凭据无效，403 权限不足，404 账号或访问密钥不存在或 OIDC 未启用，409 状态冲突，422 输入或资源校验失败，
+        429 请求过频，500 内部错误，503 身份服务繁忙或单点登录暂不可用。框架拒绝请求时也可能返回 400、413、415 或 422 文本。
       headers: *headers
       content:
         application/json:
@@ -419,6 +543,17 @@ components:
             type: object
             required: [ok]
             properties: {ok: {type: boolean, const: true}}
+    IssuedToken:
+      description: 仅在本次签发或轮换响应返回明文，请妥善保管
+      headers: *headers
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [id, token]
+            properties:
+              id: {type: string, format: uuid}
+              token: {type: string, readOnly: true}
     Session:
       description: 新签发的管理会话，有效期 12 小时
       headers: *headers
@@ -467,23 +602,75 @@ components:
       required: [token]
       properties:
         token: {type: string, readOnly: true}
+    OidcSubject:
+      type: string
+      minLength: 1
+      maxLength: 255
+      pattern: '^[!-~]([ -~]*[!-~])?$'
+      description: 可打印 ASCII，首尾不能有空格，区分大小写
     User:
+      allOf:
+        - {$ref: '#/components/schemas/SavedUser'}
+        - type: object
+          required: [hasPassword]
+          dependentRequired: {oidcIssuer: [oidcSubject], oidcSubject: [oidcIssuer]}
+          properties:
+            hasPassword: {type: boolean, description: 是否已设置本地密码}
+            oidcIssuer: {type: string, format: uri}
+            oidcSubject: {$ref: '#/components/schemas/OidcSubject'}
+    SavedUser:
       type: object
       required: [username, role, disabled]
       properties:
         username: {$ref: '#/components/schemas/Id'}
         role: {$ref: '#/components/schemas/Role'}
         disabled: {type: boolean}
+    TokenKind:
+      type: string
+      enum: [automation, mcp, skill]
+      description: 只标识用途，不启用额外协议或权限
+    Scopes:
+      type: array
+      minItems: 1
+      maxItems: 5
+      uniqueItems: true
+      items:
+        type: string
+        enum: ['metrics:read', 'config:read', 'audit:read', 'config:write', 'certificates:write']
+    KeyName:
+      type: string
+      description: 去掉首尾空白后为 1 至 64 个字符，不含控制字符
+      pattern: '^\s*[^\s\x00-\x1f\x7f-\x9f](?:[^\x00-\x1f\x7f-\x9f]{0,62}[^\s\x00-\x1f\x7f-\x9f])?\s*$'
+    NewToken:
+      type: object
+      additionalProperties: false
+      required: [name, role]
+      properties:
+        name: {$ref: '#/components/schemas/KeyName'}
+        role: {$ref: '#/components/schemas/Role'}
+        kind: {$ref: '#/components/schemas/TokenKind', default: automation}
+        ttlDays: {type: integer, minimum: 1, maximum: 90, default: 90}
+        scopes: {$ref: '#/components/schemas/Scopes', description: 省略时授予所属角色的全部可用权限}
+      allOf: &scopeCeiling
+        - if: {properties: {role: {const: viewer}}}
+          then: {properties: {scopes: {items: {enum: ['metrics:read', 'config:read', 'audit:read']}}}}
+        - if: {properties: {role: {const: operator}}}
+          then: {properties: {scopes: {items: {not: {const: 'certificates:write'}}}}}
     TokenInfo:
       type: object
-      required: [id, name, owner, role, createdAt, expiresAt]
+      allOf: *scopeCeiling
+      required: [id, name, owner, role, kind, scopes, createdAt, expiresAt, lastUsedAt, useCount]
       properties:
         id: {type: string, format: uuid}
-        name: {type: string}
+        name: {$ref: '#/components/schemas/KeyName'}
         owner: {$ref: '#/components/schemas/Id'}
         role: {$ref: '#/components/schemas/Role'}
+        kind: {$ref: '#/components/schemas/TokenKind'}
+        scopes: {$ref: '#/components/schemas/Scopes', description: 当前有效权限}
         createdAt: {$ref: '#/components/schemas/Time'}
         expiresAt: {$ref: '#/components/schemas/Time'}
+        lastUsedAt: {type: [string, 'null'], format: date-time, description: 未使用或刚轮换时为 null}
+        useCount: {$ref: '#/components/schemas/UInt', description: 认证成功次数，包括查询当前身份}
     Change:
       type: object
       additionalProperties: false
@@ -555,7 +742,7 @@ components:
         port: {$ref: '#/components/schemas/Port'}
         protocol: {type: string, enum: [http, https, tcp, udp, tls], description: tls 表示 SNI 透传}
         certificateIds: {type: array, uniqueItems: true, items: {$ref: '#/components/schemas/Id'}}
-        maxConnections: {type: integer, minimum: 0, maximum: 1000000, default: 0}
+        maxConnections: {type: integer, minimum: 0, maximum: 1000000, default: 0, description: 单监听并发上限。0 时 TCP 类由实例总上限约束，UDP 默认 1024 个会话}
       if: {properties: {protocol: {const: https}}}
       then: {required: [certificateIds], properties: {certificateIds: {minItems: 1}}}
       else: {properties: {certificateIds: {maxItems: 0}}}
@@ -654,21 +841,64 @@ components:
       allOf:
         - {$ref: '#/components/schemas/Traffic'}
         - type: object
-          required: [ready, active, uptimeSeconds, p95Ms, p99Ms, rssBytes, series, routes, logs, health]
+          required: [ready, active, startedAt, uptimeSeconds, p50Ms, p90Ms, p95Ms, p99Ms, avgMs, rssBytes, cpuPercent,
+            connections, rps, statusCodes, protocols, latencyBuckets, series, routes, logs, health]
           properties:
             ready: {type: boolean}
-            active: {$ref: '#/components/schemas/UInt'}
+            active: {$ref: '#/components/schemas/UInt', description: 正在处理的 HTTP 请求和四层会话总数}
+            startedAt: {type: string, format: date-time, description: 本次进程指标窗口起点}
             uptimeSeconds: {$ref: '#/components/schemas/UInt'}
-            p95Ms: {type: number}
-            p99Ms: {type: number}
-            rssBytes: {$ref: '#/components/schemas/UInt'}
+            p50Ms: {type: number, minimum: 0}
+            p90Ms: {type: number, minimum: 0}
+            p95Ms: {type: number, minimum: 0}
+            p99Ms: {type: number, minimum: 0}
+            avgMs: {type: number, minimum: 0}
+            rssBytes: {$ref: '#/components/schemas/UInt', description: 进程常驻内存，无法读取时为 0}
+            cpuPercent: {type: [number, 'null'], minimum: 0, description: 100 表示占满一个核心，首次采样或不可用时为 null}
+            connections:
+              type: object
+              required: [active, limit]
+              properties:
+                active: {$ref: '#/components/schemas/UInt', description: 已占用的业务 TCP 连接及 UDP 会话名额}
+                limit: {type: integer, minimum: 1, maximum: 1000000, description: 启动参数指定的实例业务并发上限，默认 8192}
+            rps: {type: number, minimum: 0, description: 上一个完整 UTC 分钟的每秒事件均值，窗口不足时按进程运行时长折算}
+            statusCodes:
+              type: object
+              required: [success, redirect, clientError, serverError, other]
+              properties:
+                success: {$ref: '#/components/schemas/UInt', description: 2xx}
+                redirect: {$ref: '#/components/schemas/UInt', description: 3xx}
+                clientError: {$ref: '#/components/schemas/UInt', description: 4xx}
+                serverError: {$ref: '#/components/schemas/UInt', description: 5xx}
+                other: {$ref: '#/components/schemas/UInt', description: 其余状态码}
+            protocols:
+              type: array
+              items:
+                type: object
+                required: [name, requests]
+                properties:
+                  name: {type: string, enum: [HTTP, TCP, UDP, TLS]}
+                  requests: {$ref: '#/components/schemas/UInt'}
+            latencyBuckets:
+              type: array
+              description: 按耗时从低到高排列，count 为各区间独立计数
+              items:
+                type: object
+                required: [leMs, count]
+                properties:
+                  leMs: {type: [number, 'null'], minimum: 0, description: 含上界，单位毫秒，末桶无上限时为 null}
+                  count: {$ref: '#/components/schemas/UInt'}
             series:
               type: array
               maxItems: 60
               items:
                 allOf:
                   - {$ref: '#/components/schemas/Traffic'}
-                  - {type: object, required: [time], properties: {time: {$ref: '#/components/schemas/Time'}}}
+                  - type: object
+                    required: [time, p95Ms]
+                    properties:
+                      time: {$ref: '#/components/schemas/Time'}
+                      p95Ms: {type: number, minimum: 0}
             routes:
               type: array
               items:

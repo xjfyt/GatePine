@@ -13,6 +13,7 @@
 | 01 | [整体架构](./01-overview/01-architecture.md) | 进程边界、代理引擎、资源模型与运行时 |
 | 02 | [快速开始](./02-getting-started/01-quick-start.md) | 从首次启动到站点发布 |
 | 03 | [配置说明](./03-config/01-configuration.md) | 字段、默认值、依赖关系与校验 |
+| 03 | [单点登录](./03-config/02-single-sign-on.md) | OIDC 配置、本地账号绑定与故障恢复 |
 | 04 | [流量处理](./04-modules/01-data-plane.md) | 路由、反代、静态文件、四层转发与资源限制 |
 | 05 | [运维手册](./05-maintenance/01-operations.md) | 运行检查、权限边界、数据保护与故障恢复 |
 | 05 | [迁移工具](./05-maintenance/02-migration.md) | 现有配置的分析范围、操作命令与人工复核项 |
@@ -23,6 +24,7 @@
 | 08 | [工程进度](./08-progress/00-overview.md) | 已完成验证与尚待核实的能力 |
 | 09 | [历史归档](./09-archive/00-overview.md) | 日期计划、设计与核验记录 |
 | 10 | [管理 API](./10-developer-api/01-management-api.md) | 鉴权、请求与响应、配置发布及回滚 |
+| 10 | [访问密钥](./10-developer-api/02-access-keys.md) | 客户端授权范围、有效期、轮换与撤销 |
 | 11 | [控制台](./11-hosts/01-console.md) | 导航、管理操作与界面状态 |
 
 ## 二、核对当前状态

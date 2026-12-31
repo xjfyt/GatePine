@@ -29,7 +29,7 @@ python3 scripts/renew.py --id portal --sni portal.example.com \
   --pem-dir /srv/certs/portal
 ```
 
-实际发布前，在控制台创建独立的管理员服务令牌并由运维系统存入仅属主可读的文件。脚本接受 `--token-file` 或 `GATEPINE_TOKEN`，不要将令牌直接写入命令行、定时任务正文或仓库。留意服务令牌自身的到期和撤销。管理地址默认 `http://127.0.0.1:9080`，远程访问只接受 HTTPS 源地址。可用 `--admin-ca` 追加管理端信任根。
+实际发布前，在控制台创建独立的管理员[访问密钥](../10-developer-api/02-access-keys.md)，勾选读取配置、发布与回滚、导入证书，由运维系统存入仅属主可读的文件。脚本接受 `--token-file` 或 `GATEPINE_TOKEN`，不要将令牌直接写入命令行、定时任务正文或仓库。留意访问密钥自身的到期和撤销。管理地址默认 `http://127.0.0.1:9080`，远程访问只接受 HTTPS 源地址。可用 `--admin-ca` 追加管理端信任根。
 
 ```bash
 python3 scripts/renew.py --id portal --sni portal.example.com \
@@ -101,7 +101,7 @@ python3 scripts/renew.py --source webroot --webroot /srv/acme \
 2. 切换后通过新 TLS 连接核验所见叶证书、域名和信任链。连续三次失败时按本次发布版本尝试回滚到原配置。
 3. 如果期间另有发布、原证书失效或管理面不可用，回滚可能不能完成。立即检查实际握手结果与发布历史，勿覆盖他人的更新。配置回滚不会撤销 CA 签发、DNS 变化或 Certbot 文件更新。
 
-安装 OpenSSL 命令并构建网关后，可运行下列命令复核挑战文件映射、签发参数、服务令牌、重复发布跳过和失败回滚。测试在临时目录生成证书，使用回环地址，不访问公网 CA。省略 `GATEPINE_TEST_BINARY` 将跳过真实网关集成测试。
+安装 OpenSSL 命令并构建网关后，可运行下列命令复核挑战文件映射、签发参数、访问密钥、重复发布跳过和失败回滚。测试在临时目录生成证书，使用回环地址，不访问公网 CA。省略 `GATEPINE_TEST_BINARY` 将跳过真实网关集成测试。
 
 ```bash
 GATEPINE_TEST_BINARY=target/debug/gatepine python3 -B -m unittest discover -s tests -p test_renew.py

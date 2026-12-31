@@ -77,7 +77,7 @@ printf '%s\n' 'console.log("GatePine")' > "$DEMO_DIR/sites/portal/assets/app.js"
 ./target/debug/gatepine --data-dir "$DEMO_DIR"
 ```
 
-在本机打开 `http://127.0.0.1:9080` 初始化管理账号。进入“用户与令牌”中的“服务令牌”，创建一个临时的 `operator` 令牌。在另一终端准备测试上游。HTTP 可在独立的临时目录用以下命令提供一个测试文件。TCP 和 UDP 需要分别在 9200/TCP 和 9100/UDP 运行能返回数据的测试服务。
+在本机打开 `http://127.0.0.1:9080` 初始化管理账号。进入“系统 → 访问密钥”，为本次试用创建一个临时的 `operator` 密钥，勾选读取配置和发布与回滚。在另一终端准备测试上游。HTTP 可在独立的临时目录用以下命令提供一个测试文件。TCP 和 UDP 需要分别在 9200/TCP 和 9100/UDP 运行能返回数据的测试服务。
 
 ```bash
 ORIGIN_DIR="$(mktemp -d)"
@@ -91,12 +91,12 @@ python3 -m http.server 18080 --bind 127.0.0.1 --directory "$ORIGIN_DIR"
 jq '{baseRevision:0,config:.,reason:"发布本机混合站点"}' examples/mixed-site.json
 ```
 
-用具有发布权限的管理身份，先把该请求体交给 `POST /admin/v1/preview`，核对 `changes` 和 `warnings`，再将相同请求体交给 `POST /admin/v1/publish`。以下 Python 示例仅连接本机演示实例。在仓库根目录运行，通过终端输入演示实例的管理令牌，完成后及时撤销。
+用具有发布权限的管理身份，先把该请求体交给 `POST /admin/v1/preview`，核对 `changes` 和 `warnings`，再将相同请求体交给 `POST /admin/v1/publish`。以下 Python 示例仅连接本机演示实例。在仓库根目录运行，通过终端输入演示实例的访问密钥，完成后及时撤销。
 
 ```bash
 python3 - <<'PYTHON'
 import getpass, http.client, json, pathlib
-token = getpass.getpass("演示实例管理令牌 ")
+token = getpass.getpass("演示实例访问密钥 ")
 headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
 
 def api(path, payload=None):

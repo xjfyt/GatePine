@@ -37,6 +37,8 @@ docker compose up -d --force-recreate --no-build
 
 ## 二、业务端口
 
+Compose 可以透传单点登录所需的 `GATEPINE_OIDC_*` 环境变量。初次部署可全部留空。企业登录入口与外部回调要求见[单点登录配置](../03-config/02-single-sign-on.md)。
+
 初始化仅建立管理员。添加业务入口时，先确认 Compose 中有相应映射，再在控制台创建监听器、服务和路由并发布。容器中的业务监听地址可选 `0.0.0.0`。
 
 | 宿主机回环端口 | 容器端口 | 用途 |
@@ -79,4 +81,4 @@ services:
 docker build -t gatepine:local .
 ```
 
-GitHub Actions 在主分支推送、拉取请求或手动触发时运行。作业只需要仓库内容读取权限，检查文档、Compose 配置、前端资源校验与构建、Rust 格式与测试，并使用隔离实例执行带 TLS 的回环验证，另跑迁移和证书轮换测试。WebSocket 与双向 gRPC 在独立的 Python 3.12 环境中执行三次热更新验证。工作流不发布镜像。
+GitHub Actions 在主分支推送、拉取请求或手动触发时运行。作业只需要仓库内容读取权限，检查文档、Compose 配置、前端资源校验与构建、Rust 格式与测试，并使用隔离实例执行带 TLS 的回环验证，另跑迁移和证书轮换测试。WebSocket 与双向 gRPC 在独立的 Python 3.12 环境中执行三次热更新验证。浏览器步骤使用 Chromium 操作嵌入式控制台并在临时身份平台验证单点登录。工作流不发布镜像。

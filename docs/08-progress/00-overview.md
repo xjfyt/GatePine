@@ -28,7 +28,7 @@
 ```bash
 npm --prefix web ci
 npm run web:build
-node --test web/src/components/net/resources.test.mjs
+node --test web/src/components/*/*.test.mjs
 cargo test --locked
 cargo build --locked
 python3 scripts/smoke.py --require-tls
@@ -36,6 +36,15 @@ uv run --script scripts/protocols.py --reloads 100
 ```
 
 长连接脚本通过 uv 读取脚本内的 Python 依赖。首次安装需要访问依赖源。业务流量留在本地，检查 WebSocket 子协议、双向 gRPC、尾部状态、取消以及换版前后连接的去向。未执行对应脚本的环境须保留“未验证”状态。
+
+使用仓库根目录锁定的 Playwright Core 和匹配的 Chromium 运行浏览器验收。已安装兼容的浏览器时可通过 `CHROMIUM_PATH` 指定可执行文件并跳过安装浏览器步骤。脚本使用临时管理实例、临时身份提供方和独立浏览器上下文。
+
+```bash
+npm ci
+node_modules/.bin/playwright-core install --only-shell chromium
+node scripts/console-smoke.mjs target/debug/gatepine
+node scripts/oidc-smoke.mjs target/debug/gatepine
+```
 
 ## 三、性能与发行边界
 
