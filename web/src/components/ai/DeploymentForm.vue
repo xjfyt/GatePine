@@ -1,0 +1,181 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import { ArrowRight, ChevronRight, ExternalLink, LockKeyhole, Settings2 } from 'lucide-vue-next'
+import type { AiTarget, Config } from '../../types'
+import { aiApiPath, checkId } from '../net/resources'
+import { basePaths, deploymentIssue, isLocal, keyName, protocols, providerOrigin, routeOrigin, saveDeployment, serviceIssue } from './targets'
+import { presets, serviceFromPreset } from './presets'
+
+const props = defineProps<{config:Config;initial?:AiTarget;routeId?:string;alias?:string}>()
+const emit = defineEmits<{save:[config:Config];cancel:[]}>()
+const routes = computed(() => props.config.routes.filter(r => r.action === 'ai'))
+const services = computed(() => props.config.services.filter(s => !serviceIssue(s,isLocal(s) ? '' : 'GATEPINE_AI_CUSTOM')))
+const t = ref<AiTarget>(props.initial ? {...props.initial} : {
+  id:'',routeId:props.routeId || routes.value[0]?.id || '',alias:props.alias || '',
+  provider:'openai',serviceId:services.value.length === 1 ? services.value[0].id : '',
+  model:'',basePath:'',keyEnv:'',priority:0,weight:1,maxConcurrency:0,rpm:0,
+})
+const presetId = ref('')
+const preset = computed(() => presets.find(p => p.id === presetId.value))
+const serviceId = ref('')
+const workspace = ref('')
+const error = ref('')
+const route = computed(() => routes.value.find(r => r.id === t.value.routeId))
+const sample = computed(() => {
+  const r = route.value
+  if (!r) return ''
+  const modelsOnly = r.methods?.length && !r.methods.includes('POST')
+  return routeOrigin(props.config,r) + aiApiPath(r.pathPrefix,modelsOnly ? 'models' : 'chat/completions')
+})
+const aliases = computed(() => [...new Set(props.config.aiTargets?.filter(row => row.routeId === t.value.routeId).map(row => row.alias))])
+const matches = computed(() => props.config.aiTargets?.filter(row => row.routeId === t.value.routeId &&
+  row.alias === t.value.alias && row.id !== props.initial?.id).length ?? 0)
+const generated = computed(() => preset.value && serviceFromPreset(preset.value,serviceId.value,workspace.value))
+const candidates = computed(() => preset.value ? services.value.filter(s => generated.value &&
+  providerOrigin(s) === providerOrigin(generated.value)) : services.value)
+const service = computed(() => t.value.serviceId
+  ? candidates.value.find(s => s.id === t.value.serviceId) : generated.value)
+const origin = computed(() => service.value && providerOrigin(service.value))
+const needsKey = computed(() => !!service.value && !isLocal(service.value))
+const keepRoute = computed(() => props.initial && props.initial.routeId !== t.value.routeId &&
+  !props.config.aiTargets?.some(row => row.routeId === props.initial?.routeId && row.id !== props.initial?.id))
+
+function applyPreset() {
+  const p = preset.value
+  workspace.value = ''
+  serviceId.value = p ? 'ai-' + p.id : ''
+  error.value = ''
+  t.value.provider = p?.provider ?? 'openai'
+  t.value.basePath = p?.basePath ?? ''
+  t.value.keyEnv = p ? 'GATEPINE_AI_' + p.id.toUpperCase() : ''
+  t.value.serviceId = p ? candidates.value[0]?.id || '' : services.value.length === 1 ? services.value[0].id : ''
+}
+function save() {
+  const create = preset.value && !t.value.serviceId
+  const add = create ? generated.value : undefined
+  if (create) {
+    if (!add) { error.value = '请输入工作空间 ID，仅填写主机名的第一段。'; return }
+    const issue = checkId(add.id,props.config.services)
+    if (issue) { error.value = '新服务' + issue; return }
+    if (props.config.services.length >= 4096) { error.value = '上游服务数量已达上限。'; return }
+  }
+  if (!service.value) { error.value = '请选择已有服务，或用供应商预设创建新服务。'; return }
+  const target = {...t.value,serviceId:service.value.id}
+  const config = add ? {...props.config,services:[...props.config.services,add]} : props.config
+  error.value = deploymentIssue(target,config,props.initial?.id)
+  if (!error.value) emit('save',saveDeployment(props.config,target,add))
+}
+</script>
+
+<template>
+  <form @submit.prevent="save" autocomplete="off">
+    <div class="ai-body">
+      <div class="pair">
+        <label>AI 路由
+          <select v-model="t.routeId" aria-label="AI 路由" required>
+            <option v-for="r in routes" :key="r.id" :value="r.id">{{ r.id }}{{ r.note ? ' · ' + r.note : '' }}</option>
+          </select>
+        </label>
+        <label>模型别名
+          <input v-model.trim="t.alias" aria-label="模型别名" list="ai-aliases" placeholder="chat" maxlength="128" spellcheck="false" required>
+          <datalist id="ai-aliases"><option v-for="alias in aliases" :key="alias" :value="alias"/></datalist>
+        </label>
+      </div>
+      <p v-if="route" class="endpoint">
+        <code>{{ sample }}</code>
+        <span v-if="matches">同名部署 {{ matches }} 个，将参与流量分配</span>
+        <span v-else>调用方在 model 中填写别名</span>
+      </p>
+      <small v-if="keepRoute" class="ai-warn">移动后请为原路由补充部署，或在发布前移除空路由。</small>
+      <div class="pair">
+        <label>部署标识
+          <input v-model.trim="t.id" aria-label="部署标识" placeholder="chat-primary" maxlength="64" :readonly="!!initial" spellcheck="false" required>
+        </label>
+        <label>供应商预设
+          <select v-model="presetId" aria-label="供应商预设" @change="applyPreset">
+            <option value="">自定义 · 关联已有服务</option>
+            <option v-for="p in presets" :key="p.id" :value="p.id">{{ p.name }}</option>
+          </select>
+        </label>
+      </div>
+      <label v-if="preset?.workspace">百炼工作空间 ID
+        <input v-model.trim="workspace" placeholder="仅填写工作空间 ID" maxlength="63" required @input="t.serviceId=''">
+      </label>
+      <div class="pair">
+        <label>上游服务
+          <select v-model="t.serviceId" aria-label="上游服务" :required="!preset" @change="!preset && (t.keyEnv = '')">
+            <option value="" :disabled="!preset">{{ preset ? '随部署新建 HTTPS 服务' : '选择已有服务' }}</option>
+            <option v-for="s in candidates" :key="s.id" :value="s.id">{{ s.id }}{{ s.note ? ' · ' + s.note : '' }}</option>
+          </select>
+        </label>
+        <label v-if="preset && !t.serviceId">新服务标识
+          <input v-model.trim="serviceId" maxlength="64" spellcheck="false" required>
+        </label>
+        <label v-else>供应商协议
+          <select v-model="t.provider" aria-label="供应商协议" :disabled="!!preset" @change="t.basePath=''">
+            <option v-for="(title,id) in protocols" :key="id" :value="id">{{ title }}</option>
+          </select>
+        </label>
+      </div>
+      <p v-if="preset" class="pair-hint">
+        <span>{{ protocols[preset.provider] }} · {{ origin || preset.host }}</span>
+        <a :href="preset.docs" target="_blank" rel="noopener noreferrer">供应商文档 <ExternalLink :size="12"/></a>
+      </p>
+      <small v-else-if="!services.length">暂无合适的上游。可选择供应商预设，或先在「上游服务」创建单节点 HTTPS 服务或回环 IP 服务。</small>
+      <small v-else-if="service">{{ origin || '回环服务 · ' + service.endpoints.length + ' 个节点' }}{{ service.allowIps?.length || service.denyIps?.length ? ' · 已配置 IP 访问控制' : '' }}</small>
+      <div class="pair">
+        <label>上游模型
+          <input v-model.trim="t.model" aria-label="上游模型" :placeholder="preset?.example || '供应商提供的模型 ID'" maxlength="128" spellcheck="false" required>
+        </label>
+        <label>基础路径
+          <input v-model.trim="t.basePath" aria-label="基础路径" :placeholder="'默认 ' + basePaths[t.provider]" maxlength="1024" spellcheck="false">
+        </label>
+      </div>
+      <div class="env">
+        <label>
+          <span><LockKeyhole :size="14"/>密钥环境变量{{ needsKey ? '' : ' · 回环 IP 可留空' }}</span>
+          <input v-model.trim="t.keyEnv" aria-label="密钥环境变量" placeholder="GATEPINE_AI_PROVIDER" maxlength="128" spellcheck="false" :required="needsKey" autocomplete="off">
+        </label>
+        <p>只填写变量名。请在网关进程环境中设置供应商密钥和对应来源。</p>
+        <code v-if="origin && keyName(t.keyEnv)">{{ t.keyEnv }}_ORIGIN={{ origin }}</code>
+      </div>
+      <details>
+        <summary><Settings2 :size="15"/>流量分配与限额 <ChevronRight :size="15"/></summary>
+        <div class="pair">
+          <label>优先级<input v-model.number="t.priority" type="number" min="0" max="1000" required></label>
+          <label>权重<input v-model.number="t.weight" type="number" min="0" max="1000" required></label>
+          <label>并发上限<input v-model.number="t.maxConcurrency" type="number" min="0" max="1024" required></label>
+          <label>每分钟请求上限<input v-model.number="t.rpm" type="number" min="0" max="1000000" required></label>
+        </div>
+        <p>同一路由下，别名相同的部署先选较小的优先级，同级按权重分流。权重 0 按 1 计算，并发 0 默认 32，每分钟请求数 0 表示不限。实际并发还受网关全局上限约束。</p>
+      </details>
+    </div>
+    <footer class="ai-footer">
+      <span v-if="error" role="alert">{{ error }}</span>
+      <button class="btn" type="button" @click="emit('cancel')">取消</button>
+      <button class="btn primary" type="submit">保存到草案 <ArrowRight :size="15"/></button>
+    </footer>
+  </form>
+</template>
+
+<style scoped>
+.ai-body,.pair,label,.env { display:grid;gap:15px;min-width:0 }
+.pair { grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px }
+label { gap:6px;font-size:13px;font-weight:550 }
+input,select { font-size:13px }
+input[readonly] { background:var(--hover);color:var(--muted) }
+label span,summary,.pair-hint,.pair-hint a,.endpoint { display:flex;align-items:center;gap:6px }
+summary { cursor:pointer;font-size:13px;font-weight:550;min-height:28px }
+summary::-webkit-details-marker { display:none }
+summary svg:last-child { margin-left:auto }
+details[open] summary svg:last-child { transform:rotate(90deg) }
+details .pair { margin:12px 0 }
+.env { background:#f6f9ff;border:1px solid #e2ebfb;border-radius:10px;padding:12px 14px;gap:6px }
+.env code,.endpoint code { color:var(--blue);font-size:12px;overflow-wrap:anywhere }
+p,small { color:var(--muted);font-size:12px;line-height:1.65;overflow-wrap:anywhere }
+.pair-hint,.endpoint,small { margin-top:-8px;flex-wrap:wrap;justify-content:space-between }
+.pair-hint a { text-decoration:none;gap:4px }
+.pair-hint a:hover { text-decoration:underline }
+.ai-warn { color:#915211 }
+@media(max-width:560px) { .pair { grid-template-columns:1fr } }
+</style>
