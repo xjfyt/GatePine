@@ -122,6 +122,7 @@ async fn real_http1_preserves_path_query_status_and_separates_virtual_host() {
             req,
             addr,
             true,
+            &mut None,
         )
         .await
         .unwrap();
@@ -176,6 +177,7 @@ async fn body_limit_error_survives_client_error_chain() {
         req,
         addr,
         false,
+        &mut None,
     )
     .await
     .unwrap_err();

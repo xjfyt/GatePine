@@ -1,4 +1,5 @@
 //! Connection handling is separate from administration. A request sees one revision.
+pub(crate) mod grpc;
 use crate::{
     files,
     index::Index,
@@ -131,9 +132,13 @@ impl HttpBody for Measured {
                     }
                 }
             }
-            Poll::Ready(Some(Err(_))) => {
+            Poll::Ready(Some(Err(error))) => {
                 if let Some(log) = &mut self.access {
-                    log.status = 502;
+                    log.status = if proxy::is_idle_timeout(error) {
+                        504
+                    } else {
+                        502
+                    };
                 }
             }
             _ => {}
@@ -253,8 +258,12 @@ async fn process(conn: &Connection, req: Request) -> Response<Measured> {
             })
         }
     });
-    let response = dispatch(conn, req, &mut log).await;
+    let rpc = grpc::native(&req);
+    let mut response = dispatch(conn, req, &mut log).await;
     log.status = response.status().as_u16();
+    if rpc && let Some(failure) = response.extensions().get::<proxy::Failure>().copied() {
+        grpc::failure(&mut response, failure.0);
+    }
     response.map(|body| {
         log.incomplete = log.ai.is_some() && !body.is_end_stream();
         Measured {

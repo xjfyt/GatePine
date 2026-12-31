@@ -47,7 +47,7 @@ async fn read_head(stream: &mut TcpStream) -> String {
 }
 
 #[tokio::test]
-async fn websocket_upgrade_bridges_both_directions() {
+async fn websocket_upgrade_bridges_both_directions_and_releases_on_disconnect() {
     timeout(BUDGET, async {
         let (origin, endpoint) = listen().await;
         let (gateway, _) = listen().await;
@@ -56,6 +56,8 @@ async fn websocket_upgrade_bridges_both_directions() {
         // A masked "ok" from the browser, an unmasked "hi" from the server.
         const HI: [u8; 4] = [0x81, 2, b'h', b'i'];
         const OK: [u8; 8] = [0x81, 0x82, 1, 2, 3, 4, b'o' ^ 1, b'k' ^ 2];
+        let (received, ack) = tokio::sync::oneshot::channel();
+        let (close, wait) = tokio::sync::oneshot::channel();
         let origin = tokio::spawn(async move {
             let (mut stream, _) = origin.accept().await.unwrap();
             let head = read_head(&mut stream).await;
@@ -74,24 +76,39 @@ async fn websocket_upgrade_bridges_both_directions() {
             let mut reply = [0; 8];
             stream.read_exact(&mut reply).await.unwrap();
             assert_eq!(reply, OK);
+            received.send(()).unwrap();
+            // An unresponsive peer must not hold a service slot indefinitely
+            // after the browser's transport disappears.
+            wait.await.unwrap();
         });
 
+        let pool = Arc::new(Pool::new());
+        let http = Service {
+            id: "chat".into(),
+            endpoints: vec![endpoint],
+            max_in_flight: 1,
+            ..service("http")
+        };
+        let config = crate::model::Config {
+            services: vec![http.clone()],
+            ..Default::default()
+        };
+        pool.reconcile(&config);
+        let proxy_pool = pool.clone();
         let gateway = tokio::spawn(async move {
             let (stream, peer) = gateway.accept().await.unwrap();
             let client = Client::new().unwrap();
-            let http = service("http");
             let proxy = service_fn(|request: Request<Incoming>| async {
-                let response = exchange(
+                let (response, _) = forward(
                     &client,
+                    &proxy_pool,
                     &CancellationToken::new(),
                     &http,
-                    &endpoint,
                     request.map(Body::new),
                     peer,
                     false,
                 )
-                .await
-                .unwrap();
+                .await;
                 Ok::<_, Infallible>(response)
             });
             http1::Builder::new()
@@ -119,6 +136,13 @@ async fn websocket_upgrade_bridges_both_directions() {
         browser.read_exact(&mut greeting).await.unwrap();
         assert_eq!(greeting, HI);
         browser.write_all(&OK).await.unwrap();
+        ack.await.unwrap();
+        assert_eq!(pool.service_limits(&config)[0]["inFlight"], 1);
+        drop(browser);
+        while pool.service_limits(&config)[0]["inFlight"] != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        close.send(()).unwrap();
         origin.await.unwrap();
         gateway.await.unwrap();
     })
@@ -168,6 +192,7 @@ async fn events_arrive_before_eof_and_cancellation_releases_origin() {
             request,
             "127.0.0.1:5000".parse().unwrap(),
             true,
+            &mut None,
         )
         .await
         .unwrap();
@@ -227,6 +252,7 @@ async fn assert_grpc(client: &Client, service: Service, endpoint: Endpoint) {
         request,
         "127.0.0.1:5000".parse().unwrap(),
         true,
+        &mut None,
     )
     .await
     .unwrap();
@@ -326,6 +352,7 @@ async fn http1_reuses_one_origin_connection_and_obeys_close() {
                     request,
                     "127.0.0.1:5500".parse().unwrap(),
                     false,
+                    &mut None,
                 )
                 .await.unwrap();
                 assert!(!response.headers().contains_key("connection"));
@@ -378,6 +405,7 @@ async fn http1_does_not_share_origin_connections_across_virtual_hosts() {
                     request,
                     "127.0.0.1:5500".parse().unwrap(),
                     false,
+                    &mut None,
                 )
                 .await
                 .unwrap();
@@ -468,6 +496,7 @@ async fn provider_posts_do_not_export_client_identity() {
             req,
             "192.0.2.10:5000".parse().unwrap(),
             true,
+            &mut None,
         )
         .await
         .unwrap();
@@ -515,6 +544,7 @@ async fn http1_fragmented_downloads_reuse_only_completed_connections() {
                 req,
                 format!("192.0.2.{n}:4000").parse().unwrap(),
                 false,
+                &mut None,
             )
             .await
             .unwrap()
@@ -570,6 +600,7 @@ async fn keepalive_connections_are_reused_on_their_own_worker() {
                         req,
                         "127.0.0.1:5555".parse().unwrap(),
                         false,
+                        &mut None,
                     )
                     .await
                     .unwrap()

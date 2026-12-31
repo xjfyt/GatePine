@@ -1,6 +1,7 @@
 //! Per-service smooth weighted round robin with bounded passive/active health state.
 //! A snapshot change makes reports from an incompatible generation ineffective.
 mod dns;
+mod limits;
 #[cfg(test)]
 mod tests;
 
@@ -10,6 +11,7 @@ use crate::{
 };
 pub use dns::Resolver;
 use futures_util::{StreamExt, stream};
+pub(crate) use limits::Flight;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -29,6 +31,7 @@ const MAX_PROBES: usize = 16;
 pub struct Pool {
     resolver: Resolver,
     groups: RwLock<HashMap<String, Arc<Group>>>,
+    limits: limits::Registry,
     changed: tokio::sync::Notify,
 }
 
@@ -213,6 +216,7 @@ impl Pool {
     /// Called by the single publisher. Build fresh state off the hot path
     /// and retain unchanged services, including their cooldowns, across reloads.
     pub fn reconcile(&self, config: &Config) {
+        self.limits.reconcile(config);
         let current = self.groups.read().unwrap_or_else(|e| e.into_inner());
         let mut changed = current.len() != config.services.len();
         let mut next = HashMap::with_capacity(config.services.len());

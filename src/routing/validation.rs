@@ -66,6 +66,15 @@ fn check_service(service: &Service) -> Result<()> {
         !service.llm || matches!(service.protocol.as_str(), "http" | "https" | "h2c"),
         "服务 {id} 的 LLM 统计仅适用于 HTTP、HTTPS 或 h2c"
     );
+    ensure!(
+        (service.max_in_flight == 0 && service.response_idle_ms == 0)
+            || matches!(service.protocol.as_str(), "http" | "https" | "h2c"),
+        "服务 {id} 的并发和响应空闲限制仅适用于 HTTP、HTTPS 或 h2c"
+    );
+    ensure!(
+        service.max_in_flight <= 1_000_000 && service.response_idle_ms <= 86_400_000,
+        "服务 {id} 的 maxInFlight 不能超过 1000000，responseIdleMs 不能超过 86400000"
+    );
     let health = &service.health_path;
     let valid = match service.protocol.as_str() {
         "http" | "h2c" | "https" => {
