@@ -8,6 +8,27 @@ pub struct Config {
     pub routes: Vec<Route>,
     pub certificates: Vec<Certificate>,
     pub policies: Vec<Policy>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ai_targets: Vec<AiTarget>,
+}
+
+/// A deployment maps a stable public alias to one upstream on one AI route.
+/// Credentials are provisioned externally and never serialized here.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct AiTarget {
+    pub id: String,
+    pub route_id: String,
+    pub alias: String,
+    pub provider: String,
+    pub service_id: String,
+    pub model: String,
+    pub base_path: String,
+    pub key_env: String,
+    pub priority: u16,
+    pub weight: u16,
+    pub max_concurrency: u16,
+    pub rpm: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]

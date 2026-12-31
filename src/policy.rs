@@ -102,6 +102,34 @@ fn check_key(headers: &mut HeaderMap, expected: Option<&str>) -> Result<(), Stat
     Ok(())
 }
 
+// AI clients commonly set a bearer token. Consume exactly one credential
+// using the same route policy as x-api-key. Never forward the client token.
+fn ai_credential(headers: &mut HeaderMap) -> Result<(), StatusCode> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return Ok(());
+    };
+    if values.next().is_some() || headers.contains_key(KEY_HEADER) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let token = value
+        .to_str()
+        .ok()
+        .and_then(|s| s.split_once(' '))
+        .filter(|(scheme, token)| {
+            scheme.eq_ignore_ascii_case("bearer")
+                && !token.is_empty()
+                && token.bytes().all(|b| b.is_ascii_graphic())
+        })
+        .and_then(|(_, token)| HeaderValue::from_str(token).ok())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    headers.remove(header::AUTHORIZATION);
+    headers
+        .try_insert(KEY_HEADER, token)
+        .map_err(|_| StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)?;
+    Ok(())
+}
+
 fn limit_body(req: &mut Request, limit: usize) -> Result<(), StatusCode> {
     let length = req
         .headers()
@@ -203,6 +231,9 @@ impl Policies {
             return Err(response);
         }
         if let Some(p) = chain.iter().find(|p| !p.api_key_env.is_empty()) {
+            if route.action == "ai" {
+                ai_credential(req.headers_mut()).map_err(IntoResponse::into_response)?;
+            }
             let value = std::env::var(&p.api_key_env).ok();
             check_key(req.headers_mut(), value.as_deref()).map_err(IntoResponse::into_response)?;
         }

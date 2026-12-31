@@ -70,7 +70,13 @@ impl Totals {
     }
 }
 
+/// An AI adapter that already decoded a provider JSON document can supply
+/// the numeric usage directly, including for large embedding vectors.
+#[derive(Clone, Copy)]
+pub struct ReportedUsage(pub u64, pub u64);
+
 pub struct Tracker {
+    reported: Option<ReportedUsage>,
     registry: Arc<Registry>,
     service: String,
     first: Option<Duration>,
@@ -109,6 +115,7 @@ impl Registry {
             None
         };
         Tracker {
+            reported: None,
             registry: self.clone(),
             service: service.to_owned(),
             first: None,
@@ -141,6 +148,11 @@ impl Registry {
 }
 
 impl Tracker {
+    pub fn reported(&mut self, usage: ReportedUsage) {
+        self.reported = Some(usage);
+        self.observer = None;
+    }
+
     pub fn chunk(&mut self, bytes: &[u8], elapsed: Duration) {
         if bytes.is_empty() {
             return;
@@ -154,7 +166,7 @@ impl Tracker {
         }
     }
 
-    pub fn finish(self, status: u16, bytes_in: u64, bytes_out: u64) {
+    pub fn finish(self, status: u16, bytes_in: u64, bytes_out: u64) -> Option<(u64, u64)> {
         let mut counts = Totals {
             requests: 1,
             errors: u64::from(status >= 400),
@@ -166,8 +178,10 @@ impl Tracker {
             ..Default::default()
         };
         if (200..300).contains(&status)
-            && let Some((observer, _)) = self.observer
-            && let Some((input, output)) = observer.finish(self.stream)
+            && let Some((input, output)) = self.reported.map(|v| (v.0, v.1)).or_else(|| {
+                self.observer
+                    .and_then(|(observer, _)| observer.finish(self.stream))
+            })
         {
             counts.input_tokens = input;
             counts.output_tokens = output;
@@ -185,5 +199,6 @@ impl Tracker {
         } else {
             rows.insert(self.service, counts);
         }
+        (counts.usage_samples > 0).then_some((counts.input_tokens, counts.output_tokens))
     }
 }

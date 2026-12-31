@@ -423,3 +423,32 @@ fn reject_ambiguous_wildcards_and_orphan_cors_settings() {
     p.cors_origin = "https://one.example/".into();
     assert!(invalid(&p));
 }
+
+#[test]
+fn ai_consumer_uses_exactly_one_credential_and_consumes_it() {
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, HeaderValue::from_static("bEaReR sample"));
+    ai_credential(&mut headers).unwrap();
+    check_key(&mut headers, Some("sample")).unwrap();
+    assert!(headers.is_empty());
+    for invalid in [
+        "Basic sample",
+        "Bearer",
+        "Bearer ",
+        "Bearer  sample",
+        "Bearer a b",
+    ] {
+        headers.insert(AUTHORIZATION, HeaderValue::from_static(invalid));
+        assert_eq!(ai_credential(&mut headers), Err(StatusCode::UNAUTHORIZED));
+    }
+    headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer sample"));
+    headers.append(AUTHORIZATION, HeaderValue::from_static("Bearer sample"));
+    assert_eq!(ai_credential(&mut headers), Err(StatusCode::UNAUTHORIZED));
+    headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer sample"));
+    headers.insert(KEY_HEADER, HeaderValue::from_static("sample"));
+    assert_eq!(ai_credential(&mut headers), Err(StatusCode::UNAUTHORIZED));
+    headers.remove(AUTHORIZATION);
+    ai_credential(&mut headers).unwrap();
+    check_key(&mut headers, Some("sample")).unwrap();
+    assert!(headers.is_empty());
+}
