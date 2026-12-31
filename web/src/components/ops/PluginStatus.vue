@@ -151,7 +151,7 @@ async function refresh() {
       <div class="ops-tip" v-if="!draft && snapshot">
         保留样本 {{ snapshot.sampled }} / {{ snapshot.capacity }} · 已淘汰 {{ snapshot.evictions }} 次。重启或空闲记录淘汰后重新计数。
         授权与报告占用可能重叠。长流、排队和重试都可能占用报告名额。
-        <strong>零占用仅代表采样时刻。旧请求可能尚未进入授权。</strong>
+        <strong>撤下最后一条策略引用后停止新授权。占用归零后仍需核对失败报告和账本。</strong>
       </div>
     </template>
     <div v-else-if="draft || snapshot" class="ops-empty">

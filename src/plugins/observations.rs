@@ -1,5 +1,5 @@
-//! Per-plugin samples only exist on enabled hosts. Never call a plugin while
-//! building a snapshot. The registry lock covers lookup and eviction only.
+//! Publication and authorization admission share the registry lock. Never
+//! call plugins or hold a sample lock while acquiring the registry lock.
 use super::{AUTHORIZATIONS, Config, Failure, Host, REPORTS};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Serialize, Serializer};
@@ -59,8 +59,41 @@ impl Sample {
 
 type Entry = Arc<Mutex<Sample>>;
 
+// Only current IDs are retained. Removing and restoring an ID starts a new
+// interval, even when the restored configuration is byte-for-byte identical.
+#[derive(Default)]
+struct Published {
+    revision: u64,
+    since: HashMap<Arc<str>, u64>,
+}
+
+impl Published {
+    fn next(&self, revision: u64, config: Option<&Config>) -> Self {
+        let mut since = HashMap::new();
+        if let Some(config) = config {
+            for binding in config.policies.iter().filter_map(|p| p.plugin.as_ref()) {
+                let id = binding.id.as_str();
+                if since.contains_key(id) {
+                    continue;
+                }
+                let (name, first) = match self.since.get_key_value(id) {
+                    Some((name, first)) => (name.clone(), *first),
+                    None => (Arc::from(id), revision),
+                };
+                since.insert(name, first);
+            }
+        }
+        Self { revision, since }
+    }
+
+    fn accepts(&self, id: &str, revision: u64) -> bool {
+        revision <= self.revision && self.since.get(id).is_some_and(|first| *first <= revision)
+    }
+}
+
 #[derive(Default)]
 struct History {
+    published: Arc<Published>,
     samples: HashMap<Arc<str>, Entry>,
     order: VecDeque<Arc<str>>,
     evictions: u64,
@@ -103,20 +136,32 @@ impl History {
 pub(super) struct Observations(Mutex<History>);
 
 impl Observations {
-    pub(super) fn busy(&self, id: &str) {
+    pub(super) fn begin<'a>(
+        &self,
+        id: &str,
+        revision: u64,
+        permit: Option<SemaphorePermit<'a>>,
+    ) -> Result<Authorization<'a>, Failure> {
         let mut history = lock(&self.0);
-        lock(&history.sample(id)).authorization(Some(Failure::Busy));
-    }
-
-    pub(super) fn begin<'a>(&self, id: &str, permit: SemaphorePermit<'a>) -> Authorization<'a> {
-        let mut history = lock(&self.0);
+        // Never bring back an evicted row for an obsolete request, including
+        // one that raced with a full semaphore. No socket or report is owed.
+        if !history.published.accepts(id, revision) {
+            if let Some(row) = history.samples.get(id) {
+                lock(row).authorization(Some(Failure::Unavailable));
+            }
+            return Err(Failure::Unavailable);
+        }
         let sample = history.sample(id);
+        let Some(permit) = permit else {
+            lock(&sample).authorization(Some(Failure::Busy));
+            return Err(Failure::Busy);
+        };
         lock(&sample).in_flight += 1;
-        Authorization {
+        Ok(Authorization {
             sample,
             _permit: permit,
             outcome: None,
-        }
+        })
     }
 }
 
@@ -208,36 +253,60 @@ pub(crate) struct Snapshot {
 }
 
 impl Host {
-    pub(crate) fn observations(&self, revision: u64, config: Option<&Config>) -> Snapshot {
+    // Runtime serializes writers. Prepare the bounded ID table outside the
+    // lock. The callback must only swap the prebuilt snapshot and return its
+    // predecessor so destruction never blocks admission under the lock.
+    pub(crate) fn activate<T>(
+        &self,
+        revision: u64,
+        config: Option<&Config>,
+        swap: impl FnOnce() -> T,
+    ) -> T {
+        let Some(host) = &self.0 else {
+            return swap();
+        };
+        let registry = &host.observations.0;
+        let previous = lock(registry).published.clone();
+        let published = Arc::new(previous.next(revision, config));
+        let mut history = lock(registry);
+        history.published = published;
+        let retired = swap();
+        drop(history);
+        drop(previous);
+        retired
+    }
+
+    pub(crate) fn observations(&self, disabled_revision: impl FnOnce() -> u64) -> Snapshot {
         let mut view = Snapshot {
-            revision,
+            revision: 0,
             enabled: self.0.is_some(),
             capacity: CAPACITY,
             evictions: 0,
             rows: Vec::new(),
         };
         let Some(host) = &self.0 else {
+            view.revision = disabled_revision();
             return view;
         };
-        let samples = {
+        let (published, samples) = {
             let history = lock(&host.observations.0);
             view.evictions = history.evictions;
-            history
+            let samples = history
                 .samples
                 .iter()
                 .map(|(id, sample)| (id.clone(), *lock(sample)))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (history.published.clone(), samples)
         };
+        view.revision = published.revision;
         // Copy only bounded IDs and counters under lock. Configuration may
         // contain many unobserved IDs and must never populate the registry.
         let mut rows = BTreeMap::new();
         for (id, sample) in samples {
             rows.insert(id.to_string(), (false, Some(sample)));
         }
-        if let Some(config) = config {
-            for binding in config.policies.iter().filter_map(|p| p.plugin.as_ref()) {
-                rows.entry(binding.id.clone()).or_default().0 = true;
-            }
+        for id in published.since.keys() {
+            rows.entry(id.to_string()).or_default().0 = true;
         }
         view.rows = rows
             .into_iter()

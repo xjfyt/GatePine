@@ -213,6 +213,14 @@ impl Runtime {
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.snapshot.load_full()
     }
+    // Called only by the writer holding bound. Failed startup recovery keeps
+    // the revision for repair, but must never install unvalidated plugin IDs.
+    fn install_snapshot(&self, next: Snapshot) {
+        let next = Arc::new(next);
+        let active = next.ready.then_some(next.config.as_ref());
+        self.plugins
+            .activate(next.revision, active, || self.snapshot.swap(next.clone()));
+    }
     pub fn config(&self) -> Arc<Config> {
         self.snapshot.load().config.clone()
     }
@@ -261,13 +269,13 @@ impl Runtime {
             Ok(v) => v,
             Err(err) => {
                 tracing::error!(error=%err,"恢复失败，仅开放管理端口。请修复配置后重新发布");
-                self.snapshot.store(Arc::new(Snapshot {
+                self.install_snapshot(Snapshot {
                     revision,
                     config,
                     tls: tls::build(&Config::default(), &self.certs)?,
                     ready: false,
                     index: Default::default(),
-                }));
+                });
                 return Ok(());
             }
         };
@@ -363,13 +371,13 @@ impl Runtime {
         self.pool.reconcile(&config);
         self.ai.reconcile(&config);
         self.policies.reconcile(&config);
-        self.snapshot.store(Arc::new(Snapshot {
+        self.install_snapshot(Snapshot {
             ready: true,
             index: crate::index::Index::published(&config, &self.pool),
             revision,
             config: config.clone(),
             tls,
-        }));
+        });
         active.retain(|id, b| {
             if let Some(next) = config
                 .listeners

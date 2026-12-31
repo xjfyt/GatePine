@@ -46,6 +46,10 @@ class Peer(socketserver.StreamRequestHandler):
         event.pop("bearer", None)
         peer, kind = self.server, event["kind"]
         peer.events.append(event)
+        if kind == "finish" and getattr(peer, "drop_first_finish", False):
+            # Close without ack. A hold on "finish" then pauses the retry.
+            peer.drop_first_finish = False
+            return
         if peer.hold == kind:
             peer.paused.set()
             if not peer.resume.wait(TIMEOUT):
@@ -85,10 +89,11 @@ class PluginDrain(unittest.TestCase):
         self.meter = next(p["plugin"] for p in self.draft["policies"] if p["id"] == "usage")
         self.meter["timeoutMs"] = 5000
 
-    def peer(self, name, hold=None):
+    def peer(self, name, hold=None, *, drop_first_finish=False):
         path = str(self.plugin_dir / (name + ".sock"))
         peer = self.stack.enter_context(socketserver.UnixStreamServer(path, Peer))
         peer.events, peer.authorize, peer.finish = [], "allow", "ack"
+        peer.drop_first_finish = drop_first_finish
         peer.hold, peer.paused, peer.resume = hold, threading.Event(), threading.Event()
         thread = threading.Thread(target=peer.serve_forever, args=(0.05,), daemon=True)
         thread.start()
@@ -148,6 +153,48 @@ class PluginDrain(unittest.TestCase):
     def meter_request(self, status=200):
         headers = {"X-API-Key": self.team}
         return fetch(self.web, "/meter", status, headers=headers)[0].get("X-Request-Id")
+
+    @contextlib.contextmanager
+    def open_chat(self, before_response=None):
+        body = {"model": "demo", "stream": True, "messages": [{"role": "user", "content": "ping"}]}
+        headers = {"Host": HOST, "Authorization": "Bearer " + self.team, "Content-Type": "application/json"}
+        with contextlib.closing(http.client.HTTPConnection(LOCAL, self.web, timeout=TIMEOUT)) as client:
+            client.request("POST", "/ai/v1/chat/completions", json.dumps(body), headers)
+            if before_response:
+                before_response()
+            with client.getresponse() as stream:
+                self.assertEqual(stream.status, 200)
+                self.assertIn(b"hello", stream.readline())
+                yield stream
+
+    def assert_exchanges(self, peer, *exchanges):
+        # Match whole logical requests, including authorization and every
+        # delivery attempt. A second authorization is never a report retry.
+        expected = []
+        for request_id, revision, route, status, attempts in exchanges:
+            expected.append(("authorize", request_id, revision, route, None))
+            expected.extend([("finish", request_id, revision, route, status)] * attempts)
+        self.assertEqual([(e["kind"], e["requestId"], e["revision"], e["route"], e.get("status"))
+                          for e in peer.events], expected)
+        for event in peer.events:
+            self.assertEqual((event["policy"], event["consumerPolicy"], event["consumer"]),
+                             ("usage", "keys", "team"))
+
+    def assert_settled(self, count, retries=0):
+        def idle():
+            stats = self.admin.call("/metrics")["plugins"]
+            return stats["inFlight"] == stats["reportPending"] == 0
+
+        fixture["wait_until"](idle, "global authorization or report slots still in use")
+        expected = dict.fromkeys(COUNTERS, 0)
+        expected.update(allowed=count, reportAcknowledged=count, reportRetries=retries)
+        rows = self.rows()
+        stats = self.admin.call("/metrics")["plugins"]
+        for field, value in expected.items():
+            self.assertEqual(stats[field], value, field)
+            self.assertEqual(sum(row[field] for row in rows.values()), value, field)
+        self.assertEqual(len(self.origin.calls), count)
+        self.assertFalse(self.origin.leaked)
 
     def test_disabled_host(self):
         self.start(enabled=False)
@@ -241,25 +288,19 @@ class PluginDrain(unittest.TestCase):
         first, second = self.peer(V1), self.peer(V2)
         self.publish()
         # A normal HTTP request on v2 must settle while v1 still owns the old SSE.
-        body = {"model": "demo", "stream": True, "messages": [{"role": "user", "content": "ping"}]}
-        headers = {"Host": HOST, "Authorization": "Bearer " + self.team, "Content-Type": "application/json"}
-        with contextlib.closing(http.client.HTTPConnection(LOCAL, self.web, timeout=TIMEOUT)) as client:
-            client.request("POST", "/ai/v1/chat/completions", json.dumps(body), headers)
-            with client.getresponse() as stream:
-                self.assertEqual(stream.status, 200)
-                self.assertIn(b"hello", stream.readline())
-                old = stream.headers["X-Request-Id"]
-                self.meter["id"] = V2
-                self.publish()
-                new = self.meter_request()
-                self.drained(V2, configured=True, allowed=1, reportAcknowledged=1)
-                row = self.rows()[V1]
-                self.assertFalse(row["configured"])
-                self.assertEqual((row["inFlight"], row["reportPending"], row["reportAcknowledged"]),
-                                 (0, 1, 0))
-                self.assertEqual(len(first.events), 1)
-                self.origin.release.set()
-                self.assertIn(b"data: [DONE]", stream.read())
+        with self.open_chat() as stream:
+            old = stream.headers["X-Request-Id"]
+            self.meter["id"] = V2
+            self.publish()
+            new = self.meter_request()
+            self.drained(V2, configured=True, allowed=1, reportAcknowledged=1)
+            row = self.rows()[V1]
+            self.assertFalse(row["configured"])
+            self.assertEqual((row["inFlight"], row["reportPending"], row["reportAcknowledged"]),
+                             (0, 1, 0))
+            self.assertEqual(len(first.events), 1)
+            self.origin.release.set()
+            self.assertIn(b"data: [DONE]", stream.read())
         self.drained(V1, configured=False, reportAcknowledged=1, lastReport="acknowledged")
         self.assertEqual(first.events[-1]["usage"], {"inputTokens": 7, "outputTokens": 3})
 
@@ -282,6 +323,105 @@ class PluginDrain(unittest.TestCase):
             self.assertEqual([(e["requestId"], e["revision"], e["status"])
                               for e in peer.events if e["kind"] == "finish"], expected)
         self.assertFalse(self.origin.leaked)
+
+    def test_registered_authorization_survives_retirement_then_cancel_settles_once(self):
+        self.start()
+        first, second = self.peer(V1, "authorize"), self.peer(V2)
+        self.publish()
+
+        def retire_while_authorizing():
+            # Receiving the real RPC proves authorization has been registered.
+            # No upstream response or timer is used to infer this transition.
+            self.assertTrue(first.paused.wait(TIMEOUT))
+            self.meter["id"] = V2
+            self.publish()
+            rows = self.rows()
+            self.assertFalse(rows[V1]["configured"])
+            self.assertEqual((rows[V1]["inFlight"], rows[V1]["reportPending"], rows[V1]["allowed"]),
+                             (1, 1, 0))
+            self.assertIsNone(rows[V1]["lastAuthorization"])
+            self.assertFalse(rows[V2]["sampled"])
+            self.assertFalse(self.origin.calls)
+            first.resume.set()
+
+        with self.open_chat(retire_while_authorizing) as stream:
+            old = stream.headers["X-Request-Id"]
+            row = self.rows()[V1]
+            self.assertFalse(row["configured"])
+            self.assertEqual((row["inFlight"], row["reportPending"], row["allowed"]), (0, 1, 1))
+            self.assertIsNone(row["lastReport"])
+            self.assertFalse(second.events)
+        # Keep the origin's final event blocked until the cancellation has
+        # been acknowledged on the original socket.
+        self.drained(V1, configured=False, allowed=1, reportAcknowledged=1, reportFailed=0)
+        self.origin.release.set()
+        current = self.meter_request()
+        self.drained(V2, configured=True, allowed=1, reportAcknowledged=1)
+        self.assert_exchanges(first, (old, 1, "ai", 499, 1))
+        self.assert_exchanges(second, (current, 2, "meter", 200, 1))
+        self.assertNotEqual(old, current)
+        self.assertNotIn("usage", first.events[-1])
+        self.assert_settled(2)
+
+    def test_failed_publish_keeps_binding_and_sse_retry_spans_removal_and_readd(self):
+        self.start()
+        first = self.peer(V1, "finish", drop_first_finish=True)
+        second = self.peer(V2)
+        self.publish()
+        before = self.rows()
+        self.meter["id"] = V2
+        self.publish(preview=True)
+        self.assertEqual(self.rows(), before)
+        # Force failure while preparing an otherwise valid replacement. Keep
+        # the port occupied until the gateway has returned the bind error.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+            occupied.bind((LOCAL, 0))
+            occupied.listen(1)
+            listener = {"id": "occupied", "protocol": "http", "bind": LOCAL,
+                        "port": occupied.getsockname()[1]}
+            candidate = dict(self.draft, listeners=[*self.draft["listeners"], listener])
+            rejected = self.admin.call("/publish", {"baseRevision": 1, "config": candidate,
+                                                     "reason": "Reject replacement"}, expected=(422,))
+            self.assertIn(listener["id"], rejected["error"])
+        self.assertEqual(self.rows(), before)
+        self.assertFalse(first.events or second.events)
+
+        # The failed candidate never became live. Its successor replaces the
+        # old plugin while an already-admitted v1 stream awaits its final event.
+        with self.open_chat() as stream:
+            old = stream.headers["X-Request-Id"]
+            self.assertEqual(len(first.events), 1)
+            self.assertEqual(first.events[0]["requestId"], old)
+            self.assertFalse(second.events)
+            self.publish()
+            current = self.meter_request()
+            self.drained(V2, configured=True, allowed=1, reportAcknowledged=1, reportRetries=0)
+            self.origin.release.set()
+            self.assertIn(b"data: [DONE]", stream.read())
+
+        # The retired peer dropped the first ack and is now holding the
+        # second attempt. Re-add its ID before the successful ack.
+        self.assertTrue(first.paused.wait(TIMEOUT))
+        for configured in (False, True):
+            if configured:
+                self.meter["id"] = V1
+                self.publish()
+            row = self.rows()[V1]
+            self.assertEqual(row["configured"], configured)
+            self.assertEqual((row["reportPending"], row["reportRetries"], row["reportAcknowledged"]),
+                             (1, 1, 0))
+            self.assertEqual((row["inFlight"], row["allowed"]), (0, 1))
+        first.resume.set()
+        self.drained(V1, configured=True, reportAcknowledged=1, reportRetries=1, lastReport="acknowledged")
+        restored = self.meter_request()
+        self.drained(V1, configured=True, allowed=2, reportAcknowledged=2, reportRetries=1)
+        self.drained(V2, configured=False, allowed=1, reportAcknowledged=1, reportRetries=0)
+        self.assert_exchanges(first, (old, 1, "ai", 200, 2), (restored, 3, "meter", 200, 1))
+        self.assert_exchanges(second, (current, 2, "meter", 200, 1))
+        self.assertEqual(len({old, current, restored}), 3)
+        self.assertEqual(first.events[1], first.events[2])
+        self.assertEqual(first.events[1]["usage"], {"inputTokens": 7, "outputTokens": 3})
+        self.assert_settled(3, retries=1)
 
     def test_unacknowledged_report_retries_against_original_peer(self):
         self.start()

@@ -745,7 +745,8 @@ paths:
       description: |
         任一登录角色或获授权的管理密钥可查。无须参数。只读取当前快照及进程内记录，不扫描套接字或调用插件。
         核对线上引用前另查同版本 GET /admin/v1/metrics 的 ready。未就绪时只返回保留样本，configured 均为 false。
-        最近一次结果无法证明当前可用。单次占用归零后，持有旧快照的请求仍可能开始授权。
+        撤下最后一条策略引用后，旧快照不能再登记该 ID 的授权。已登记的授权与报告继续使用原绑定。
+        最近一次结果无法证明当前可用，占用归零也不能证明结算完成。
         GET /admin/v1/metrics 中的 plugins 和 Prometheus 保留进程合计，不按 ID 展开。
       responses:
         '200':
@@ -2116,7 +2117,7 @@ components:
         inFlight: {type: integer, minimum: 0, maximum: 64, description: 仍在处理的授权}
         allowed: {$ref: '#/components/schemas/UInt', description: 放行次数}
         denied: {$ref: '#/components/schemas/UInt', description: 插件拒绝及方法名或业务凭据本地校验失败次数}
-        unavailable: {$ref: '#/components/schemas/UInt', description: 插件通信或协议失败次数}
+        unavailable: {$ref: '#/components/schemas/UInt', description: 插件通信或协议失败、旧请求使用的插件已撤下等授权不可用次数}
         busy: {$ref: '#/components/schemas/UInt', description: 授权或报告容量不足次数}
         reportCapacity: {type: integer, const: 256}
         reportPending: {type: integer, minimum: 0, maximum: 256, description: 已预留、排队中或投递中的完成事件}
@@ -2159,7 +2160,7 @@ components:
         inFlight: {type: integer, minimum: 0, maximum: 64, description: 当前占用的授权名额}
         allowed: {$ref: '#/components/schemas/UInt', description: 放行次数}
         denied: {$ref: '#/components/schemas/UInt', description: 插件业务拒绝及本机方法名或凭据校验失败次数}
-        unavailable: {$ref: '#/components/schemas/UInt', description: 授权不可用次数，包含 offline}
+        unavailable: {$ref: '#/components/schemas/UInt', description: 授权不可用次数，包含 offline。旧请求使用的插件已撤下时仅更新已有样本}
         busy: {$ref: '#/components/schemas/UInt', description: 授权或报告名额不足次数}
         reportPending: {type: integer, minimum: 0, maximum: 256, description: 预留、排队或投递中的报告名额，含长流和重试等待}
         reportAcknowledged: {$ref: '#/components/schemas/UInt', description: 收到确认的完成事件数}

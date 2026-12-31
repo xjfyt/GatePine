@@ -23,7 +23,7 @@
 > - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
 >
 > **维护提示** — 调整路径、权限、字段、默认值或错误处理时，连同同目录的 OpenAPI 定义和控制台调用方一起核对
-> **最后验证** — 2027-01-01，macOS arm64 通过既有 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误、四层会话、WebSocket、gRPC 及 Prometheus 文本与 JSON 指标。回源 Host 的 5 种选择已在回环网关校验。新增 `affinity`、按 ID 查询插件状态与只读 JSON 聚合按代码和契约静态核对。临时站点查看已在 macOS ARM64 和 Linux x86_64 回环核对角色、换版、撤销及只读字段。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
+> **最后验证** — 2027-01-01，macOS arm64 通过既有 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误、四层会话、WebSocket、gRPC 及 Prometheus 文本与 JSON 指标。回源 Host 的 5 种选择已在回环网关校验。按 ID 查询插件状态、撤下后的授权、`affinity` 与只读 JSON 聚合通过隔离回归。临时站点查看已在 macOS ARM64 和 Linux x86_64 回环核对角色、换版、撤销及只读字段。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
 
 ## 一、确认管理入口
 
@@ -388,7 +388,7 @@ HTTP 记录可读取 `logs[].reason`。四层事件可以省略该字段。排�
 | `idle_timeout`、`stream_error`、`cancelled` | 等待正文空闲超时、流处理出错或取消。客户端可能已收到响应头，结束记录可分别为 `504`、`502`、`499`。AI 非流式响应在完成 JSON 解析前空闲超时可记录 `502 idle_timeout` |
 | `invalid_request`、`invalid_source`、`unmatched` | 请求不符合要求、可信代理来源链无效、没有匹配路由 |
 | `forbidden`、`policy`、`body_limit`、`preflight` | 服务来源拒绝、策略返回、请求体超限、跨域预检响应 |
-| `plugin_denied`、`plugin_unavailable` | 插件拒绝或授权参数无效、插件故障或容量已满。结合 `plugins` 计数判断原因 |
+| `plugin_denied`、`plugin_unavailable` | 插件拒绝或授权参数无效、插件已撤下、故障或容量已满。结合 `plugins` 计数判断原因 |
 | `static`、`redirect`、`ai` | 静态资源、重定向或 AI 路由处理。结合状态码判断是否成功 |
 | `aggregate`、`aggregate_partial` | 聚合完整或部分成功，两者都返回 200 |
 | `aggregate_failed`、`aggregate_busy`、`aggregate_timeout` | 聚合失败、实例名额已满或聚合超时。结合父响应的 `errors` 判断具体来源和分类 |
@@ -475,7 +475,7 @@ AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出�
 |---|---|
 | `inFlight`、`concurrencyLimit` | 同时进行的授权数及上限 64。请求正文传输不占授权名额 |
 | `allowed`、`denied` | 授权通过、拒绝次数。拒绝含业务 Bearer 缺失或格式异常等本地错误 |
-| `busy`、`unavailable` | 前者检查授权并发和报告名额，后者检查插件进程、套接字、超时与协议。两类均导致新授权返回 503 |
+| `busy`、`unavailable` | 前者检查授权并发和报告名额，后者检查换版记录、插件进程、套接字、超时与协议。两类均导致新授权返回 503 |
 | `reportPending`、`reportCapacity` | 已预留、排队中及投递中的报告数与上限 256。长流结束前可能持续占用预留名额 |
 | `reportAcknowledged`、`reportFailed`、`reportRetries` | 已确认、放弃投递的事件数及额外尝试次数。报告未能送达时核对插件侧持久记录，不能从计数推断所有报告均已完成结算 |
 
@@ -502,7 +502,7 @@ AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出�
 | `lastReport` | `acknowledged` 收到确认，`failed` 结束投递仍未确认。单次重试不产生新终态 |
 | `lastAuthorizationAt`、`lastReportAt` | 各自结果的记录时间，RFC 3339 UTC 毫秒。尚无对应结果时该结果与时间同时为 `null`，四个字段始终存在 |
 
-两种最近结果可能来自不同请求。一次放行无法证明插件仍然在线，旧 ID 的占用暂时归零也无法排除持有旧快照的请求稍后进入授权。切换示例见[接口定义](./openapi.yaml)的 `pluginMetrics`，停旧进程前按[插件运维步骤](../04-modules/04-extensions.md)复核旧流和报告。
+两种最近结果可能来自不同请求。一次放行无法证明插件仍然在线。撤下某 ID 的最后一条策略引用后，尚未登记授权的旧请求返回 503，即便随后恢复同一 ID 也不会调用插件。这类请求计入全局 `unavailable`，只更新已存在的 ID 样本。已登记的授权和报告仍使用原绑定。切换示例见[接口定义](./openapi.yaml)的 `pluginMetrics`，停旧进程前按[插件运维步骤](../04-modules/04-extensions.md)复核旧流和报告。
 
 ### 7、读取 HTTP 延迟与会话时长
 

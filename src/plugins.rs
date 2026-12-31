@@ -228,11 +228,9 @@ impl Enabled {
         headers: &mut HeaderMap,
     ) -> Result<Option<Box<Receipt>>, Failure> {
         validate(binding).map_err(|_| Failure::Unavailable)?;
-        let Ok(permit) = self.auth.try_acquire() else {
-            self.observations.busy(&binding.id);
-            return Err(Failure::Busy);
-        };
-        let auth = self.observations.begin(&binding.id, permit);
+        let auth =
+            self.observations
+                .begin(&binding.id, context.revision, self.auth.try_acquire().ok())?;
         let outcome = self.exchange(binding, context, headers, &auth).await;
         auth.complete(outcome.as_ref().err());
         outcome

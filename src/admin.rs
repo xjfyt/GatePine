@@ -274,11 +274,7 @@ async fn metrics(State(rt): Shared, Extension(reader): Extension<hourly::Reader>
     Json(view)
 }
 async fn plugin_metrics(State(rt): Shared) -> Json<crate::plugins::Snapshot> {
-    let snapshot = rt.snapshot();
-    // Failed restore keeps unvalidated configuration for repair. Only a
-    // ready snapshot can supply trusted, bounded plugin IDs to metrics.
-    let active = snapshot.ready.then_some(snapshot.config.as_ref());
-    Json(rt.plugins.observations(snapshot.revision, active))
+    Json(rt.plugins.observations(|| rt.snapshot().revision))
 }
 async fn prometheus(State(rt): Shared) -> Result<impl IntoResponse, Error> {
     // Limit concurrent snapshot construction, including jobs whose clients
