@@ -6,9 +6,10 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 pub(super) struct UserUpdate {
     role: String,
-    #[serde(default)]
-    disabled: bool,
+    disabled: Option<bool>,
     password: Option<String>,
+    #[serde(rename = "oidcSubject")]
+    oidc_subject: Option<String>,
     #[serde(default, rename = "createOnly")]
     create_only: bool,
 }
@@ -29,11 +30,11 @@ fn check_role(role: &str) -> AuthResult<()> {
 
 fn ensure_admin(db: &Connection) -> AuthResult<()> {
     if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE role='admin' AND NOT disabled)",
+        "SELECT EXISTS(SELECT 1 FROM users WHERE role='admin' AND NOT disabled AND password<>'')",
         [],
         |r| r.get::<_, bool>(0),
     )? {
-        return Err(conflict("至少保留一名可用管理员"));
+        return Err(conflict("至少保留一名启用本地密码的管理员"));
     }
     Ok(())
 }
@@ -42,14 +43,23 @@ pub(super) async fn users(State(auth): Shared, headers: HeaderMap) -> Output {
     let key = bearer(&headers)?;
     auth.run(move |db| {
         identify(db, &key, true)?;
-        let mut stmt = db.prepare("SELECT name,role,disabled FROM users ORDER BY name")?;
+        let mut stmt = db.prepare(
+            "SELECT u.name,u.role,u.disabled,u.password<>'',b.issuer,b.subject
+             FROM users u LEFT JOIN oidc_bindings b ON b.owner=u.name ORDER BY u.name",
+        )?;
         let rows = stmt
             .query_map([], |r| {
-                Ok(json!({
+                let mut user = json!({
                     "username": r.get::<_, String>(0)?,
                     "role": r.get::<_, String>(1)?,
                     "disabled": r.get::<_, bool>(2)?,
-                }))
+                    "hasPassword": r.get::<_, bool>(3)?,
+                });
+                if let Some(issuer) = r.get::<_, Option<String>>(4)? {
+                    user["oidcIssuer"] = json!(issuer);
+                    user["oidcSubject"] = json!(r.get::<_, String>(5)?);
+                }
+                Ok(user)
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Json(Value::Array(rows)))
@@ -68,6 +78,7 @@ pub(super) async fn save(
     auth.run(move |db| identify(db, &key, true)).await?;
     login::check_name(&name)?;
     check_role(&user.role)?;
+    let issuer = auth.oidc.as_ref().map(|p| p.issuer.clone());
     let hash = match user.password.filter(|p| !p.is_empty()) {
         Some(password) => Some(auth.encode_new(password).await?),
         None => None,
@@ -79,27 +90,37 @@ pub(super) async fn save(
             "SELECT role,disabled FROM users WHERE name=?1", [&name],
             |r| Ok((r.get(0)?, r.get(1)?))
         ).optional()?;
-        if let Some((role, disabled)) = old {
+        let disabled = user.disabled.unwrap_or_else(|| old.as_ref().is_some_and(|(_, flag)| *flag));
+        if let Some((role, was_disabled)) = old {
             if user.create_only { return Err(conflict("该账号已存在")); }
             tx.execute("UPDATE users SET role=?2, disabled=?3, password=COALESCE(?4,password) WHERE name=?1",
-                params![name,user.role,user.disabled,hash])?;
+                params![name,user.role,disabled,hash])?;
             ensure_admin(&tx)?;
-            if hash.is_some() || role != user.role || disabled != user.disabled {
+            if role != user.role {
+                let change = format!("{name} · {role} → {}", user.role);
+                audit(&tx, &actor.username, "user.role", &change)?;
+            }
+            if disabled != was_disabled {
+                let action = if disabled { "user.disable" } else { "user.enable" };
+                audit(&tx, &actor.username, action, &name)?;
+            }
+            if hash.is_some() || role != user.role || disabled != was_disabled {
                 tx.execute("DELETE FROM credentials WHERE owner=?1", [&name])?;
             }
         } else {
-            if hash.is_none() {
-                return Err(invalid("创建用户时需要设置密码"));
+            if hash.is_none() && user.oidc_subject.as_deref().is_none_or(str::is_empty) {
+                return Err(invalid("创建用户时需要设置密码或绑定 OIDC 主体"));
             }
             tx.execute("INSERT INTO users(name,role,disabled,password) VALUES(?1,?2,?3,?4)",
-                params![name,user.role,user.disabled,hash])?;
+                params![name,user.role,disabled,hash.as_deref().unwrap_or_default()])?;
         }
+        federation::replace(&tx, &actor.username, &name, issuer.as_deref(), user.oidc_subject.as_deref())?;
         let detail = format!("{name} · {} · {}{}", user.role,
-            if user.disabled { "停用" } else { "启用" },
+            if disabled { "停用" } else { "启用" },
             if hash.is_some() { " · 设置密码" } else { "" });
         audit(&tx, &actor.username, "user.save", &detail)?;
         tx.commit()?;
-        Ok(Json(json!({"username":name,"role":user.role,"disabled":user.disabled})))
+        Ok(Json(json!({"username":name,"role":user.role,"disabled":disabled})))
     }).await
 }
 

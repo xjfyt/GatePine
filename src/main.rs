@@ -7,6 +7,7 @@ mod index;
 mod lease;
 mod metrics;
 mod model;
+mod oidc;
 mod policy;
 mod pool;
 mod proxy;
@@ -86,7 +87,7 @@ async fn main() -> Result<()> {
     let rt = Runtime::new(&path, history, args.max_connections)?;
     rt.restore().await?;
     tokio::spawn(pool::run(rt.clone()));
-    tracing::info!(admin=%socket.local_addr()?,revision=rt.snapshot().revision,ready=rt.snapshot().ready,"GatePine 松关");
+    tracing::info!(admin=%socket.local_addr()?,revision=rt.snapshot().revision,ready=rt.snapshot().ready,"GatePine");
     let router = admin::router(rt.clone(), auth);
     let shutdown = rt.clone();
     axum::serve(

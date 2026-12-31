@@ -137,18 +137,26 @@ impl Auth {
     }
 }
 
-fn initialized(db: &Connection) -> AuthResult<bool> {
+pub(super) fn initialized(db: &Connection) -> AuthResult<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get(0))?)
 }
 
 pub(super) async fn status(State(auth): Shared, peer: Peer, headers: HeaderMap) -> Output {
     let ready = auth.run(|db| initialized(db)).await?;
     let remote = !direct_peer(peer, &headers).is_some_and(|ip| ip.is_loopback());
-    Ok(Json(json!({
+    let mut info = json!({
         "initialized": ready,
         "version": env!("CARGO_PKG_VERSION"),
         "requiresBootstrapToken": !ready && (remote || auth.setup_digest.is_some()),
-    })))
+    });
+    if let Some(provider) = auth.oidc.as_ref().filter(|_| ready) {
+        info["oidc"] = json!({
+            "issuer": provider.issuer,
+            "label": provider.label,
+            "loginUrl": "/admin/v1/oidc/login"
+        });
+    }
+    Ok(Json(info))
 }
 
 pub(super) async fn bootstrap(
@@ -194,7 +202,7 @@ pub(super) async fn login(
         .run(move |db| {
             Ok(db
                 .query_row(
-                    "SELECT password FROM users WHERE name=?1 AND NOT disabled",
+                    "SELECT password FROM users WHERE name=?1 AND NOT disabled AND password<>''",
                     [lookup],
                     |r| r.get(0),
                 )

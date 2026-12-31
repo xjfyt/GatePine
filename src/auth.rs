@@ -1,6 +1,7 @@
 //! Local identities, expiring management credentials and their audit history.
 //! No management credential is ever accepted by the data plane.
 mod accounts;
+mod federation;
 mod login;
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,8 @@ use std::{
 use tokio::sync::Semaphore;
 
 pub struct Auth {
+    pub(crate) oidc: Option<crate::oidc::Provider>,
+    oidc_auto_provision: bool,
     db: Arc<Mutex<Connection>>,
     attempts: Mutex<login::Attempts>,
     workers: Arc<Semaphore>,
@@ -106,7 +109,8 @@ pub fn router(auth: Arc<Auth>) -> Router {
         .route("/tokens/{id}", delete(accounts::revoke))
         .layer(DefaultBodyLimit::max(8 * 1024))
         .layer(axum::middleware::map_response(no_store))
-        .with_state(auth)
+        .with_state(auth.clone())
+        .merge(crate::oidc::router(auth))
 }
 
 async fn no_store(mut response: Response) -> Response {
@@ -119,6 +123,9 @@ async fn no_store(mut response: Response) -> Response {
 
 impl Auth {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
+        let oidc = crate::oidc::Provider::from_env()?;
+        let oidc_auto_provision =
+            std::env::var("GATEPINE_OIDC_AUTO_PROVISION").is_ok_and(|value| value == "true");
         let setup_digest = std::env::var("GATEPINE_BOOTSTRAP_TOKEN")
             .ok()
             .filter(|v| !v.is_empty())
@@ -157,7 +164,10 @@ impl Auth {
             );
         ",
         )?;
+        federation::init(&db, oidc.as_ref().map(|provider| provider.issuer.as_str()))?;
         Ok(Self {
+            oidc,
+            oidc_auto_provision,
             db: Arc::new(Mutex::new(db)),
             attempts: Mutex::new(login::Attempts::default()),
             workers: Arc::new(Semaphore::new(2)),
