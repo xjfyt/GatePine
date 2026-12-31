@@ -87,7 +87,7 @@ async fn preview(State(rt): Shared, Json(input): Json<Change>) -> Output {
         .preview(input.base_revision, input.config.clone())
         .await?;
     Ok(Json(
-        json!({"changes":result.changes,"warnings":result.warnings,"config":input.config}),
+        json!({"changes":result.changes,"warnings":result.warnings,"trustedProxyChanges":result.trusted_proxy_changes,"config":input.config}),
     ))
 }
 async fn simulate(Json(input): Json<Value>) -> Output {

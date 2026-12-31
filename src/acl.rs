@@ -1,9 +1,12 @@
-//! Source restrictions are attached to the service, independently of any HTTP
-//! policies. Only the socket peer is considered, never client-supplied headers.
+//! Source restrictions are attached to the service, independently of HTTP
+//! policies. HTTP can resolve an address at a configured proxy boundary.
+//! All other transports use the socket peer directly.
+mod trusted;
 use crate::model::Service;
 use anyhow::{Context, Result, ensure};
 use ipnet::IpNet;
 use std::net::IpAddr;
+pub(crate) use trusted::{TrustedProxies, validate_trusted_proxies};
 
 const MAX_RULES: usize = 256;
 

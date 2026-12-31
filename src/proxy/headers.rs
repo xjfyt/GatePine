@@ -13,7 +13,7 @@ const FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto")
 const FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
 
 // Keep a single formatted address per worker. Always compare the socket IP
-// first, including its address family. No client header is used as a source.
+// first, including its address family. Only use the request's resolved address.
 fn client_ip(peer: IpAddr) -> anyhow::Result<HeaderValue> {
     thread_local! {
         static LAST:std::cell::RefCell<Option<(IpAddr,HeaderValue)>>=const{std::cell::RefCell::new(None)};
@@ -91,7 +91,8 @@ fn strip(headers: &mut HeaderMap, ws: bool, request: bool) {
     }
 }
 
-/// Until a trusted proxy boundary is configured, the socket peer is the only trusted hop.
+/// Rebuild the forwarding fields from the resolved source and the actual
+/// inbound connection. Never pass the original address chain to the service.
 pub(super) fn prepare(
     headers: &mut HeaderMap,
     host: Option<HeaderValue>,

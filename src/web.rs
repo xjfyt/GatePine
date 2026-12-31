@@ -329,7 +329,6 @@ fn proxy_service<'a>(
 async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Response {
     let rt = &conn.rt;
     let l = &conn.listener;
-    let peer = conn.peer;
     let Some(authority) = authority(&req, &conn.host) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -351,6 +350,10 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
         return StatusCode::NOT_FOUND.into_response();
     };
     log.route = route.id.clone();
+    let peer = match snap.index.resolve_peer(&l.id, conn.peer, req.headers()) {
+        Ok(peer) => peer,
+        Err(status) => return status.into_response(),
+    };
     let service = if route.action == "proxy" {
         match proxy_service(&snap.index, cfg, route, peer.ip(), &mut log.service, || {
             rand::thread_rng().gen_range(0..100)

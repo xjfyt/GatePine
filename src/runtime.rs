@@ -67,6 +67,7 @@ struct Prepared {
 pub struct Report {
     pub changes: Vec<String>,
     pub warnings: Vec<String>,
+    pub trusted_proxy_changes: Vec<String>,
 }
 
 fn unchanged(a: &Listener, b: &Listener) -> bool {
@@ -113,7 +114,20 @@ fn diff(old: &Config, new: &Config) -> Report {
     compare!(certificates, "证书");
     compare!(policies, "策略");
     compare!(ai_targets, "AI 部署");
+    let mut trusted_proxy_changes = Vec::new();
     for l in &new.listeners {
+        let previous = old
+            .listeners
+            .iter()
+            .find(|prev| prev.id == l.id)
+            .map_or(&[][..], |prev| prev.trusted_proxies.as_slice());
+        if previous != l.trusted_proxies {
+            trusted_proxy_changes.push(l.id.clone());
+            warnings.push(format!(
+                "监听 {} 的可信代理配置已改变，请核对客户端来源和 IP 访问规则。",
+                l.id
+            ));
+        }
         if !old.listeners.iter().any(|prev| unchanged(prev, l)) {
             warnings.push(format!(
                 "{} 预绑定通过。宿主端口映射及外部可达性需要单独核实。",
@@ -121,7 +135,11 @@ fn diff(old: &Config, new: &Config) -> Report {
             ));
         }
     }
-    Report { changes, warnings }
+    Report {
+        changes,
+        warnings,
+        trusted_proxy_changes,
+    }
 }
 impl Runtime {
     pub fn new(

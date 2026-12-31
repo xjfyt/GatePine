@@ -360,6 +360,7 @@ pub fn validate(config: &Config) -> Result<()> {
     let mut listeners = HashMap::new();
     let mut sockets: Vec<(bool, u16, IpAddr, &str)> = vec![];
     for l in &config.listeners {
+        crate::acl::validate_trusted_proxies(l)?;
         let id = &l.id;
         ensure!(
             matches!(

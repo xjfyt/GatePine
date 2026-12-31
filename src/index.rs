@@ -1,15 +1,20 @@
 //! Index routes and upstreams by position. Compile source address rules once per snapshot.
-use crate::acl::Acl;
+use crate::acl::{Acl, TrustedProxies};
 use crate::model::{Config, Route, Service};
 use crate::routing;
-use axum::http::HeaderMap;
-use std::{borrow::Cow, collections::HashMap, net::IpAddr};
+use axum::http::{HeaderMap, StatusCode};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+};
 
 #[derive(Default)]
 pub struct Index {
     pub policies: crate::policy::Table,
     by_listener: HashMap<String, Domains>,
     services: HashMap<String, (usize, Acl)>,
+    trusted_proxies: HashMap<String, Option<TrustedProxies>>,
 }
 #[derive(Default)]
 struct Domains {
@@ -49,6 +54,15 @@ impl Index {
             policies: crate::policy::Table::new(cfg),
             ..Self::default()
         };
+        for listener in &cfg.listeners {
+            if !listener.trusted_proxies.is_empty() {
+                // Validation precedes publication. Keep an explicit failure
+                // marker even if an unvalidated config reaches this builder.
+                index
+                    .trusted_proxies
+                    .insert(listener.id.clone(), TrustedProxies::compile(listener).ok());
+            }
+        }
         for (idx, svc) in cfg.services.iter().enumerate() {
             // Publication validates every ACL first. If a caller constructs an
             // index without validation, omit invalid services rather than opening them.
@@ -77,6 +91,23 @@ impl Index {
             }
         }
         index
+    }
+    /// Resolve once per request, using the same snapshot as the service ACLs.
+    /// A persistent downstream connection can span changes to the trust list.
+    pub fn resolve_peer(
+        &self,
+        listener: &str,
+        peer: SocketAddr,
+        headers: &HeaderMap,
+    ) -> Result<SocketAddr, StatusCode> {
+        if self.trusted_proxies.is_empty() {
+            return Ok(peer);
+        }
+        match self.trusted_proxies.get(listener) {
+            None => Ok(peer),
+            Some(Some(trust)) => trust.resolve(peer, headers),
+            Some(None) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
     }
     pub fn upstream<'a>(&self, cfg: &'a Config, id: &str) -> Option<(&'a Service, &Acl)> {
         self.services
