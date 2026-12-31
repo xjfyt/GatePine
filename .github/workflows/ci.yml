@@ -60,6 +60,7 @@ jobs:
           python3 scripts/smoke.py --binary target/debug/gatepine --require-tls
           python3 -B scripts/plugin-smoke.py --binary target/debug/gatepine --plugin-dir plugins/target/debug
           GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" python3 -B -m unittest discover -s tests
+          python3 -B -m unittest discover -s scripts/clients
       - name: Exercise streaming protocols during configuration changes
         run: |
           python3.12 -m venv "$RUNNER_TEMP/gatepine-protocols"
@@ -67,6 +68,7 @@ jobs:
           "$py" -m pip install --only-binary=:all: grpcio==1.76.0 websockets==15.0.1
           "$py" scripts/protocols.py --binary target/debug/gatepine --reloads 3
           "$py" scripts/limiter-protocols.py --binary target/debug/gatepine
+          GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" "$py" -B tests/test_grpc_metrics.py
       - name: Exercise the embedded console and single sign-on
         run: |
           npm ci --no-audit --no-fund
@@ -80,3 +82,6 @@ jobs:
           node scripts/oidc-smoke.mjs target/debug/gatepine
           node scripts/compare-console-smoke.mjs target/debug/gatepine
           node scripts/diagnostics-console-smoke.mjs target/debug/gatepine
+          node scripts/session-console-smoke.mjs target/debug/gatepine
+          node scripts/merge-console-smoke.mjs target/debug/gatepine
+          node scripts/audit-console-smoke.mjs target/debug/gatepine
