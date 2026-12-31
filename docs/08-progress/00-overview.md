@@ -1,0 +1,49 @@
+# 工程进度与验收入口
+
+> **对应代码**
+> - `Cargo.toml` — 工程版本和依赖
+> - `scripts/smoke.py` — 单机网关回环验证
+> - `scripts/protocols.py` — 长连接和双向流验证
+> - `scripts/bench.py` — 多站点负载与内存采样
+>
+> **维护提示** — 更新里程碑、可复现验证入口、测试环境或发布状态时核对
+> **最后验证** — 2026-12-31
+
+## 一、首版状态
+
+[工程进度](../../PROGRESS.md)记录实际验证环境、通过项和遗留工作。[实施计划](../09-archive/plans/2026-12-31-first-release.md)保留首版目标。本文给出各项验证的范围和重跑方法。Cargo 工程版本与稳定发行状态分别记录。
+
+| 范围 | 实现或检查入口 | 需要核对的结果 |
+|---|---|---|
+| 配置与发布 | `src/runtime.rs`、`src/history.rs` | 预绑定失败保留旧配置，过期版本产生冲突，恢复后重新读取当前版本 |
+| HTTP 与文件 | `src/web.rs`、`src/proxy.rs`、`src/files.rs` | 路径和查询串、资源缺失、前端回退、分段响应、流式刷新 |
+| TCP、UDP 与证书 | `src/stream.rs`、`src/tls.rs` | 半关闭、同号端口双协议、多响应、证书握手和透传 |
+| 身份与策略 | `src/auth.rs`、`src/policy.rs` | 初始化约束、角色限制、吊销、路由引用和策略组合 |
+| 控制台 | `web/src/types.ts`、`web/src/pages/` | 配置表单与 API 一致，试算与实际请求互相印证，错误提示可操作 |
+
+## 二、复现验证
+
+使用独立工作目录，先构建前端和调试二进制。以下命令在仓库根目录运行。前端资源检查使用 Node.js 24，网络验证使用 Python 3.9 或更新版本、OpenSSL 和回环临时端口。
+
+```bash
+npm --prefix web ci
+npm run web:build
+node --test web/src/components/net/resources.test.mjs
+cargo test --locked
+cargo build --locked
+python3 scripts/smoke.py --require-tls
+uv run --script scripts/protocols.py --reloads 100
+```
+
+长连接脚本通过 uv 读取脚本内的 Python 依赖。首次安装需要访问依赖源。业务流量留在本地，检查 WebSocket 子协议、双向 gRPC、尾部状态、取消以及换版前后连接的去向。未执行对应脚本的环境须保留“未验证”状态。
+
+## 三、性能与发行边界
+
+发布构建可运行下列短测。脚本在本机创建 100 个站点、1000 条路由与 100 个服务，检查正确性并采样进程常驻内存。具体参数按压测目的调整。更多参数与采样说明见[本地性能回归与长时间观测](../05-maintenance/04-performance.md)。
+
+```bash
+cargo build --locked --release
+python3 scripts/bench.py --duration 10 --cycles 3 --concurrency 8
+```
+
+同机 Python 请求发生器和上游会影响吞吐与尾延迟。与其他代理比较时要固定硬件、资源限额、上游、流量模型和日志策略。正式发布前另行记录两种 Linux 架构的镜像与恢复验证、长连接压力、持续换版和 24 至 72 小时空闲内存变化。

@@ -1,0 +1,44 @@
+# GatePine · 松关
+
+> **对应代码**
+> - `src/main.rs` — 启动、管理监听与数据目录
+> - `web/src/App.vue` — 中文控制台
+> - `compose.yaml` — 单机部署入口
+>
+> **维护提示** — 部署入口、依赖、支持范围和验证状态变化时同步更新
+> **最后验证** — 2026-12-31
+
+## 一、能用它做什么
+
+GatePine 是面向自托管网站、API 和内网端口的 Rust 网关。一个进程内运行代理、中文控制台和管理 API，本地 SQLite 保存账号与配置。无需 Kubernetes、外部数据库或单独的仪表盘。
+
+- 同一域名下挂载静态前端、保留真实资源错误，按路径、方法、请求头及查询条件向后端分流。
+- 代理 HTTP/1.1、HTTP/2、HTTPS、WebSocket、SSE、gRPC、TCP、UDP 和基于 SNI 的 TLS 透传。
+- 按权重与主备调度，查看服务状态、流量、尾延迟、访问记录和证书到期信息。
+- 用预览检查配置依赖和端口，通过草案发布、历史回滚、角色、管理令牌与审计控制变更。
+
+当前版本处于首版验证阶段。实测记录及已知边界见[工程进度](./PROGRESS.md)。采用 [MIT 许可](./LICENSE)。
+
+## 二、在本机运行
+
+在 macOS 或 Linux 上准备 Rust 1.97.1、Node.js 24 和原生构建工具。从仓库根目录运行以下命令。构建后的 Rust 程序已内嵌管理页面。
+
+```sh
+npm --prefix web ci
+npm run web:build
+cargo run --locked --release
+```
+
+打开 [127.0.0.1:9080](http://127.0.0.1:9080/)，创建自己的管理员账号。没有默认密码。首次启动业务监听器为空。镜像构建和首次初始化令牌见[单机 Docker 部署](./docs/06-build/01-docker.md)。
+
+## 三、继续使用和开发
+
+从一次混合站点发布进入网关管理。按需阅读下表中的专题。
+
+| 目标 | 文档 |
+|---|---|
+| 发布一个站点 | [快速开始](./docs/02-getting-started/01-quick-start.md) · [控制台](./docs/11-hosts/01-console.md) |
+| 对照配置或搬迁 | [配置说明](./docs/03-config/01-configuration.md) · [混合示例](./examples/mixed-site.json) · [迁移](./docs/05-maintenance/02-migration.md) |
+| 自动化管理 | [管理 API](./docs/10-developer-api/01-management-api.md) · [OpenAPI](./docs/10-developer-api/openapi.yaml) |
+| 查运行与故障恢复 | [运维手册](./docs/05-maintenance/01-operations.md) · [证书轮换](./docs/05-maintenance/03-certificates.md) |
+| 参与开发 | [文档中心](./docs/README.md) · [架构](./docs/01-overview/01-architecture.md) · [协作规范](./AGENTS.md) · [回归测试](./docs/08-progress/00-overview.md) |
