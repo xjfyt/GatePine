@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { ArrowLeft, ArrowUpRight, CalendarClock, FileCheck2, Globe2, Server, ShieldCheck } from 'lucide-vue-next'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { ArrowLeft, ArrowUpRight, CalendarClock, ChevronDown, FileCheck2, Globe2, Server, ShieldCheck } from 'lucide-vue-next'
 import type { Context, Revision } from '../../types'
 import { covers, renewalCommand, type RenewalPlan } from './RenewalCommand'
 import Dialog from './Dialog.vue'
@@ -56,6 +56,12 @@ const email = ref('')
 const tokenFile = ref('/run/secrets/gatepine-token')
 const statusDir = ref('')
 const caFile = ref('')
+const acmeDirectory = ref('')
+const acmeCaFile = ref('')
+const acmeConfigDir = ref('')
+const acmePanel = ref<HTMLDetailsElement>()
+const acmeOpen = ref(false)
+const customAcme = computed(()=>!!(acmeDirectory.value || acmeCaFile.value || acmeConfigDir.value))
 const available = computed(()=>{
   const bound=new Set(active.value?.config.listeners.filter(l=>l.protocol==='https').flatMap(l=>l.certificateIds))
   return materials.value.filter(c=>bound.has(c.id) && c.names?.length)
@@ -78,22 +84,33 @@ watch([selected,cert],()=>{
   port.value=l?.port ?? 443
   sni.value=hosts.value[0] ?? ''
 })
-watch(source,()=>agree.value=false)
+watch([source,acmeDirectory],()=>agree.value=false)
 const plan = computed(()=>renewalCommand({
   id:cert.value, listener:listener.value, names:names.value,
   source:source.value, sni:sni.value, connect:connect.value, port:port.value,
   days:days.value, hours:hours.value, adminPort:adminPort.value,
   directory:source.value==='webroot'?webroot.value:directory.value, tokenFile:tokenFile.value,
   statusDir:statusDir.value,
+  acmeDirectory:acmeDirectory.value, acmeCaFile:acmeCaFile.value, acmeConfigDir:acmeConfigDir.value,
   caFile:caFile.value, agree:agree.value, email:email.value, dnsPlugin:plugin.value, dnsFile:dnsFile.value,
 }))
+const invalidAcme = computed(()=>failure.value ? plan.value.field : undefined)
 function go(page:string) {
   emit('close')
   ctx.navigate(page)
 }
 async function submit() {
   failure.value=''
-  if (plan.value.error) { failure.value=plan.value.error; return }
+  if (plan.value.error) {
+    failure.value=plan.value.error
+    const field=plan.value.field
+    if (field) {
+      if (acmePanel.value) acmePanel.value.open=true
+      await nextTick()
+      acmePanel.value?.querySelector<HTMLInputElement>('input[name="'+field+'"]')?.focus()
+    }
+    return
+  }
   if (!preview.value) { preview.value=true; return }
   try {
     await navigator.clipboard.writeText(plan.value.command)
@@ -125,6 +142,7 @@ watch(plan,()=>{if(!loading.value && active.value) failure.value=''})
           :value="plan.command" @focus="code?.select()"/>
       </label>
       <p class="ops-tip">需要 Python 3.9 及以上版本。请先核对路径、授权与端口，再由进程管理器持续运行。避免重复调度同一证书。监控外部进程日志，并在访问密钥到期前及时更换文件。</p>
+      <p v-if="source!=='pem' && acmeDirectory" class="ops-tip">已选择自定义 ACME 服务。执行前请核对签发地址、信任的 CA 和独立的 Certbot 配置目录。此处仅生成命令，未访问签发服务。</p>
       <p v-if="statusDir" class="ops-tip">运行前请确认报告目录已存在，网关已通过 GATEPINE_RENEWAL_DIR 读取同一目录。任务启动后回到域名证书页面，刷新查看续期记录。</p>
       <button type="button" class="op-btn edit" @click="preview=false;failure=''"><ArrowLeft :size="14"/>返回修改</button>
     </template>
@@ -160,13 +178,42 @@ watch(plan,()=>{if(!loading.value && active.value) failure.value=''})
       </label>
       <template v-else>
         <label v-if="source==='webroot'">Certbot 验证根目录<input v-model.trim="webroot" required/>
-          <span class="ops-tip">需安装 Certbot。公网 80 端口应能访问所有域名的 HTTP-01 挑战路径。</span>
+          <span class="ops-tip">需安装 Certbot。签发方须能访问所有域名的 HTTP-01 挑战路径，公有 CA 需开放公网 80 端口。</span>
         </label>
         <div v-else class="ops-grid">
           <label>已安装的 Certbot 插件<input v-model.trim="plugin" required/></label>
           <label>DNS 凭据文件路径<input v-model.trim="dnsFile" required/></label>
         </div>
         <label>Certbot 通知邮箱<input v-model.trim="email" type="email" required placeholder="admin@example.com"/></label>
+        <details ref="acmePanel" class="acme" :open="acmeOpen" @toggle="acmeOpen=!!acmePanel?.open">
+          <summary>
+            <Server :size="15" aria-hidden="true"/>自定义 ACME 服务
+            <span :class="{configured:customAcme}">{{ invalidAcme ? '请核对' : customAcme ? '已填写' : '可选' }}</span>
+            <ChevronDown :size="15" aria-hidden="true"/>
+          </summary>
+          <div class="acme-fields">
+            <label>ACME 目录 URL
+              <input v-model="acmeDirectory" name="acmeDirectory" inputmode="url" spellcheck="false" autocapitalize="off"
+                aria-label="ACME 目录 URL" aria-describedby="acme-directory-help" :aria-invalid="invalidAcme==='acmeDirectory'"
+                placeholder="https://acme.example.org:8443/directory"/>
+              <span id="acme-directory-help" class="ops-tip">仅填可信的 HTTPS 目录地址，不含凭据。三项均留空时沿用 Certbot 默认设置。</span>
+            </label>
+            <div class="ops-grid">
+              <label>ACME CA 文件路径
+                <input v-model="acmeCaFile" name="acmeCaFile" spellcheck="false" autocapitalize="off"
+                  aria-label="ACME CA 文件路径" aria-describedby="acme-ca-help" :aria-invalid="invalidAcme==='acmeCaFile'"
+                  placeholder="/etc/gatepine/acme-root.pem"/>
+                <span id="acme-ca-help" class="ops-tip">可选，仅供 Certbot 验证签发服务。网关握手使用下方的入口 CA。</span>
+              </label>
+              <label>Certbot 配置目录
+                <input v-model="acmeConfigDir" name="acmeConfigDir" spellcheck="false" autocapitalize="off"
+                  aria-label="Certbot 配置目录" aria-describedby="acme-config-help" :aria-required="!!acmeDirectory"
+                  :aria-invalid="invalidAcme==='acmeConfigDir'" placeholder="/var/lib/gatepine-renew/internal/config"/>
+                <span id="acme-config-help" class="ops-tip">自定义签发时必填。每个 CA 使用独立目录，请避开默认的 /etc/letsencrypt。</span>
+              </label>
+            </div>
+          </div>
+        </details>
         <label class="op-check"><input v-model="agree" type="checkbox" required/>我有权为以上全部域名签发证书，已阅读并接受 CA 服务条款。</label>
       </template>
       <details>
@@ -197,10 +244,22 @@ watch(plan,()=>{if(!loading.value && active.value) failure.value=''})
 .hint button { color:var(--blue); font-weight:600 }
 summary { cursor:pointer; font-size:13px; color:var(--blue) }
 details>div { margin-top:12px }
+.acme { min-width:0; border:1px solid var(--subline); border-radius:10px; padding:12px 14px }
+.acme summary { display:flex; align-items:center; gap:7px; list-style:none; font-weight:550 }
+.acme summary::-webkit-details-marker { display:none }
+.acme summary:focus-visible { outline:2px solid var(--blue); outline-offset:4px; border-radius:4px }
+.acme summary span { margin-left:auto; font-size:12px; font-weight:450; color:var(--muted) }
+.acme summary .configured { color:var(--blue) }
+.acme[open] summary svg:last-child { transform:rotate(180deg) }
+.acme-fields { display:grid; grid-template-columns:minmax(0,1fr); gap:12px }
+.acme-fields label { align-content:start; min-width:0 }
+.acme-fields input[aria-invalid=true] { border-color:var(--danger) }
 .command { width:100%; resize:vertical; padding:14px; border:1px solid #d4e1ff; background:#f5f8ff; color:var(--navy); font:12px/1.6 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere }
 .edit { justify-self:start }
 @media(max-width:560px){
   .methods button { font-size:12px }
+  .acme { padding:12px }
+  .acme-fields input { font-size:16px; min-height:42px }
   .methods svg { display:none }
 }
 </style>

@@ -3,6 +3,7 @@ export interface RenewalPlan {
   source:'pem'|'dns'|'webroot'; directory:string; email:string; agree:boolean
   dnsPlugin:string; dnsFile:string; tokenFile:string; adminPort:number; caFile:string
   days:number; hours:number; statusDir?:string
+  acmeDirectory?:string; acmeCaFile?:string; acmeConfigDir?:string
 }
 
 function ip(host:string) {
@@ -33,9 +34,39 @@ function path(value:string) {
 }
 const range=(n:number,max:number)=>Number.isInteger(n) && n>=1 && n<=max
 
+// Validate the original spelling. A browser URL parser normalizes dot
+// segments, numeric hosts and whitespace before callers can reject them.
+function validDirectory(value:string) {
+  if (value.length>1024) return false
+  const match=/^https:\/\/(\[[A-Fa-f0-9:.]+\]|[a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?(\/[a-zA-Z0-9._~/-]+)$/.exec(value)
+  if (!match) return false
+  const [,host,port,pathname]=match
+  if (port && !range(Number(port),65535)) return false
+  if (pathname.includes('//') || pathname.split('/').some(p=>p==='.' || p==='..')) return false
+  return host.startsWith('[') ? host.includes(':') && ip(host.slice(1,-1)) : dns(host) || ip(host)
+}
+
+function acmePath(value:string) {
+  return path(value) && value.slice(1).split('/').every(part=>part.trim().length>0)
+}
+
+type AcmeField='acmeDirectory'|'acmeCaFile'|'acmeConfigDir'
+function acmeIssue(p:RenewalPlan):{field:AcmeField;error:string}|undefined {
+  if (p.acmeDirectory && !validDirectory(p.acmeDirectory))
+    return {field:'acmeDirectory',error:'ACME 目录须为完整 HTTPS 地址，含非根路径，不含凭据、查询或片段。'}
+  if (p.acmeCaFile && !p.acmeDirectory)
+    return {field:'acmeDirectory',error:'指定 ACME CA 文件时，请同时填写 ACME 目录 URL。'}
+  if (p.acmeConfigDir && !p.acmeDirectory)
+    return {field:'acmeDirectory',error:'指定独立 Certbot 配置目录时，请同时填写 ACME 目录 URL。'}
+  if (p.acmeDirectory && (!p.acmeConfigDir || !acmePath(p.acmeConfigDir) || p.acmeConfigDir==='/etc/letsencrypt'))
+    return {field:'acmeConfigDir',error:'请填写独立的 Certbot 配置目录，须为非默认目录的绝对路径。'}
+  if (p.acmeCaFile && !acmePath(p.acmeCaFile))
+    return {field:'acmeCaFile',error:'ACME CA 文件须为本机 PEM 文件的绝对路径，不含空段或相对路径段。'}
+}
+
 // Reject malformed fields before interpolation. Only fixed option names can
 // become switches. POSIX single quotes preserve spaces and literal wildcards.
-export function renewalCommand(p:RenewalPlan):{error:string; command:string} {
+export function renewalCommand(p:RenewalPlan):{error:string; command:string; field?:AcmeField} {
   const fail=(error:string)=>({error,command:''})
   if(!/^[a-z0-9][a-z0-9_.-]{0,63}$/i.test(p.id) || !/^[a-z0-9_.-]{1,64}$/i.test(p.listener))
     return fail('所选标识不符合续期工具的命名要求。')
@@ -67,6 +98,13 @@ export function renewalCommand(p:RenewalPlan):{error:string; command:string} {
       add('dns-credentials',p.dnsFile)
     }
     if(!/^[a-zA-Z0-9_+.-]{1,64}@[^@]+$/.test(p.email) || !dns(p.email.split('@')[1])) return fail('请填写 Certbot 通知邮箱。')
+    const issue=acmeIssue(p)
+    if (issue) return {...issue,command:''}
+    if (p.acmeDirectory && p.acmeConfigDir) {
+      add('acme-directory',p.acmeDirectory)
+      if (p.acmeCaFile) add('acme-ca-file',p.acmeCaFile)
+      add('config-dir',p.acmeConfigDir)
+    }
     if(!p.agree) return fail('请确认已获授权并接受 CA 服务条款。')
     for(const name of p.names) add('domain',name)
     add('email',p.email)
