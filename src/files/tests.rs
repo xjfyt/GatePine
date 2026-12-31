@@ -335,3 +335,67 @@ async fn download_streams_from_the_open_file_after_atomic_site_update() {
     let new = site.request("GET", "/download.bin", &[]).await;
     assert_eq!(new.body().as_ref(), b"new content");
 }
+
+#[tokio::test]
+async fn final_static_frame_closes_exactly_without_an_eof_poll() {
+    use http_body::Body as _;
+    use http_body_util::BodyExt;
+
+    let site = Site::new();
+    let path = site.root.path().join("portal/frame.bin");
+    for count in [0, 1, 16384, 16385, 32768, 65537, 128 * 1024] {
+        fs::write(&path, vec![b'a'; count]).unwrap();
+        let req = Request::builder()
+            .uri("/frame.bin")
+            .body(Body::empty())
+            .unwrap();
+        let mut body = serve(site.root.path(), &site.route, req).await.into_body();
+        let mut remaining = count;
+        loop {
+            assert_eq!(body.size_hint().exact(), Some(remaining as u64));
+            assert_eq!(body.is_end_stream(), remaining == 0);
+            if remaining == 0 {
+                break;
+            }
+            let frame = body.frame().await.unwrap().unwrap();
+            let chunk = frame.data_ref().unwrap();
+            assert!(!chunk.is_empty() && chunk.len() <= 32 * 1024);
+            remaining -= chunk.len();
+        }
+        assert!(body.frame().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_short_read_is_an_error_not_a_complete_transfer() {
+    use http_body::Body as _;
+    use http_body_util::BodyExt;
+
+    let site = Site::new();
+    let path = site.root.path().join("portal/short.bin");
+    fs::write(&path, vec![b'a'; 128 * 1024]).unwrap();
+    let req = Request::builder()
+        .uri("/short.bin")
+        .body(Body::empty())
+        .unwrap();
+    let mut body = serve(site.root.path(), &site.route, req).await.into_body();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_len(512)
+        .unwrap();
+    assert_eq!(
+        body.frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .data_ref()
+            .unwrap()
+            .len(),
+        512
+    );
+    assert!(!body.is_end_stream());
+    assert!(body.frame().await.unwrap().is_err());
+    assert!(body.frame().await.is_none());
+}

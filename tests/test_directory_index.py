@@ -1,9 +1,12 @@
 """Verify directory links through an isolated gateway, including stripped mounts."""
 import contextlib
+import http.client
 import http.server
 import os
 from pathlib import Path
+import socket
 import sys
+import time
 import tempfile
 import unittest
 from urllib.parse import urljoin
@@ -30,6 +33,10 @@ class DirectoryIndex(unittest.TestCase):
         for directory, script in [(site, b"home"), (site / "docs", b"guide")]:
             (directory / "index.html").write_bytes(PAGE)
             (directory / "app.js").write_bytes(script)
+        cls.large = bytes(range(256)) * 320
+        (site / "large.bin").write_bytes(cls.large)
+        with (site / "slow.bin").open("wb") as sparse:
+            sparse.truncate(32 * 1024 * 1024)
         origin = running_server(stack, http.server.ThreadingHTTPServer, HttpOrigin)
         ports = fixture_ports()
         cls.port = ports["web"]
@@ -50,6 +57,54 @@ class DirectoryIndex(unittest.TestCase):
             ],
         }
         admin.call("/publish", dict(baseRevision=0, config=config, reason="Static directory checks"))
+        cls.admin = admin
+
+    def test_known_length_http1_ends_on_the_last_data_frame(self):
+        # A fixed-length writer can stop polling immediately after the last
+        # data frame. A fully received file must not then be logged as 499.
+        for path, status, method, headers, data in [
+            ("/", 200, "GET", {}, PAGE),
+            ("/app/large.bin", 200, "GET", {}, self.large),
+            ("/app/large.bin", 206, "GET", {"Range": "bytes=7-23"}, self.large[7:24]),
+            ("/app/large.bin", 206, "GET", {"Range": "bytes=9-69999"}, self.large[9:70000]),
+            ("/app/large.bin", 200, "HEAD", {}, b""),
+        ]:
+            with self.subTest(path=path, method=method, status=status, size=len(data)):
+                before = self.admin.call("/metrics")
+                _, response = fetch(self.port, path, status, method=method, headers=headers)
+                self.assertEqual(response, data)
+                deadline = time.monotonic() + 2
+                while True:
+                    after = self.admin.call("/metrics")
+                    if after["requests"] > before["requests"] or time.monotonic() >= deadline:
+                        break
+                    time.sleep(.01)
+                self.assertEqual(after["requests"], before["requests"] + 1)
+                self.assertEqual(after["logs"][0]["status"], status)
+                self.assertEqual(after["logs"][0]["reason"], "static")
+                self.assertEqual(after["errors"], before["errors"])
+                self.assertEqual(after["bytesOut"] - before["bytesOut"], len(data))
+
+    def test_interrupted_download_is_still_a_cancellation(self):
+        before = self.admin.call("/metrics")
+        with contextlib.closing(http.client.HTTPConnection(LOCAL, self.port, timeout=5)) as client:
+            client.connect()
+            client.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            client.request("GET", "/slow.bin", headers={"Host": HOST})
+            with client.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                total = int(response.headers["Content-Length"])
+                self.assertEqual(len(response.read(512)), 512)
+        deadline = time.monotonic() + 3
+        while True:
+            after = self.admin.call("/metrics")
+            if after["requests"] > before["requests"] or time.monotonic() >= deadline:
+                break
+            time.sleep(.01)
+        self.assertEqual(after["requests"], before["requests"] + 1)
+        self.assertEqual(after["logs"][0]["status"], 499)
+        self.assertEqual(after["logs"][0]["reason"], "cancelled")
+        self.assertLess(after["bytesOut"] - before["bytesOut"], total)
 
     def test_relative_assets_follow_one_same_site_redirect(self):
         query = "?lang=zh&next=%2Fa%3Fb&lang=en"

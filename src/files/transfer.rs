@@ -2,19 +2,91 @@
 //! 13 and 14. Validators and ranges always refer to the selected representation.
 use super::site::Asset;
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     http::{HeaderMap, StatusCode, header::*},
     response::{IntoResponse, Response},
 };
+use futures_util::Stream;
+use http_body::{Frame, SizeHint};
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
-    io::{Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
+    pin::Pin,
+    task::{Context, Poll, ready},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, Take};
 use tokio_util::io::ReaderStream;
+
+// HTTP/1 may stop polling as soon as Content-Length bytes have been
+// handed off. A generic StreamBody cannot signal completion on that frame.
+// Only static representations have this contract: no trailers, fixed range.
+struct FileBody {
+    data: FileData,
+    remaining: u64,
+    _slot: tokio::sync::SemaphorePermit<'static>,
+}
+
+enum FileData {
+    Small(Bytes),
+    Streaming(ReaderStream<Take<tokio::fs::File>>),
+}
+
+impl FileData {
+    fn open(mut file: std::fs::File, count: u64) -> io::Result<Self> {
+        if count <= 16 * 1024 {
+            // Still inside the blocking task that opened and positioned
+            // the file. Avoid another blocking task for small assets.
+            let mut buf = vec![0; count as usize];
+            file.read_exact(&mut buf)?;
+            return Ok(Self::Small(buf.into()));
+        }
+        let file = tokio::fs::File::from_std(file);
+        Ok(Self::Streaming(ReaderStream::with_capacity(
+            file.take(count),
+            32 * 1024,
+        )))
+    }
+}
+
+impl http_body::Body for FileBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
+    }
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if self.remaining == 0 {
+            return Poll::Ready(None);
+        }
+        let read = match &mut self.data {
+            FileData::Small(bytes) => Ok(std::mem::take(bytes)),
+            FileData::Streaming(reader) => ready!(Pin::new(reader).poll_next(cx))
+                .unwrap_or_else(|| Err(io::ErrorKind::UnexpectedEof.into())),
+        };
+        match read {
+            Ok(bytes) => {
+                self.remaining -= bytes.len() as u64;
+                Poll::Ready(Some(Ok(Frame::data(bytes))))
+            }
+            Err(error) => {
+                self.remaining = 0;
+                Poll::Ready(Some(Err(error)))
+            }
+        }
+    }
+}
 
 struct Validators {
     tag: String,
@@ -183,13 +255,12 @@ pub(super) fn respond(
     let body = if head || count == 0 {
         Body::empty()
     } else {
-        use futures_util::{StreamExt, stream};
-        let file = tokio::fs::File::from_std(asset.file);
-        let reader = ReaderStream::with_capacity(file.take(count), 32 * 1024);
-        Body::from_stream(stream::unfold(
-            (reader, slot),
-            |(mut reader, slot)| async move { reader.next().await.map(|chunk| (chunk, (reader, slot))) },
-        ))
+        Body::new(FileBody {
+            data: FileData::open(asset.file, count)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            remaining: count,
+            _slot: slot,
+        })
     };
     response
         .header(CONTENT_TYPE, asset.mime)
