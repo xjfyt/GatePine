@@ -75,6 +75,16 @@ export function deploymentIssue(t:AiTarget, config:Config, original?:string) {
   if (!Object.hasOwn(protocols,t.provider)) return '请选择支持的供应商协议。'
   if (t.task !== undefined && t.task !== '' && !Object.hasOwn(taskLabels,t.task)) return '请选择支持的任务类型。'
   if (t.provider !== 'openai' && t.task && t.task !== 'chat') return '向量和 Responses 仅可用于 OpenAI 兼容协议。'
+  if (t.capabilities != null) {
+    const allowed = capabilityOptions(t)
+    if (!Array.isArray(t.capabilities) || t.capabilities.some(k => !allowed.includes(k))) {
+      return '模型能力与当前协议或任务不兼容。'
+    }
+    if (new Set(t.capabilities).size !== t.capabilities.length) return '模型能力不能重复。'
+    if (t.capabilities.includes('streamUsage') && !t.capabilities.includes('stream')) {
+      return '流式用量需要同时启用流式输出。'
+    }
+  }
   if (!validModel(t.alias) || !validModel(t.model)) return '别名和模型名应为 1–128 位英文、数字或 . _ : / - ，请检查路径分隔符。'
   if (t.provider === 'gemini' && /[/:]/.test(t.model)) return 'Gemini 模型名不能包含 / 或 : ，请直接填写模型 ID。'
   if (!validPath(t.basePath)) return '基础路径应以 / 开头，除根路径外不得以 / 结尾，最多 1,024 字节。'
@@ -92,6 +102,7 @@ export function saveDeployment(config:Config, target:AiTarget, service?:Service)
   target = {...target}
   if (target.task === '') delete target.task
   if (target.tpm === 0) delete target.tpm
+  if (target.capabilities == null) delete target.capabilities
   const previous = config.aiTargets ?? []
   const aiTargets = previous.some(t => t.id === target.id)
     ? previous.map(item => item.id === target.id ? target : item)
@@ -139,6 +150,31 @@ export const taskLabels = {chat:'对话', embeddings:'向量', responses:'Respon
 export type Task = keyof typeof taskLabels
 export const operations = {chat:'chat/completions', embeddings:'embeddings', responses:'responses'} as const
 
+export const capabilityLabels: Record<string,string> = {
+  stream:'流式输出', streamUsage:'流式用量', tools:'工具调用',
+  vision:'图片输入', jsonObject:'JSON 对象', jsonSchema:'JSON Schema',
+}
+const allCapabilities = Object.keys(capabilityLabels)
+export function capabilityOptions(target:Pick<AiTarget,'task'|'provider'>) {
+  if (target.task === 'embeddings') return []
+  if (target.task === 'responses') return ['stream']
+  return allCapabilities.filter(k => !(k === 'jsonObject' && target.provider === 'anthropic'))
+}
+
+// An empty declaration is meaningful. Pruning must never turn it into implicit
+// protocol defaults or silently enable additional features on a provider switch.
+export function pruneCapabilities(target:AiTarget) {
+  const supported = capabilityOptions(target)
+  const current = target.capabilities
+  return current?.filter(k => supported.includes(k) &&
+    (k !== 'streamUsage' || current.includes('stream')))
+}
+
+export function capabilityLabel(target:AiTarget) {
+  if (target.capabilities == null) return '按协议默认行为'
+  return target.capabilities.map(k => capabilityLabels[k]).join(' · ') || '仅基础非流式请求'
+}
+
 // The legacy OpenAI protocol supports embeddings as well as chat. Responses
 // has different semantics and must always be opted into on an individual row.
 export function tasks(t:AiTarget):Task[] {
@@ -165,10 +201,12 @@ export function scheduledAliases(targets:AiTarget[]) {
 
 // Planned shares are conditional on the selected priority and task. Never
 // add requests across tasks, or suggest these are measured traffic ratios.
-export function schedule(members:AiTarget[], task:Task) {
+export function schedule(members:AiTarget[], task:Task, capability = '') {
   const priorities = new Map<number,AiTarget[]>()
   for (const t of members) {
     if (!tasks(t).includes(task)) continue
+    if (capability && (!capabilityOptions({provider:t.provider,task}).includes(capability)
+        || (t.capabilities != null && !t.capabilities.includes(capability)))) continue
     const tier = priorities.get(t.priority) ?? []
     tier.push(t)
     priorities.set(t.priority,tier)

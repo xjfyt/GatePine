@@ -20,6 +20,8 @@ const screenshots = process.env.GATEPINE_SCREENSHOTS
 const errors = []
 const models = []
 let app, browser
+let releaseStream
+const streamGate = new Promise(resolve => { releaseStream = resolve })
 async function listen(server) {
   server.listen(0, host)
   await once(server, 'listening')
@@ -34,8 +36,17 @@ const origin = createServer(async (req, res) => {
     assert.ok(!req.headers['x-api-key'])
     let body = ''
     for await (const chunk of req) body += chunk
-    const { model } = JSON.parse(body)
+    const { model, stream } = JSON.parse(body)
     models.push(model)
+    if (stream) {
+      assert.equal(model, 'demo-chat-v2')
+      res.setHeader('Content-Type', 'text/event-stream')
+      res.write('data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n')
+      await streamGate
+      // Intentionally omit usage. A successful stream with missing usage is
+      // distinct from both an interrupted stream and a reported zero.
+      return res.end('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+    }
     res.setHeader('Content-Type', 'application/json')
     // Exercise one successful invocation and one explicit failover.
     if (model === 'demo-chat-v1' && models.length === 2) {
@@ -133,6 +144,7 @@ try {
   await input('路由标识').fill('demo-ai')
   await input('域名').fill(host)
   await input('路径前缀').fill('/ai')
+  await input('生成请求 ID').check()
   await button('AI 网关', dialog).click()
   await input('策略标识').fill('demo-auth')
   await input('调用密钥环境变量名').fill('GATEPINE_KEY_DEMO')
@@ -151,6 +163,7 @@ try {
   await input('模型别名').fill('chat')
   await input('部署标识').fill('chat-primary')
   await input('上游模型').fill('demo-chat-v1')
+  await input('限定模型能力').check()
   await input('密钥环境变量').fill('GATEPINE_AI_DEMO')
   await dialog.getByText('GATEPINE_AI_DEMO_ORIGIN=http://' + host + ':' + upstream, { exact: true }).waitFor()
   await page.locator('.gp-toast').waitFor({ state: 'hidden' })
@@ -161,11 +174,25 @@ try {
   assert.equal(await input('模型别名').inputValue(), 'chat')
   await input('部署标识').fill('chat-backup')
   await input('上游模型').fill('demo-chat-v2')
+  await input('限定模型能力').check()
+  assert.ok(await input('流式用量').isDisabled())
+  await input('流式输出').check()
+  await input('流式用量').check()
+  await input('流式输出').uncheck()
+  assert.ok(!(await input('流式用量').isChecked()))
+  await input('流式输出').check()
   await input('密钥环境变量').fill('GATEPINE_AI_DEMO')
   await dialog.locator('summary').click()
   await input('优先级').fill('1')
   await button('保存到草案', dialog).click()
   await dialog.waitFor({ state: 'hidden' })
+  const plan = page.getByRole('region', { name: '别名调度' })
+  await button('流式输出', plan).click()
+  await button('检查部署 chat-backup', plan).waitFor()
+  await button('检查部署 chat-primary', plan).waitFor({ state: 'hidden' })
+  await button('工具调用', plan).click()
+  await plan.getByText(/当前别名没有允许/).waitFor()
+  await button('基础请求', plan).click()
   assert.equal((await fetch(data + '/ai/v1/models')).status, 404)
   await button('预览发布').click()
   await page.getByText('预检通过', { exact: true }).waitFor()
@@ -179,6 +206,7 @@ try {
   assert.equal(config.policies[0].apiKeyEnv, 'GATEPINE_KEY_DEMO')
   assert.deepEqual(config.routes.find(r => r.id === 'demo-ai').policyIds, ['demo-auth'])
   assert.deepEqual(config.aiTargets.map(t => [t.id, t.priority]), [['chat-primary', 0], ['chat-backup', 1]])
+  assert.deepEqual(config.aiTargets.map(t => t.capabilities), [[], ['stream']])
   assert.ok(![consumerKey, providerKey].some(key => JSON.stringify(config).includes(key)))
   assert.equal(await (await fetch(data + '/health')).text(), 'ready')
   assert.equal((await fetch(data + '/ai/v1/models')).status, 401)
@@ -202,9 +230,17 @@ try {
     ['chat-primary', 2, 1, 0, 1], ['chat-backup', 1, 0, 0, 1],
   ])
   assert.deepEqual([llm.inputTokens, llm.outputTokens, llm.usageSamples], [128, 40, 2])
+  const decision = ai.recent.find(r => r.events.some(e => e.status === 429))
+  assert.deepEqual(decision.events.map(e => e.status), [429, 200])
 
   await page.reload()
   await page.locator('.ai-summary').getByText('168', { exact: true }).waitFor()
+  await page.locator('.ai-summary').getByText(/覆盖 66.67% · 未知 1/).waitFor()
+  await page.locator('summary').filter({ hasText: '最近调度' }).click()
+  await page.getByLabel('按请求 ID 筛选调度').fill(decision.requestId)
+  const events = page.getByRole('list', { name: '部署选择经过' })
+  await events.getByText(/上游错误 429/).waitFor()
+  await events.getByText('上游响应 200').waitFor()
   const search = page.getByRole('searchbox', { name: '搜索部署' })
   await search.fill('demo-chat-v2')
   assert.equal(await page.locator('.ai-list tbody tr').count(), 1)
@@ -239,9 +275,33 @@ try {
   await viewer.getByText(/输入 64 · 输出 20 · 1 次回报/).waitFor()
   assert.equal(await button('添加同名部署', viewer).count(), 0)
   assert.equal(await button('编辑部署', viewer).count(), 0)
+  await viewer.close()
+  await page.bringToFront()
+  const stream = await fetch(data + '/ai/v1/chat/completions', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + consumerKey },
+    body: JSON.stringify({ model: 'chat', stream: true, messages: [{ role: 'user', content: 'hello' }] }),
+    signal: AbortSignal.timeout(30000),
+  })
+  assert.equal(stream.status, 200)
+  await page.goto(url + '/#overview')
+  await page.reload()
+  const panel = page.getByRole('region', { name: 'LLM 推理统计' })
+  await panel.getByText(/活动流\s*1/).waitFor()
+  assert.equal(await panel.getByText(/首字\s*\d+ 次/).count(), 0)
+  releaseStream()
+  assert.match(await stream.text(), /\[DONE\]/)
+  await page.reload()
+  await panel.getByText(/活动流\s*0/).waitFor()
+  await panel.getByText(/首字\s*1 次/).waitFor()
+  await panel.getByText(/用量未知 1 次/).waitFor()
+  await checkLayout('ai-stream-mobile')
+  await page.goto(url + '/#ai')
+  await button('查看部署').last().click()
+  await dialog.getByText(/成功请求中有 1 次缺少完整用量/).waitFor()
   assert.deepEqual(errors, [])
-  console.log('PASS  AI console, route + consumer policy, two deployments, preview, publish, API coexistence, model list, 429 failover, credential isolation, 168 reported tokens, viewer controls, mobile layout')
+  console.log('PASS  AI console, draft capabilities, dispatch preview, route + policy, API coexistence, 429 failover history, active SSE, first content, missing usage, credential isolation, 168 reported tokens, viewer controls, mobile layout')
 } finally {
+  releaseStream()
   await browser?.close()
   if (app?.pid && app.exitCode === null) {
     const stopped = once(app, 'exit')

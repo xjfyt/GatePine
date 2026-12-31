@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ChevronRight, GitBranch, Timer } from 'lucide-vue-next'
 import type { AiTarget, AiTargetMetrics } from '../../types'
-import { scheduledAliases, schedule, taskLabels, quotaStatus, type Task } from './targets'
+import { capabilityLabels, capabilityOptions, scheduledAliases, schedule, taskLabels, quotaStatus, type Task } from './targets'
 
 const props = defineProps<{
   targets:AiTarget[]
@@ -12,11 +12,14 @@ const props = defineProps<{
 defineEmits<{inspect:[target:AiTarget]}>()
 const aliasId = ref('')
 const task = ref<Task>('chat')
+const capability = ref('')
 const aliases = computed(() => scheduledAliases(props.targets))
 const alias = computed(() => aliases.value.find(a => a.id === aliasId.value) ??
   aliases.value.find(a => a.members.length > 1) ?? aliases.value[0])
 const operation = computed(() => alias.value?.tasks.includes(task.value) ? task.value : alias.value?.tasks[0])
-const tiers = computed(() => !alias.value ? [] : schedule(alias.value.members,operation.value).map(tier => ({
+const options = computed(() => capabilityOptions({task:operation.value,provider:'openai'}))
+watch([() => alias.value?.id,operation],() => capability.value = '')
+const tiers = computed(() => !alias.value ? [] : schedule(alias.value.members,operation.value,capability.value).map(tier => ({
   priority:tier.priority,
   entries:tier.entries.map(entry => ({...entry,info:feedback(entry.target)})),
 })))
@@ -44,7 +47,13 @@ function shareLabel(percent:number) {
           @click="task=kind">{{ taskLabels[kind] }}</button>
       </div>
     </div>
-    <div class="timeline">
+    <div v-if="options.length" class="preview" role="group" aria-label="预览模型能力">
+      <button :aria-pressed="!capability" @click="capability=''">基础请求</button>
+      <button v-for="key in options" :key="key" :aria-pressed="capability===key" @click="capability=key">
+        {{ capabilityLabels[key] }}
+      </button>
+    </div>
+    <div v-if="tiers.length" class="timeline">
       <div v-for="(tier,index) in tiers" :key="tier.priority" class="tier" :class="{reserve:index>0}">
         <h3>{{ index ? '备用' : '首选' }}<span>优先级 {{ tier.priority }}</span></h3>
         <div class="nodes">
@@ -61,7 +70,8 @@ function shareLabel(percent:number) {
         </div>
       </div>
     </div>
-    <p>百分比表示同级的配置权重。实际分流还取决于来源规则、剩余额度和冷却状态。点击部署可查看配额。</p>
+    <div v-else class="empty" role="status">当前别名没有允许「{{ capabilityLabels[capability] }}」的部署。请核对协议、任务和能力声明。</div>
+    <p>按同级权重预览，未声明能力时沿用协议默认行为。实际分流还取决于请求参数、来源规则、配额和冷却状态。</p>
   </section>
 </template>
 
@@ -74,6 +84,11 @@ select { min-width:0;max-width:300px;height:32px;font-size:13px;margin-left:auto
 .tasks { padding:3px;gap:2px;background:#f0f4fa;border-radius:9px }
 .tasks button { white-space:nowrap;padding:4px 11px;border-radius:6px;color:var(--muted);font-size:12px;font-weight:550 }
 .tasks button[aria-pressed=true] { color:var(--blue);background:white;box-shadow:0 1px 4px #1833691a }
+.preview { display:flex;flex-wrap:wrap;gap:6px;margin-top:13px }
+.preview button { border:1px solid var(--line);color:#51617c;font-size:12px;border-radius:7px;padding:4px 9px }
+.preview button:hover { background:var(--hover) }
+.preview button[aria-pressed=true] { border-color:#cedfff;color:#194fb7;background:var(--soft) }
+.empty { padding:15px;margin:12px 0;color:#88511b;background:#fffaee;border-radius:9px;font-size:13px }
 .timeline { margin:12px 0 9px;max-height:242px;overflow:auto;overscroll-behavior:contain }
 .tier { display:grid;align-items:start;grid-template-columns:148px minmax(0,1fr);position:relative;--ink:#2665d7;--bar:#387cff }
 .reserve { --ink:#1e7285;--bar:#22acb2 }
@@ -99,6 +114,7 @@ h3 span,p,.node .state { font-weight:400;color:var(--muted);font-size:12px }
   .heading select { flex:1;max-width:none;min-width:120px }
   .tasks { width:100% }
   .tasks button { flex:1 }
+  .preview button { min-height:32px }
   .tier { display:block }
   .tier:not(:last-child)::before { display:none }
   h3 { height:32px }

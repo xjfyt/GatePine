@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  aliasCount, deploymentIssue, isLocal, keyName, providerOrigin, removeDeployment, routeOrigin,
+  aliasCount, capabilityLabel, deploymentIssue, pruneCapabilities, isLocal, keyName, providerOrigin, removeDeployment, routeOrigin,
   sameBackend, saveDeployment, serviceIssue, summarize, scheduledAliases, schedule, quotaRows, quotaStatus, sameLimits, tasks, taskLabel,
 } from './targets.ts'
 import { presets, serviceFromPreset } from './presets.ts'
@@ -179,4 +179,45 @@ test('quota display distinguishes unknown, expired, unbounded and oversubscribed
   assert.equal(quotaStatus(target,stats),'')
   assert.equal(quotaRows(target,stats)[2].percent,undefined)
   assert.deepEqual(quotaRows(row,stats).map(x => x.percent),[0,10,130])
+})
+
+test('capability policy distinguishes legacy defaults and explicit base-only declarations', () => {
+  const saved = saveDeployment(config,{...target,capabilities:[]})
+  assert.deepEqual(saved.aiTargets[0].capabilities,[])
+  assert.equal(saveDeployment(config,target).aiTargets[0].capabilities,undefined)
+  assert.equal(capabilityLabel(target),'按协议默认行为')
+  assert.equal(capabilityLabel(saved.aiTargets[0]),'仅基础非流式请求')
+  assert.equal(capabilityLabel({...target,capabilities:['stream','tools']}),'流式输出 · 工具调用')
+  assert.equal(saveDeployment(config,{...target,capabilities:null}).aiTargets[0].capabilities,undefined)
+  for (const capabilities of [null,[],['stream','streamUsage'],['vision','jsonObject','tools','jsonSchema']]) {
+    assert.equal(deploymentIssue({...target,capabilities},config),'')
+  }
+  for (const capabilities of ['tools',['tools','tools'],['future'],['streamUsage']]) {
+    assert.ok(deploymentIssue({...target,capabilities},config))
+  }
+  const base = {...target,capabilities:['tools','stream','vision','streamUsage','jsonObject']}
+  assert.deepEqual(pruneCapabilities({...base,task:'responses'}),['stream'])
+  assert.deepEqual(pruneCapabilities({...base,task:'embeddings'}),[])
+  assert.deepEqual(pruneCapabilities({...base,provider:'anthropic'}),['tools','stream','vision','streamUsage'])
+  assert.deepEqual(pruneCapabilities({...base,capabilities:['streamUsage','tools']}),['tools'])
+  assert.equal(pruneCapabilities(target),undefined)
+  assert.ok(deploymentIssue({...base,task:'responses'},config))
+  assert.ok(deploymentIssue({...base,task:'embeddings'},config))
+  assert.ok(deploymentIssue({...base,provider:'anthropic'},config))
+  assert.equal(deploymentIssue({...base,provider:'anthropic',capabilities:['jsonSchema']},config),'')
+})
+
+test('capability preview recomputes shares and drops unsupported protocol combinations', () => {
+  const primary = {...target,weight:2,capabilities:[]}
+  const alternate = {...target,id:'alternate',weight:1,capabilities:['tools']}
+  const third = {...target,id:'legacy',weight:3,provider:'anthropic'}
+  const members = [primary,alternate,third]
+  const preview = capability => schedule(members,'chat',capability).flatMap(tier =>
+    tier.entries.map(entry => [entry.target.id,entry.share]))
+  assert.deepEqual(preview('tools'),[['alternate',25],['legacy',75]])
+  assert.deepEqual(preview('jsonObject'),[])
+  assert.deepEqual(preview('streamUsage'),[['legacy',100]])
+  assert.equal(preview('').length,3)
+  assert.deepEqual(schedule(members,'embeddings','tools'),[])
+  assert.deepEqual(members[0].capabilities,[])
 })

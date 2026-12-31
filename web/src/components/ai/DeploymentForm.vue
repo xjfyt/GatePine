@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ArrowRight, ChevronRight, ExternalLink, LockKeyhole, Settings2 } from 'lucide-vue-next'
 import type { AiTarget, Config } from '../../types'
 import { aiApiPath, checkId } from '../net/resources'
-import { basePaths, deploymentIssue, operations, tasks, isLocal, keyName, protocols, providerOrigin, routeOrigin, saveDeployment, serviceIssue } from './targets'
+import { basePaths, capabilityLabels, capabilityOptions, deploymentIssue, operations, tasks, isLocal, keyName, protocols, providerOrigin, pruneCapabilities, routeOrigin, saveDeployment, serviceIssue } from './targets'
 import { presets, serviceFromPreset } from './presets'
 
 const props = defineProps<{config:Config;initial?:AiTarget;routeId?:string;alias?:string;initialTask?:AiTarget['task']}>()
@@ -40,6 +40,20 @@ const origin = computed(() => service.value && providerOrigin(service.value))
 const needsKey = computed(() => !!service.value && !isLocal(service.value))
 const keepRoute = computed(() => props.initial && props.initial.routeId !== t.value.routeId &&
   !props.config.aiTargets?.some(row => row.routeId === props.initial?.routeId && row.id !== props.initial?.id))
+const capabilities = computed(() => capabilityOptions(t.value))
+let savedCapabilities:string[] = []
+function toggleCapabilities() {
+  const target = t.value
+  if (target.capabilities != null) {
+    savedCapabilities = target.capabilities.slice()
+    delete target.capabilities
+  } else {
+    target.capabilities = pruneCapabilities({...target,capabilities:savedCapabilities})
+  }
+}
+watch([() => t.value.task,() => t.value.provider,() => t.value.capabilities?.includes('stream')],() => {
+  if (t.value.capabilities) t.value.capabilities = pruneCapabilities(t.value)
+})
 
 function switchProvider() {
   t.value.basePath = ''
@@ -144,6 +158,20 @@ function save() {
       </div>
       <small v-if="t.task==='responses'">仅接收无状态文本请求。请确认上游支持 Responses 接口，网关会关闭响应存储。</small>
       <small v-else-if="t.task==='embeddings' || (!t.task && t.provider==='openai')">请确认上游模型支持向量接口。只用于对话时，建议选择「仅对话」。</small>
+      <div v-if="capabilities.length || t.capabilities" class="capabilities">
+        <label><input type="checkbox" :checked="t.capabilities != null" @change="toggleCapabilities">限定模型能力</label>
+        <template v-if="t.capabilities">
+          <div v-if="capabilities.length" class="choices" role="group" aria-label="允许的模型能力">
+            <label v-for="cap in capabilities" :key="cap">
+              <input v-model="t.capabilities" type="checkbox" :value="cap"
+                :disabled="cap === 'streamUsage' && !t.capabilities?.includes('stream')">
+              {{ capabilityLabels[cap] }}
+            </label>
+          </div>
+          <p>未勾选时仅接收基础非流式请求。切换任务或协议会移除不兼容的能力。</p>
+        </template>
+        <p v-else>沿用协议默认行为。启用后，只有符合声明的请求才会选中这个部署。</p>
+      </div>
       <div class="pair">
         <label>基础路径
           <input v-model.trim="t.basePath" aria-label="基础路径" :placeholder="'默认 ' + basePaths[t.provider]" maxlength="1024" spellcheck="false">
@@ -199,5 +227,11 @@ p,small { color:var(--muted);font-size:12px;line-height:1.65;overflow-wrap:anywh
 .pair-hint a { text-decoration:none;gap:4px }
 .pair-hint a:hover { text-decoration:underline }
 .ai-warn { color:#915211 }
+.capabilities { display:grid;gap:6px;padding:12px 14px;border:1px solid var(--line);border-radius:10px }
+.capabilities label { display:flex;align-items:center;gap:7px;cursor:pointer }
+.capabilities input { width:15px;height:15px;margin:0;flex:none }
+.choices { display:grid;grid-template-columns:repeat(auto-fit,minmax(126px,1fr));gap:8px;margin:6px 0 }
+.choices label { font-weight:450;min-height:28px }
+.choices label:has(:disabled) { color:var(--muted);cursor:default }
 @media(max-width:560px) { .pair { grid-template-columns:1fr } }
 </style>

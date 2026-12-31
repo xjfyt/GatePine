@@ -9,6 +9,9 @@ import DispatchMap from '../components/ai/DispatchMap.vue'
 import Welcome from '../components/ai/Welcome.vue'
 import DeploymentForm from '../components/ai/DeploymentForm.vue'
 import DeploymentDetail from '../components/ai/DeploymentDetail.vue'
+import Decisions from '../components/ai/Decisions.vue'
+import { coverage } from '../components/ai/diagnostics'
+import { percent } from '../components/overview/display'
 import { aliasCount, protocols, removeDeployment, sameBackend, summarize, taskLabel, taskLabels, tasks, type Task } from '../components/ai/targets'
 
 const props = defineProps<{ctx:Context;metrics:GatewayMetrics|null;published?:Config}>()
@@ -22,9 +25,10 @@ const emptyRoute = computed(() => {
   return routes.value.find(r => !bound.has(r.id))
 })
 const counters = computed(() => props.metrics?.ai?.targets ?? [])
+const stale = computed(() => props.metrics?.revision != null && props.metrics.revision !== props.ctx.revision)
 const publishedTargets = computed(() => new Map(props.published?.aiTargets?.map(t => [t.id,t])))
 const stats = computed(() => {
-  const live = new Map(counters.value.map(c => [c.id,c]))
+  const live = new Map((stale.value ? [] : counters.value).map(c => [c.id,c]))
   if (props.published && props.ctx.dirty) {
     for (const target of targets.value) {
       if (!sameBackend(target,publishedTargets.value.get(target.id))) live.delete(target.id)
@@ -35,12 +39,14 @@ const stats = computed(() => {
 const format = (n?:number) => n == null ? '—' : n.toLocaleString('zh-CN')
 const summary = computed(() => {
   const total = counters.value.length ? summarize(counters.value) : undefined
+  const usage = coverage(counters.value)
   return [
     {label:'模型别名',icon:Boxes,value:format(aliasCount(targets.value)),hint:targets.value.length + ' 个部署'},
     {label:'上游请求',icon:ArrowRightLeft,value:format(total?.requests),hint:total ? '错误 ' + format(total.errors) : '等待指标'},
     {label:'当前在途',icon:Activity,value:format(total?.active),hint:total ? '累计受限 ' + format(total.limited) : '等待指标'},
     {label:'累计 Token',icon:Coins,value:format(total?.usageSamples ? total.tokens : undefined),
-      hint:total?.usageSamples ? format(total.usageSamples) + ' 次用量回报' : '暂无用量回报'},
+      hint:usage ? '覆盖 ' + percent(usage.known,usage.total) + ' · 未知 ' + format(usage.unknown) :
+        total?.usageSamples ? format(total.usageSamples) + ' 次用量回报' : '暂无用量回报'},
   ]
 })
 
@@ -105,12 +111,14 @@ function save(next:Config) {
           <small>{{ card.hint }}</small>
         </div>
       </div>
-      <div v-if="emptyRoute || ctx.dirty" class="ai-info" :class="{warn:emptyRoute}">
-        <CircleAlert v-if="emptyRoute" :size="16"/><Info v-else :size="16"/>
-        <span v-if="emptyRoute">路由 {{ emptyRoute.id }} 还没有部署。请添加部署，或在发布前移除空路由。</span>
+      <div v-if="stale || emptyRoute || ctx.dirty" class="ai-info" :class="{warn:emptyRoute || stale}">
+        <CircleAlert v-if="stale || emptyRoute" :size="16"/><Info v-else :size="16"/>
+        <span v-if="stale">汇总来自运行版本 v{{ metrics?.revision }}，当前配置基于 v{{ ctx.revision }}。版本一致后再显示各部署指标。</span>
+        <span v-else-if="emptyRoute">路由 {{ emptyRoute.id }} 还没有部署。请添加部署，或在发布前移除空路由。</span>
         <span v-else>列表显示当前草案。请求、在途和用量来自已发布的部署。</span>
       </div>
       <DispatchMap :targets="targets" :stats="stats" :published="publishedTargets" @inspect="open('detail',$event)"/>
+      <Decisions v-if="metrics?.ai?.recent?.length" :rows="metrics.ai.recent"/>
       <section class="ai-list panel">
         <div class="ai-tools">
           <h2>模型部署</h2><span class="spacer"/>

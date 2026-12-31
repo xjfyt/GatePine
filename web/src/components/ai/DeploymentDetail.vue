@@ -3,13 +3,17 @@ import { computed, ref } from 'vue'
 import { Check, Copy } from 'lucide-vue-next'
 import type { AiTarget, AiTargetMetrics, Config } from '../../types'
 import { aiApiPath } from '../net/resources'
-import { protocols, providerOrigin, routeOrigin, basePaths, tasks, taskLabel, operations, quotaRows, sameLimits } from './targets'
+import { protocols, providerOrigin, routeOrigin, basePaths, tasks, taskLabel, operations, quotaRows, sameLimits, capabilityLabel } from './targets'
+import { coverage, refusals } from './diagnostics'
+import { percent } from '../overview/display'
 
 const props = defineProps<{target:AiTarget;config:Config;stats?:AiTargetMetrics;published?:AiTarget}>()
 const service = computed(() => props.config.services.find(s => s.id === props.target.serviceId))
 const route = computed(() => props.config.routes.find(r => r.id === props.target.routeId))
 const rows = computed(() => quotaRows((props.stats && props.published) || props.target,props.stats))
 const quotaEdited = computed(() => props.published && !sameLimits(props.target,props.published))
+const limits = computed(() => refusals(props.stats))
+const usage = computed(() => props.stats && coverage([props.stats]))
 const paths = computed(() => {
   const r = route.value
   if (!r) return []
@@ -43,6 +47,7 @@ const n = (value:number) => value.toLocaleString('zh-CN')
     <p>部署 {{ target.id }} · {{ protocols[target.provider] }} · {{ target.model }}</p>
     <dl>
       <dt>任务类型</dt><dd>{{ taskLabel(target) }}</dd>
+      <dt>模型能力</dt><dd>{{ capabilityLabel(target) }}</dd>
       <dt>上游服务</dt><dd>{{ target.serviceId }} {{ service?.note }}</dd>
       <dt>基础路径</dt><dd>{{ target.basePath || basePaths[target.provider] }}</dd>
       <dt>流量分配</dt><dd>优先级 {{ target.priority }} · 权重 {{ target.weight || 1 }}</dd>
@@ -51,6 +56,14 @@ const n = (value:number) => value.toLocaleString('zh-CN')
         <dt>Token 用量</dt>
         <dd v-if="stats.usageSamples">输入 {{ n(stats.inputTokens) }} · 输出 {{ n(stats.outputTokens) }} · {{ n(stats.usageSamples) }} 次回报</dd>
         <dd v-else>暂无用量回报</dd>
+        <template v-if="usage">
+          <dt>用量覆盖</dt>
+          <dd>{{ percent(usage.known,usage.total) }} · 已结束 {{ n(usage.total) }} · 未知 {{ n(usage.unknown) }}
+            <p v-if="stats.usageMissing">成功请求中有 {{ n(stats.usageMissing) }} 次缺少完整用量。</p>
+            <p v-if="stats.usageLate">有 {{ n(stats.usageLate) }} 次用量在原窗口结束后回报。</p>
+          </dd>
+        </template>
+        <template v-if="stats.cancelled"><dt>调用取消</dt><dd>{{ n(stats.cancelled) }} 次</dd></template>
       </template>
     </dl>
     <section class="quota" aria-label="部署配额">
@@ -70,7 +83,15 @@ const n = (value:number) => value.toLocaleString('zh-CN')
       </div>
       <p v-if="quotaEdited && stats">上方为已发布的限额。草案并发 {{ target.maxConcurrency || 32 }}，每分钟请求 {{ target.rpm ? n(target.rpm) : '不限' }}，Token {{ target.tpm ? n(target.tpm) : '不限' }}。</p>
       <p v-if="stats?.quotaLimited">累计达到分钟限额 {{ n(stats.quotaLimited) }} 次。</p>
+      <p v-if="stats?.windowExcessTokens" class="pause">当前窗口已超出软限 {{ n(stats.windowExcessTokens) }} Token。</p>
       <p>分钟窗口为 60 秒。Token 按已回报的输入与输出合计，可能超过软限。</p>
+    </section>
+    <section v-if="limits.length" aria-label="部署未选中原因">
+      <h3>部署未选中原因</h3>
+      <div class="limits">
+        <span v-for="item in limits" :key="item.label">{{ item.label }} <b>{{ n(item.count) }}</b></span>
+      </div>
+      <p>按部署累计，跳过当前部署后，同一请求仍可能成功切换到其他部署。</p>
     </section>
     <template v-if="route">
       <h3>调用方式</h3>
@@ -110,7 +131,9 @@ h3 { margin:18px 0 7px;padding-top:16px;border-top:1px solid var(--subline);font
 .meter.unset { background:repeating-linear-gradient(-45deg,#dfe8f7 0 3px,#f0f5fb 3px 5px) }
 .meter i { display:block;height:100%;border-radius:inherit;background:#3376f4 }
 .full i { background:#db893a }
-.quota-top .pause,.full b { color:#a45505 }
+.quota .pause,.full b { color:#a45505 }
+.limits { display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 }
+.limits span { padding:5px 9px;background:#fff6e6;color:#89510c;font-size:12px;border-radius:7px }
 @media(max-width:480px) {
   .quota { padding:12px }
   .quota-row { grid-template-columns:76px minmax(0,1fr);gap:5px }
