@@ -1,4 +1,7 @@
-use super::{Metrics, Relaxed, UPPER_US};
+use super::{
+    Distribution, Metrics, Relaxed, UPPER_US,
+    live::{PROTOCOLS, RPC_LABELS, SESSION_UPPER_US},
+};
 use std::fmt::Write;
 
 // Query live resident bytes, not peak RSS (getrusage) or cgroup memory.
@@ -40,12 +43,39 @@ pub(super) fn rss_bytes() -> u64 {
     0
 }
 
+fn histogram<const N: usize>(
+    text: &mut String,
+    name: &str,
+    sample: &Distribution<N>,
+    limits: &[u64],
+    protocol: Option<&str>,
+) {
+    let mut cumulative = 0;
+    for (i, value) in sample.buckets.iter().enumerate() {
+        cumulative += value;
+        let upper = limits
+            .get(i)
+            .map(|us| (*us as f64 / 1_000_000.0).to_string())
+            .unwrap_or_else(|| "+Inf".to_owned());
+        write!(text, "{name}_bucket{{").unwrap();
+        if let Some(protocol) = protocol {
+            write!(text, "protocol=\"{protocol}\",").unwrap();
+        }
+        writeln!(text, "le=\"{upper}\"}} {cumulative}").unwrap();
+    }
+    let labels = protocol
+        .map(|p| format!("{{protocol=\"{p}\"}}"))
+        .unwrap_or_default();
+    writeln!(text, "{name}_sum{labels} {}", sample.sum_ns as f64 / 1e9).unwrap();
+    writeln!(text, "{name}_count{labels} {cumulative}").unwrap();
+}
+
 impl Metrics {
-    /// Prometheus text format 0.0.4. The only variable label is an admitted
-    /// route identifier; the request host, method and path never become labels.
+    /// Prometheus text format 0.0.4. Only admitted route identifiers and
+    /// fixed protocol and gRPC labels are exposed.
     pub fn prometheus(&self) -> String {
         let data = self.collect(false);
-        let mut text = String::with_capacity(2048);
+        let mut text = String::with_capacity(16 * 1024);
         for (metric, kind, number) in [
             ("requests_total", "counter", data.total.requests),
             ("errors_total", "counter", data.total.errors),
@@ -61,19 +91,35 @@ impl Metrics {
             )
             .unwrap();
         }
-        let name = "gatepine_request_duration_seconds";
-        writeln!(text, "# TYPE {name} histogram").unwrap();
-        let mut cumulative = 0;
-        for (i, value) in data.latency.buckets.iter().enumerate() {
-            cumulative += value;
-            let upper = UPPER_US
-                .get(i)
-                .map(|us| (*us as f64 / 1_000_000.0).to_string())
-                .unwrap_or_else(|| "+Inf".to_owned());
-            writeln!(text, "{name}_bucket{{le=\"{upper}\"}} {cumulative}").unwrap();
+        for (name, sample) in [
+            ("gatepine_request_duration_seconds", data.latency.all()),
+            ("gatepine_http_request_duration_seconds", data.latency.http),
+        ] {
+            writeln!(text, "# TYPE {name} histogram").unwrap();
+            histogram(&mut text, name, &sample, &UPPER_US, None);
         }
-        writeln!(text, "{name}_sum {}", data.latency.sum_ns as f64 / 1e9).unwrap();
-        writeln!(text, "{name}_count {cumulative}").unwrap();
+        let name = "gatepine_session_duration_seconds";
+        writeln!(text, "# TYPE {name} histogram").unwrap();
+        for (protocol, sample) in PROTOCOLS.iter().zip(&data.live.sessions) {
+            histogram(&mut text, name, sample, &SESSION_UPPER_US, Some(protocol));
+        }
+        writeln!(text, "# TYPE gatepine_sessions_active gauge").unwrap();
+        for (protocol, active) in PROTOCOLS.iter().zip(&self.active_sessions) {
+            writeln!(
+                text,
+                "gatepine_sessions_active{{protocol=\"{protocol}\"}} {}",
+                active.load(Relaxed)
+            )
+            .unwrap();
+        }
+        writeln!(text, "# TYPE gatepine_grpc_requests_total counter").unwrap();
+        for (status, value) in RPC_LABELS.iter().zip(data.live.rpc) {
+            writeln!(
+                text,
+                "gatepine_grpc_requests_total{{status=\"{status}\"}} {value}"
+            )
+            .unwrap();
+        }
 
         let mut routes = data.routes.entries;
         routes.sort_unstable_by(|a, b| a.0.cmp(&b.0));

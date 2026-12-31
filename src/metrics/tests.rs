@@ -255,12 +255,180 @@ fn minute_percentiles_merge_bucket_counts_across_workers() {
         let slot = &mut shard.minutes[1];
         slot.epoch = 121;
         for _ in 0..samples {
-            slot.latency.observe(Duration::from_millis(ms));
+            slot.latency.http.observe(Duration::from_millis(ms));
         }
     }
     let merged = m.collect(true);
     assert_eq!(series(&merged.minutes, 121)[59]["p95Ms"], 1.0);
     assert_eq!(series(&merged.minutes, 181)[59]["p95Ms"], 0.0);
+}
+
+#[test]
+fn live_bytes_cross_minute_and_ring_boundaries_without_replay() {
+    let m = Metrics::new();
+    let feed = |epoch, bytes_in, bytes_out| {
+        m.worker().account(
+            epoch * MINUTE_US,
+            Traffic {
+                bytes_in,
+                bytes_out,
+                ..Traffic::default()
+            },
+        );
+    };
+    feed(119, 5, 7);
+    feed(120, 3, 0);
+    feed(120, 0, 9);
+    let before = series(&m.collect(true).minutes, 120);
+    for (position, incoming, outgoing) in [(58, 5, 7), (59, 3, 9)] {
+        assert_eq!(before[position]["bytesIn"], incoming);
+        assert_eq!(before[position]["bytesOut"], outgoing);
+        assert_eq!(before[position]["requests"], 0);
+        assert_eq!(before[position]["httpSamples"], 0);
+    }
+    feed(179, 1, 2);
+    let after = series(&m.collect(true).minutes, 179);
+    assert_eq!(after[0]["bytesIn"], 3);
+    assert_eq!(after[59]["bytesIn"], 1);
+    assert_eq!(after[59]["bytesOut"], 2);
+    let trace = Trace {
+        streamed_in: true,
+        streamed_out: true,
+        ..Trace::default()
+    };
+    m.record_target_at(
+        "shell",
+        "TCP",
+        499,
+        Duration::from_secs(3_600),
+        "",
+        9,
+        18,
+        "db",
+        trace,
+    );
+    let view = m.snapshot();
+    assert_eq!(view["requests"], 1);
+    assert_eq!(view["errors"], 1);
+    assert_eq!(view["bytesIn"], 9);
+    assert_eq!(view["bytesOut"], 18);
+    assert_eq!(view["services"][0]["bytesIn"], 9);
+    assert_eq!(view["routes"][0]["bytesOut"], 18);
+    assert_eq!(view["series"][59]["bytesIn"], 0);
+    assert_eq!(view["series"][59]["bytesOut"], 0);
+    assert_eq!(view["http"]["samples"], 0);
+}
+
+#[test]
+fn http_extension_methods_and_limit_events_never_create_session_samples() {
+    let metrics = Metrics::new();
+    for method in ["TLS", "TCP", "UDP"] {
+        metrics.record_target_at(
+            "web",
+            method,
+            200,
+            Duration::from_millis(1),
+            "",
+            0,
+            0,
+            "svc",
+            Trace {
+                http: true,
+                ..Trace::default()
+            },
+        );
+    }
+    metrics.record("<limit>", "CONNECT", 503, Duration::ZERO, "", 0, 0);
+    metrics.record("<udp-drop>", "UDP", 429, Duration::ZERO, "", 0, 0);
+    metrics.record("tcp", "TCP", 200, Duration::from_secs(61), "", 0, 0);
+    let view = metrics.snapshot();
+    assert_eq!(view["requests"], 6);
+    assert_eq!(view["http"]["samples"], 3);
+    assert_eq!(view["http"]["avgMs"], 1.0);
+    assert_eq!(view["http"]["p95Ms"], 1.0);
+    assert_eq!(view["p95Ms"], 61_000.0);
+    assert_eq!(view["apis"].as_array().unwrap().len(), 3);
+    assert_eq!(view["protocols"][0]["requests"], 4);
+    assert!(
+        view["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["completed"] == 0)
+    );
+    let export = metrics.prometheus();
+    assert!(export.contains("gatepine_http_request_duration_seconds_count 3\n"));
+    assert!(export.contains("gatepine_request_duration_seconds_count 6\n"));
+}
+
+#[test]
+fn ws_tunnel_preserves_the_handshake_and_accounts_each_direction_once() {
+    let metrics = Arc::new(Metrics::new());
+    let context = WsContext::new(Arc::clone(&metrics), "stream", "chat");
+    metrics.record_target(
+        "stream",
+        "GET",
+        101,
+        Duration::from_millis(3),
+        "",
+        0,
+        0,
+        "chat",
+    );
+    let session = context.start();
+    session.bytes_in(12);
+    session.bytes_out(34);
+    let live = metrics.snapshot();
+    assert_eq!(live["requests"], 1);
+    assert_eq!(live["bytesIn"], 12);
+    assert_eq!(live["bytesOut"], 34);
+    assert_eq!(live["sessions"][3]["active"], 1);
+    assert_eq!(live["services"][0]["bytesIn"], 0);
+    drop(session);
+    let end = metrics.snapshot();
+    assert_eq!(end["sessions"][3]["active"], 0);
+    assert_eq!(end["sessions"][3]["completed"], 1);
+    assert_eq!(end["bytesIn"], 12);
+    assert_eq!(end["bytesOut"], 34);
+    for group in ["services", "routes", "apis"] {
+        assert_eq!(end[group][0]["bytesIn"], 12);
+        assert_eq!(end[group][0]["bytesOut"], 34);
+        assert_eq!(end[group][0]["requests"], 1);
+    }
+    assert_eq!(end["apis"][0]["p95Ms"], 3.0);
+    assert_eq!(end["logs"].as_array().unwrap().len(), 1);
+    assert_eq!(end["http"]["samples"], 1);
+    assert_eq!(end["http"]["p95Ms"], 3.0);
+    let export = metrics.prometheus();
+    assert!(export.contains("gatepine_session_duration_seconds_count{protocol=\"WebSocket\"} 1\n"));
+    assert!(export.contains("gatepine_sessions_active{protocol=\"WebSocket\"} 0\n"));
+}
+
+#[test]
+fn long_sessions_keep_bounded_percentiles_above_the_http_cutoff() {
+    let metrics = Metrics::new();
+    {
+        let mut guard = metrics.worker();
+        let hist = &mut guard.live.sessions[0];
+        for seconds in [181; 19].into_iter().chain([700_000]) {
+            hist.observe_with(Duration::from_secs(seconds), &live::SESSION_UPPER_US);
+        }
+    }
+    let view = metrics.snapshot();
+    assert_eq!(view["sessions"][0]["completed"], 20);
+    assert_eq!(view["sessions"][0]["p95Ms"], 300_000.0);
+    assert_eq!(view["http"]["samples"], 0);
+    let export = metrics.prometheus();
+    assert!(
+        export.contains(
+            "gatepine_session_duration_seconds_bucket{protocol=\"TCP\",le=\"604800\"} 19\n"
+        )
+    );
+    assert!(
+        export.contains(
+            "gatepine_session_duration_seconds_bucket{protocol=\"TCP\",le=\"+Inf\"} 20\n"
+        )
+    );
 }
 
 #[test]

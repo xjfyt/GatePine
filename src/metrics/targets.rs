@@ -157,11 +157,13 @@ impl Targets {
         route: &str,
         method: &str,
         traffic: Traffic,
-        timing: Timing,
+        timing: Option<Timing>,
     ) -> &'a str {
         let observe = |row: &mut Counters| {
             row.traffic.add(traffic);
-            row.latency.increment(timing);
+            if let Some(timing) = timing {
+                row.latency.increment(timing);
+            }
         };
         let service = if let Some((id, row)) = self.services.recent()
             && id == service
@@ -180,7 +182,7 @@ impl Targets {
         };
         // The caller already reduced invalid routes and synthetic names to
         // markers with a leading '<'. They must never create API rows.
-        if route.starts_with('<') || matches!(method, "" | "TCP" | "TLS" | "UDP") {
+        if route.starts_with('<') || method.is_empty() {
             return service;
         }
         if let Some((key, row)) = self.apis.recent()

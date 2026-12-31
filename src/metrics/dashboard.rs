@@ -55,12 +55,11 @@ impl Breakdown {
 }
 
 impl Histogram {
-    pub(super) fn write(&self, result: &mut Value, count: u64) {
+    pub(super) fn write(&self, result: &mut Value) {
         for (key, rank) in [("p50Ms", 50), ("p90Ms", 90), ("p95Ms", 95), ("p99Ms", 99)] {
             result[key] = self.percentile_ms(rank).into();
         }
-        let mean_ms = self.sum_ns as f64 / count.max(1) as f64 / 1e6;
-        result["avgMs"] = mean_ms.into();
+        result["avgMs"] = self.mean_ms().into();
         result["latencyBuckets"] = Value::Array(
             self.buckets
                 .iter()
