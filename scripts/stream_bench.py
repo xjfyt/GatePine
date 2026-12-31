@@ -10,8 +10,10 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import signal
 import socket
+import ssl
 import statistics
 import subprocess
 import sys
@@ -20,10 +22,10 @@ import time
 
 if __package__:
     from . import bench
-    from .smoke import Admin, HOST, LOCAL, check, fetch, random_password
+    from .smoke import Admin, HOST, LOCAL, check, fetch, make_cert, random_password
 else:
     import bench
-    from smoke import Admin, HOST, LOCAL, check, fetch, random_password
+    from smoke import Admin, HOST, LOCAL, check, fetch, make_cert, random_password
 
 OBSERVED = "passthrough"
 RAW = "raw"
@@ -57,6 +59,7 @@ DONE = b"data: [DONE]\r\n\r\n"
 INPUT, OUTPUT = 11, 7
 ALIAS = "stream-test"
 KEY = "GATEPINE_KEY_STREAM_TEST"
+HTTP1 = "http/1.1"
 
 
 def parse(argv=None):
@@ -71,6 +74,8 @@ def parse(argv=None):
     parser.add_argument("--streams", type=int,
                         help="1..128 per mode (default 32). Explicit chat, responses or raw: 1..512.")
     parser.add_argument("--cycles", type=int, default=1, help="successive rounds per process (1..20)")
+    parser.add_argument("--upstream-tls", action="store_true", default=argparse.SUPPRESS,
+                        help="HTTPS to the loopback origin only. Requires openssl, SNI and HTTP/1.1 ALPN.")
     parser.add_argument("--head-kib", type=int, help="first delta in KiB (default text 248, proxy 60, arguments 1)")
     parser.add_argument("--proxy-head", choices=PROXY_HEADS, default=argparse.SUPPRESS,
                         help="raw or passthrough only. Budget the content after JSON escaping. "
@@ -125,12 +130,14 @@ def scale_plan(streams):
             "openFilesSoftLimit": None if soft == resource.RLIM_INFINITY else soft}
 
 
-def config(port, upstream, mode, streams, swapped=False):
+def config(port, upstream, mode, streams, swapped=False, *, upstream_tls=False):
     route = {"id": "stream", "host": HOST, "listenerId": "http", "pathPrefix": "/"}
     cfg = {"listeners": [{"id": "http", "bind": LOCAL, "port": port, "protocol": "http"}],
            "services": [{"id": "backend", "protocol": "http", "llm": mode == OBSERVED,
                          "endpoints": [{"host": LOCAL, "port": upstream}]}],
            "routes": [route]}
+    if upstream_tls:
+        cfg["services"][0]["protocol"] = "https"
     if mode in PROXIES:
         route.update(action="proxy", serviceId="backend")
     else:
@@ -442,12 +449,69 @@ def driver_memory():
     return values
 
 
+def origin_tls(folder):
+    """Load one ephemeral identity per mode and discard private files before spawning GatePine."""
+    executable = shutil.which("openssl")
+    check(executable, "--upstream-tls requires openssl on PATH")
+    check(ssl.HAS_ALPN and ssl.HAS_SNI, "--upstream-tls requires Python SSL with ALPN and SNI")
+    ca = Path(folder).resolve() / "upstream-ca.pem"
+    try:
+        with tempfile.TemporaryDirectory(dir=folder, prefix="issuer-") as issued:
+            root = Path(issued)
+            # The regular fixture issues a DNS certificate. AI routes forbid
+            # overriding serverName, so sign its CSR for the IP literal only.
+            make_cert(root, executable)
+            extension = root / "ip.cnf"
+            extension.write_text(f"""[ip]
+subjectAltName = IP:{LOCAL}
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+""", encoding="ascii")
+            leaf = root / "ip.crt"
+            subprocess.run([executable, "x509", "-req", "-in", root / "test.csr",
+                            "-CA", root / "root.ca", "-CAkey", root / "ca.key", "-set_serial", "2",
+                            "-days", "2", "-sha256", "-extfile", extension, "-extensions", "ip", "-out", leaf],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
+            server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server.load_cert_chain(leaf, root / "test.key")
+            (root / "root.ca").replace(ca)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("failed to generate temporary upstream TLS certificate") from exc
+
+    def name(sock, sni, _):
+        sock.fixture_sni = sni
+        if sni is not None:
+            return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+
+    server.minimum_version = ssl.TLSVersion.TLSv1_2
+    server.set_alpn_protocols([HTTP1])
+    server.set_servername_callback(name)
+    return server, ca
+
+
+def handshake(writer):
+    peer = writer.get_extra_info("peername")
+    check(peer and peer[0] == LOCAL, "unexpected upstream peer")
+    tls = writer.get_extra_info("ssl_object")
+    check(tls is not None and tls.server_side, "missing upstream TLS")
+    check(getattr(tls, "fixture_sni", None) is None, "unexpected DNS SNI for upstream IP")
+    check(tls.selected_alpn_protocol() == HTTP1, "expected upstream ALPN http/1.1")
+    version = tls.version()
+    check(version in ("TLSv1.2", "TLSv1.3"), "unexpected upstream TLS version")
+    return version
+
+
 @contextlib.contextmanager
-def gateway(binary, folder, port, streams, key, monitor):
+def gateway(binary, folder, port, streams, key, monitor, *, upstream_ca=None):
     # The isolated child must receive the synthetic key even for a baseline
     # binary. Do not forward any of the caller's GatePine environment.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GATEPINE_")}
     env.update({KEY: key, "GATEPINE_AI_MAX_INFLIGHT": str(streams), "RUST_LOG": "error"})
+    if upstream_ca is not None:
+        env["GATEPINE_UPSTREAM_CA"] = str(upstream_ca)
     command = [str(binary), "--data-dir", folder, "--admin", f"{LOCAL}:{port}"]
     proc = subprocess.Popen(command, cwd=folder, env=env, start_new_session=True,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -491,9 +555,11 @@ def gateway(binary, folder, port, streams, key, monitor):
 
 
 class Round:
-    def __init__(self, args, mode, key, proc, session, monitor):
+    def __init__(self, args, mode, key, proc, session, monitor, *, tls=None):
         self.args, self.mode, self.key = args, mode, key
         self.proc, self.session, self.monitor = proc, session, monitor
+        check(getattr(args, "upstream_tls", False) == (tls is not None), "upstream TLS setup mismatch")
+        self.tls = tls
         self.path = "/v1/responses" if mode in RESPONSES else "/v1/chat/completions"
         self.n, self.ticks = args.streams, args.duration * HZ
         self.scaled = self.n > STANDARD_LIMIT
@@ -536,6 +602,7 @@ class Round:
         self.first_bytes, self.terminal_bytes = [], []
         self.snapshots = 0
         self.tasks, self.peers, self.writers = [], {}, set()
+        self.tls_versions = {}
         self.seen = [-1] * self.n
         self.samples = self.peak_rss = 0
         self.peak_fds = None
@@ -547,8 +614,13 @@ class Round:
         self.sample_at = self.start
 
     async def origin(self, reader, writer):
+        if self.tls is not None:
+            version = handshake(writer)
+            self.tls_versions[version] = self.tls_versions.get(version, 0) + 1
         line, fields = await headers(reader)
         check(line == f"POST {self.path} HTTP/1.1".encode(), "unexpected upstream target")
+        if self.tls is not None:
+            check(fields.get(b"host") == f"{LOCAL}:{self.upstream}".encode(), "wrong TLS upstream Host")
         check(b"authorization" not in fields and b"x-api-key" not in fields, "unexpected credential")
         length = int(fields[b"content-length"])
         check(0 < length <= (65536 if self.mode in TOOLS else 4096), "wrong upstream body length")
@@ -575,6 +647,27 @@ class Round:
     def accept(self, reader, writer):
         self.writers.add(writer)
         self.tasks.append(asyncio.create_task(self.origin(reader, writer)))
+
+    async def close_tls(self, *, abort=False):
+        # Abort any accepted streams still open on a failed cycle.
+        # Once clients have validated the full HTTP body or cancelled, a peer
+        # reset during TLS teardown must not be mistaken for a missing event.
+        if abort:
+            for writer in self.writers:
+                writer.transport.abort()
+        pending = asyncio.gather(*(writer.wait_closed() for writer in self.writers),
+                                 return_exceptions=True)
+        try:
+            results = await asyncio.wait_for(pending, 5)
+        except asyncio.TimeoutError as exc:
+            if not abort:
+                raise TimeoutError("upstream TLS shutdown timeout") from exc
+        else:
+            if not abort:
+                for result in results:
+                    if result is not None and not isinstance(result, (ConnectionResetError, BrokenPipeError)):
+                        raise result
+        self.writers.clear()
 
     def first_byte(self):
         self.first_bytes.append((time.monotonic() - self.head_start) * 1000)
@@ -673,7 +766,8 @@ class Round:
             await asyncio.sleep(.02)
 
     async def publish(self):
-        cfg = config(self.port, self.upstream, self.mode, self.n, self.revision != 0)
+        cfg = config(self.port, self.upstream, self.mode, self.n, self.revision != 0,
+                     upstream_tls=self.tls is not None)
         location = "/after" if self.cycle % 2 else "/other"
         if self.revision:
             cfg["routes"][1]["redirect"] = location
@@ -772,7 +866,11 @@ class Round:
             await self.wait(lambda: len(self.peers) == end, "simultaneous upstream requests", deadline)
             if end < self.n:
                 await self.sample("admitting", end)
-        await self.sample("admitted", self.n)
+        snapshot = await self.sample("admitted", self.n)
+        if self.tls is not None:
+            self.pool_keys = snapshot.get("upstreamPools", {}).get("registered", 0)
+            check(self.pool_keys > 0, "no registered HTTPS pool at admission")
+            check(sum(self.tls_versions.values()) == self.n, "wrong upstream TLS handshake count")
         return clients
 
     async def send_waves(self, packet, indexes):
@@ -887,6 +985,10 @@ class Round:
         for writer in self.writers:
             writer.close()
         await self.wait(lambda: all(t.done() for t in clients), "terminal frames")
+        if self.tls is not None:
+            check(len(self.writers) == self.n and sum(self.tls_versions.values()) == self.n,
+                  "unexpected extra upstream TLS connection")
+            await self.close_tls()
         await self.sample("drained", 0)
         end_idle = time.monotonic() + self.args.idle
         while time.monotonic() < end_idle:
@@ -907,6 +1009,9 @@ class Round:
                "shortDeltasPerCompletedStream": self.ticks, "shortDeltaSeconds": round(elapsed, 3),
                "samples": self.samples, "peakSampledRssMiB": self.peak_rss, "peakOpenFds": self.peak_fds,
                "phases": self.phases, "llm": totals, "revision": self.revision}
+        if self.tls is not None:
+            row["upstreamTls"] = {"alpn": HTTP1, "handshakes": sum(self.tls_versions.values()),
+                                  "versions": self.tls_versions, "registeredPoolKeys": self.pool_keys}
         if self.scaled:
             row.update(peakSampledDriverRssMiB=self.peak_driver_rss, peakDriverOpenFds=self.peak_driver_fds)
             if sys.platform.startswith("linux"):
@@ -928,7 +1033,8 @@ class Round:
 
     async def serve(self, rows, version):
         timeout = self.args.duration * 2 + self.args.idle + (120 if self.scaled else 90)
-        async with await asyncio.start_server(self.accept, LOCAL, 0, backlog=max(256, self.n)) as server:
+        options = {"ssl": self.tls, "ssl_handshake_timeout": 10} if self.tls is not None else {}
+        async with await asyncio.start_server(self.accept, LOCAL, 0, backlog=max(256, self.n), **options) as server:
             self.upstream = server.sockets[0].getsockname()[1]
             self.port = unused_port()
             for cycle in range(1, self.args.cycles + 1):
@@ -939,8 +1045,11 @@ class Round:
                 finally:
                     for task in self.tasks:
                         task.cancel()
-                    for writer in self.writers:
-                        writer.close()
+                    if self.tls is not None and self.writers:
+                        await self.close_tls(abort=True)
+                    else:
+                        for writer in self.writers:
+                            writer.close()
                     await asyncio.gather(*self.tasks, return_exceptions=True)
                     self.tasks.clear()
                     self.peers.clear()
@@ -981,9 +1090,11 @@ def cli():
             monitor.cycle = 0
             key = random_password()
             with tempfile.TemporaryDirectory(prefix="gatepine-stream-") as folder:
-                with gateway(binary, folder, unused_port(), args.streams, key, monitor) as child:
+                tls, ca = origin_tls(folder) if getattr(args, "upstream_tls", False) else (None, None)
+                monitor.check()
+                with gateway(binary, folder, unused_port(), args.streams, key, monitor, upstream_ca=ca) as child:
                     proc, session, version = child
-                    work = Round(args, mode, key, proc, session, monitor)
+                    work = Round(args, mode, key, proc, session, monitor, tls=tls)
                     asyncio.run(work.serve(result["runs"], version))
                     result["summaries"].append(summary(result["runs"][-args.cycles:]))
         monitor.check()

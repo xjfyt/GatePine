@@ -5,6 +5,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -166,6 +168,179 @@ class Limits(unittest.TestCase):
                         split = work.head_split
                         self.assertEqual(work.head[split - 6:split + 6], br"\ud83c\udf32")
                 self.assertEqual(*heads)
+
+
+class UpstreamTls(unittest.TestCase):
+    def test_opt_in_changes_only_the_origin_across_publications(self):
+        self.assertNotIn("upstream_tls", vars(bench.parse([])))
+        for mode in (*bench.MODES, bench.RAW, *bench.TOOLS):
+            for swapped in (False, True):
+                plain = bench.config(8081, 8082, mode, 128, swapped)
+                secure = bench.config(8081, 8082, mode, 128, swapped, upstream_tls=True)
+                self.assertEqual(secure["services"][0]["endpoints"], [{"host": bench.LOCAL, "port": 8082}])
+                self.assertEqual(secure["listeners"][0]["protocol"], "http")
+                self.assertNotIn("serverName", secure["services"][0])
+                plain["services"][0]["protocol"] = "https"
+                self.assertEqual(plain, secure)
+        for mode in bench.SCALE_MODES:
+            args = bench.parse(["--mode", mode, "--streams", "512", "--upstream-tls"])
+            self.assertTrue(args.upstream_tls)
+        for mode in ("all", bench.OBSERVED, "tools", *bench.TOOLS):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                bench.parse(["--mode", mode, "--streams", "129", "--upstream-tls"])
+        with self.assertRaisesRegex(AssertionError, "setup mismatch"):
+            bench.Round(args, args.mode, None, None, None, None)
+
+    def test_only_the_gateway_child_receives_the_generated_ca(self):
+        name = "GATEPINE_UPSTREAM_CA"
+        with patch.dict(os.environ, {name: "host-ca", "GATEPINE_KEY_OUTSIDE": "excluded"}):
+            for ca in (None, Path("fixture-ca.pem")):
+                with patch.object(bench.subprocess, "Popen") as start, patch.object(bench, "Admin") as admin:
+                    start.return_value.poll.side_effect = [None, 0]
+                    admin.return_value.call.return_value = {"initialized": False, "version": "test"}
+                    with bench.gateway("gateway", ".", 8001, 8, "fixture", Mock(), upstream_ca=ca):
+                        env = start.call_args.kwargs["env"]
+                        self.assertNotIn("GATEPINE_KEY_OUTSIDE", env)
+                        self.assertEqual(env.get(name), str(ca) if ca else None)
+                        self.assertEqual(os.environ[name], "host-ca")
+
+    def test_missing_openssl_or_failed_issuance_never_starts_plaintext(self):
+        argv = ["stream_bench.py", "--binary", __file__, "--upstream-tls"]
+        for executable, expected in ((None, "requires openssl"), ("openssl", "temporary upstream TLS")):
+            output = io.StringIO()
+            with tempfile.TemporaryDirectory() as root, patch.object(tempfile, "tempdir", root), \
+                    patch.object(bench.shutil, "which", return_value=executable), \
+                    patch.object(bench, "make_cert", side_effect=subprocess.CalledProcessError(1, "private-input")), \
+                    patch.object(sys, "argv", argv), patch.object(bench.signal, "signal"), \
+                    patch.object(bench, "gateway") as start, contextlib.redirect_stdout(output):
+                self.assertEqual(bench.cli(), 1)
+                start.assert_not_called()
+                self.assertFalse(list(Path(root).iterdir()))
+            result = json.loads(output.getvalue())
+            self.assertFalse(result["ok"])
+            self.assertEqual((result["cycle"], result["runs"]), (0, []))
+            self.assertIn(expected, result["error"])
+            self.assertNotIn("private-input", output.getvalue())
+
+    def test_each_handshake_needs_the_expected_peer_sni_and_alpn(self):
+        def verify(peer=bench.LOCAL, server=True, sni=None, alpn=bench.HTTP1, version="TLSv1.3"):
+            obj = Mock(server_side=server, fixture_sni=sni)
+            obj.selected_alpn_protocol.return_value = alpn
+            obj.version.return_value = version
+            fields = {"peername": (peer, 8081), "ssl_object": obj if server is not None else None}
+            return bench.handshake(Mock(get_extra_info=fields.get))
+
+        for version in ("TLSv1.2", "TLSv1.3"):
+            self.assertEqual(verify(version=version), version)
+        for changes in (dict(peer="192.0.2.1"), dict(server=None), dict(server=False), dict(sni=bench.HOST),
+                        dict(sni="other.example.test"), dict(alpn="h2"), dict(alpn=None), dict(version=None)):
+            with self.subTest(changes=changes), self.assertRaises(AssertionError):
+                verify(**changes)
+
+
+class TlsOrigin(unittest.IsolatedAsyncioTestCase):
+    async def test_real_pool_and_one_handshake_per_stream_required_on_each_round(self):
+        args = bench.parse(["--mode", "raw", "--upstream-tls", "--streams", "1", "--cycles", "4"])
+        proc = Mock()
+        proc.poll.return_value = None
+        work = bench.Round(args, "raw", None, proc, None, Mock(), tls=Mock())
+
+        async def client(i):
+            work.peers[i] = (None, None)
+
+        work.client = client
+        for cycle, (count, keys, error) in enumerate([(1, 0, "pool"), (0, 1, "handshake"),
+                                                       (2, 1, "handshake"), (1, 1, None)], 1):
+            work.begin(cycle)
+            self.assertFalse(work.tls_versions)
+            work.tls_versions["TLSv1.3"] = count
+            work.sample = AsyncMock(return_value={"upstreamPools": {"registered": keys}})
+            with self.assertRaisesRegex(AssertionError, error) if error else contextlib.nullcontext():
+                await work.admit()
+            await asyncio.gather(*work.tasks)
+
+    async def test_h1_and_authority_checked_even_after_successful_handshake(self):
+        args = bench.parse(["--mode", "raw", "--upstream-tls"])
+        work = bench.Round(args, "raw", None, None, None, Mock(), tls=Mock())
+        work.begin(1)
+        work.upstream = 8082
+        for version, host, failure in (("HTTP/1.0", bench.LOCAL + ":8082", "target"),
+                                       ("HTTP/1.1", bench.HOST + ":8082", "Host")):
+            reader = asyncio.StreamReader()
+            reader.feed_data(f"POST {work.path} {version}\r\nHost: {host}\r\n\r\n".encode())
+            reader.feed_eof()
+            with patch.object(bench, "handshake", return_value="TLSv1.3"), \
+                    self.assertRaisesRegex(AssertionError, failure):
+                await work.origin(reader, Mock())
+
+    @unittest.skipUnless(shutil.which("openssl") and ssl.HAS_ALPN and ssl.HAS_SNI,
+                         "requires openssl and Python TLS with ALPN and SNI")
+    async def test_real_loopback_certificate_and_h1_without_a_gateway(self):
+        args = bench.parse(["--mode", "raw", "--upstream-tls", "--streams", "1"])
+        with tempfile.TemporaryDirectory() as folder:
+            server, ca = await asyncio.to_thread(bench.origin_tls, folder)
+            self.assertEqual(list(Path(folder).resolve().iterdir()), [ca])
+            self.assertNotIn("PRIVATE KEY", ca.read_text())
+            client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            client.load_verify_locations(cafile=str(ca))
+            client.set_alpn_protocols(["h2", bench.HTTP1])
+            self.assertTrue(client.check_hostname)
+            self.assertEqual(client.verify_mode, ssl.CERT_REQUIRED)
+            work = bench.Round(args, "raw", None, None, None, Mock(), tls=server)
+
+            async def exchange():
+                reader, writer = await asyncio.open_connection(bench.LOCAL, work.upstream, ssl=client,
+                                                               server_hostname=bench.LOCAL)
+                try:
+                    peer = writer.get_extra_info("ssl_object")
+                    self.assertEqual(peer.selected_alpn_protocol(), bench.HTTP1)
+                    self.assertEqual(peer.getpeercert()["subjectAltName"], (("IP Address", bench.LOCAL),))
+                    data = bench.request_body("raw", "0")
+                    writer.write((f"POST {work.path} HTTP/1.1\r\nHost: {bench.LOCAL}:{work.upstream}\r\n"
+                                  f"Content-Length: {len(data)}\r\n\r\n").encode() + data)
+                    await writer.drain()
+                    self.assertEqual((await bench.headers(reader))[0], b"HTTP/1.1 200 OK")
+                    self.assertEqual(work.tls_versions, {peer.version(): 1})
+                    upstream = work.peers[0][1]
+                    upstream.write(b"0\r\n\r\n")
+                    await upstream.drain()
+                    upstream.close()
+                    self.assertEqual(await reader.read(), b"0\r\n\r\n")
+                    await work.close_tls()
+                    self.assertTrue(upstream.is_closing())
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+                return {}
+
+            work.run = exchange
+            rows = []
+            await asyncio.wait_for(work.serve(rows, "unit"), 10)
+            self.assertEqual(rows, [{"version": "unit"}])
+            self.assertFalse(work.writers or work.peers or work.tasks)
+
+    async def test_failed_cycle_aborts_open_tls_streams_and_retains_original_error(self):
+        args = bench.parse(["--mode", "chat", "--upstream-tls"])
+        work = bench.Round(args, "chat", None, None, None, Mock(), tls=Mock())
+        writer = Mock(wait_closed=AsyncMock(side_effect=ConnectionResetError))
+
+        async def fail():
+            work.writers.add(writer)
+            work.tasks.append(asyncio.create_task(asyncio.sleep(60)))
+            raise AssertionError("stop threshold")
+
+        work.run = fail
+        listener = Mock(sockets=[Mock(getsockname=lambda: (bench.LOCAL, 8001))])
+        rows = []
+        with patch.object(asyncio, "start_server", new_callable=AsyncMock) as start:
+            start.return_value.__aenter__.return_value = listener
+            with self.assertRaisesRegex(AssertionError, "stop threshold"):
+                await work.serve(rows, "unit")
+            self.assertIs(start.call_args.kwargs["ssl"], work.tls)
+            self.assertEqual(start.call_args.kwargs["ssl_handshake_timeout"], 10)
+        writer.transport.abort.assert_called_once()
+        writer.wait_closed.assert_awaited_once()
+        self.assertFalse(work.writers or work.peers or work.tasks or rows)
 
 
 class Tools(unittest.TestCase):
@@ -563,8 +738,10 @@ class LocalGateway(unittest.TestCase):
         rc, result, samples = self.run_fixture()
         self.assertEqual(rc, 0, result.get("error"))
         self.assertTrue(result["ok"])
+        self.assertNotIn("upstream_tls", result["parameters"])
         self.assertEqual([row["mode"] for row in result["runs"]], list(bench.MODES))
         for row in result["runs"]:
+            self.assertNotIn("upstreamTls", row)
             self.assertEqual((row["revision"], row["cancelled"], row["completed"]), (2, 1, 7))
             if row["mode"] == "passthrough":
                 self.assertEqual(row["proxyTiming"]["firstByteMs"]["count"], 8)
@@ -578,6 +755,34 @@ class LocalGateway(unittest.TestCase):
                 self.assertEqual(row["phases"][stage]["active"], active)
             if sys.platform.startswith("linux"):
                 self.assertGreater(row["peakOpenFds"], row["phases"]["idle"]["openFds"])
+
+    @unittest.skipUnless(shutil.which("openssl") and ssl.HAS_ALPN and ssl.HAS_SNI,
+                         "requires openssl and Python TLS with ALPN and SNI")
+    def test_upstream_tls_uses_live_gateway_and_preserves_stream_semantics(self):
+        with patch.dict(os.environ, GATEPINE_UPSTREAM_CA="unused-host-path"):
+            for mode in ("all", "raw"):
+                rc, result, _ = self.run_fixture("--mode", mode, "--upstream-tls",
+                                                 "--cycles", "2", "--head-kib", "1")
+                self.assertEqual(rc, 0, result.get("error"))
+                self.assertTrue(result["parameters"]["upstream_tls"])
+                self.assertEqual(len(result["runs"]), len(bench.modes(mode)) * 2)
+                for row in result["runs"]:
+                    transport = row["upstreamTls"]
+                    self.assertEqual(transport["alpn"], "http/1.1")
+                    self.assertEqual(transport["handshakes"], 8)
+                    self.assertEqual(sum(transport["versions"].values()), 8)
+                    self.assertGreater(transport["registeredPoolKeys"], 0)
+                    self.assertEqual((row["completed"], row["slowReaders"], row["cancelled"]), (7, 1, 1))
+                    self.assertEqual(row["revision"], row["cycle"] + 1)
+                    self.assertEqual(row["phases"]["drained"]["active"], 0)
+                    if row["mode"] == "raw":
+                        self.assertIsNone(row["llm"])
+                    else:
+                        self.assertEqual(row["llm"]["usageSamples"], 7 * row["cycle"])
+        rc, result, _ = self.run_fixture("--mode", "raw", "--upstream-tls", "--stop-rss-mib", "1")
+        self.assertEqual(rc, 1)
+        self.assertIn("stop threshold", result["error"])
+        self.assertFalse(result["runs"])
 
     def test_threshold_stops_and_cleans_up_failed_run(self):
         rc, result, samples = self.run_fixture("--mode", "chat", "--stop-rss-mib", "1")
