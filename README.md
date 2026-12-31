@@ -15,11 +15,11 @@ GatePine 是面向自托管网站、API 和内网端口的 Rust 网关。一个�
 - 同一域名下挂载静态前端、保留真实资源错误，按路径、方法、请求头及查询条件向后端分流。
 - 代理 HTTP/1.1、HTTP/2、HTTPS、WebSocket、SSE、gRPC、TCP、UDP 和基于 SNI 的 TLS 透传。
 - 给服务、路由和策略添加中文备注，配置 IP 与 CIDR 黑白名单、跨域、前缀重写与重定向。按权重和主备调度上游。可精确匹配单一接口并按百分比灰度发布，从访问日志核对实际服务与版本。
-- 按服务、接口和路由查看流量与错误。区分 HTTP 耗时、TCP、UDP、TLS 和 WebSocket 会话时长，按传输进度查看长流的分钟流量，从日志核对 gRPC 业务结果。
+- 按服务、接口和路由查看流量与错误。区分 HTTP 耗时、TCP、UDP、TLS 和 WebSocket 会话时长，按传输进度查看长流的分钟流量，可选[跨重启小时合计](./docs/05-maintenance/12-hourly.md)，从日志核对 gRPC 业务结果。
 - 在[服务管理](./docs/11-hosts/05-service.md)配置探活 Host、单次尝试时限和节点排空。可用[离线容器发现](./docs/05-maintenance/06-discovery.md)生成草案，无需给网关挂载 Docker 套接字。
 - 为 HTTP 监听器配置可信前置代理，按服务限制并发和响应体空闲时间。按需生成请求 ID，通过概览区分服务满载、回源超时和上游错误。
-- 在业务策略中按调用方授权，限制请求频率和并发数，支持并行轮换凭据、模型别名白名单和已知 Token 软限。
-- 按需安装[独立 Rust 插件](./docs/10-developer-api/04-plugins.md)，接入自己的认证系统或记录用量。默认不启动插件进程，示例不处理真实款项。
+- 在业务策略中按调用方授权，[批量预览绑定与解绑](./docs/11-hosts/11-bindings.md)，限制请求频率和并发数，支持并行轮换凭据、模型别名白名单和已知 Token 软限。
+- 按需安装[独立 Rust 插件](./docs/10-developer-api/04-plugins.md)，对接自己的认证系统、记录用量或演练[点数预留与结算](./docs/10-developer-api/06-credits.md)。默认不启动插件进程，示例不处理真实款项。
 - 可按路由启用 [AI 网关](./docs/03-config/03-ai-gateway.md)，同一模型别名跨多家供应商分流。内置 OpenAI 兼容、Anthropic 和 Gemini 协议转换，支持聊天、向量和无状态文本 Responses，按任务和[能力](./docs/03-config/04-ai-capabilities.md)选择部署，按并发、请求数和已上报 Token 限制新请求。
 - 用[请求样例](./docs/11-hosts/04-simulation.md)对照线上与草案的选路和策略，遇到并发变更时[逐项合并草案](./docs/11-hosts/09-merge.md)。通过发布历史回滚，用[审计检索](./docs/11-hosts/10-audit.md)核对操作。
 - 在“用户与权限”绑定 OIDC 身份，在“访问密钥”按用途给 MCP、Skill 和自动化客户端授予管理 API 权限。当前提供 HTTP 管理接口，MCP 服务端及 Skill 连接器留待后续接入。

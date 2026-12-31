@@ -59,8 +59,10 @@ jobs:
           cargo build --locked --bin gatepine
           python3 scripts/smoke.py --binary target/debug/gatepine --require-tls
           python3 -B scripts/plugin-smoke.py --binary target/debug/gatepine --plugin-dir plugins/target/debug
+          python3 -B scripts/credits-smoke.py --binary target/debug/gatepine --plugin-dir plugins/target/debug
           GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" python3 -B -m unittest discover -s tests
           python3 -B -m unittest discover -s scripts/clients
+          python3 -B -m unittest discover -s deploy/plugins
       - name: Exercise streaming protocols during configuration changes
         run: |
           python3.12 -m venv "$RUNNER_TEMP/gatepine-protocols"
@@ -85,3 +87,5 @@ jobs:
           node scripts/session-console-smoke.mjs target/debug/gatepine
           node scripts/merge-console-smoke.mjs target/debug/gatepine
           node scripts/audit-console-smoke.mjs target/debug/gatepine
+          node scripts/bindings-console-smoke.mjs target/debug/gatepine
+          node scripts/hourly-console-smoke.mjs target/debug/gatepine

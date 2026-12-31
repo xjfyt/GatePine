@@ -568,7 +568,7 @@ paths:
       description: |
         所有筛选条件取交集。文本去除首尾空白，不可为空或含控制字符，未指定的条件直接省略。
         首次查询按来源记录序号范围，合并时按 UTC 毫秒、来源和序号倒序，同毫秒配置事件在前。
-        翻页和重访须携带相同筛选与页长，并继续使用原管理凭据。新事件在重新查询首页后出现。
+        翻页和重访须携带相同筛选与页长，并继续使用原管理凭据。新事件在重新查询首页后出现。重新登录会更换会话。管理密钥原地轮换且权限未变时新值可续用游标。
         位置在首屏后最多保留 10 分钟，全实例最多 1024 个。过期、被淘汰或历史已裁剪时从首页重新开始。
       parameters:
         - {name: source, in: query, schema: {type: string, enum: [config, identity]}}
@@ -604,12 +604,53 @@ paths:
         顶层耗时统计覆盖全部已记录事件。HTTP 延迟看 http，长连接时长看 sessions，原生 gRPC 业务状态看 grpc。
         顶层和分钟流量按传输进度累计。请求、错误、各对象流量及访问日志在事件完成后入账，WebSocket 隧道关闭时另补流量。
         原生 gRPC 仅在记录状态为 200 且 grpcStatus 为字符串 0 时成功。业务错误可以同时计入 2xx 和 errors。
+        启用小时历史时另有 hourly 状态对象，跨重启的小时序列由独立接口按需读取。
       responses:
         '200':
           description: 内存统计快照
           headers: *headers
           content: {application/json: {schema: {$ref: '#/components/schemas/Metrics'}}}
         '403': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /admin/v1/metrics/hourly:
+    get:
+      operationId: hourlyMetrics
+      security: *sessionOrKey
+      x-access-key-scope: metrics:read
+      summary: 查询全实例按 UTC 自然小时归档的流量和 HTTP 耗时
+      description: |
+        返回最近成功加载或提交的快照。关闭或首次加载尚未成功时 series 为空数组。
+        有快照时按 UTC 整点升序返回，含查询时的当前小时，最多取请求小时数与保留小时数的较小值。
+        降级仍可返回 200，应检查 status 和 updatedAt。重复、未知或非法查询参数返回 422。
+      parameters:
+        - name: hours
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 744, default: 24}
+      responses:
+        '200':
+          description: 维护状态及按小时排列的历史合计，未观测与零流量分开表示
+          headers: *headers
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HourlyMetrics'}
+              example:
+                enabled: true
+                retentionHours: 2
+                status: ready
+                updatedAt: '2027-01-01T03:05:00.078Z'
+                writeFailures: 0
+                droppedMinutes: 0
+                clockSkews: 0
+                series:
+                  - {time: '2027-01-01T02:00:00.000Z', state: missing, observedMinutes: 0, completeMinutes: 0, summary: null}
+                  - time: '2027-01-01T03:00:00.000Z'
+                    state: partial
+                    observedMinutes: 4
+                    completeMinutes: 3
+                    summary: {requests: 0, errors: 0, bytesIn: 0, bytesOut: 0, httpSamples: 0, httpAvgMs: null, httpP95Ms: null, httpP99Ms: null}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
   /admin/v1/metrics/prometheus:
     get:
@@ -1575,6 +1616,71 @@ components:
             properties:
               status: {$ref: '#/components/schemas/GrpcStatus'}
               requests: {type: integer, minimum: 1}
+    HourlyStatus:
+      type: object
+      required: [enabled, retentionHours, status, updatedAt, writeFailures, droppedMinutes, clockSkews]
+      properties:
+        enabled: {type: boolean}
+        retentionHours: {type: integer, minimum: 0, maximum: 744, description: UTC 自然小时，含当前小时}
+        status: {type: string, enum: [disabled, starting, ready, degraded]}
+        updatedAt: {type: [string, 'null'], format: date-time, description: 本进程最后成功加载或提交的 UTC 时间，毫秒精度。尚未成功时为 null}
+        writeFailures: {$ref: '#/components/schemas/UInt', description: 本进程维护失败次数，含加载失败}
+        droppedMinutes: {$ref: '#/components/schemas/UInt', description: 本进程明确放弃的分钟数}
+        clockSkews: {$ref: '#/components/schemas/UInt', description: 本进程检测到的时钟异常次数}
+      allOf:
+        - if: {properties: {enabled: {const: false}}}
+          then: {properties: {retentionHours: {const: 0}, status: {const: disabled}, updatedAt: {type: 'null'}}}
+          else: {properties: {retentionHours: {minimum: 1}, status: {enum: [starting, ready, degraded]}}}
+        - if: {properties: {status: {const: ready}}}
+          then: {properties: {updatedAt: {type: string}}}
+        - if: {properties: {status: {const: starting}}}
+          then: {properties: {updatedAt: {type: 'null'}}}
+    HourlySummary:
+      allOf:
+        - {$ref: '#/components/schemas/Traffic'}
+        - type: object
+          required: [httpSamples, httpAvgMs, httpP95Ms, httpP99Ms]
+          properties:
+            httpSamples: {$ref: '#/components/schemas/UInt', description: 已结束的 HTTP 请求数，不含四层会话}
+            httpAvgMs: {type: [number, 'null'], minimum: 0}
+            httpP95Ms: {type: [number, 'null'], minimum: 0}
+            httpP99Ms: {type: [number, 'null'], minimum: 0}
+          if: {properties: {httpSamples: {const: 0}}}
+          then: {properties: {httpAvgMs: {type: 'null'}, httpP95Ms: {type: 'null'}, httpP99Ms: {type: 'null'}}}
+          else: {properties: {httpAvgMs: {type: number}, httpP95Ms: {type: number}, httpP99Ms: {type: number}}}
+    HourlyPoint:
+      type: object
+      required: [time, state, observedMinutes, completeMinutes, summary]
+      properties:
+        time: {$ref: '#/components/schemas/Time', description: UTC 整点起始时间，含起点、不含下个整点}
+        state: {type: string, enum: [missing, partial, complete]}
+        observedMinutes: {type: integer, minimum: 0, maximum: 60, description: 至少部分观察的分钟数}
+        completeMinutes: {type: integer, minimum: 0, maximum: 60, description: 完整观察的分钟数，不大于 observedMinutes}
+        summary:
+          description: 缺口为 null。观测到的零流量仍返回对象，HTTP 样本为零时耗时均为 null
+          oneOf:
+            - {$ref: '#/components/schemas/HourlySummary'}
+            - {type: 'null'}
+      allOf:
+        - if: {properties: {state: {const: missing}}}
+          then: {properties: {observedMinutes: {const: 0}, completeMinutes: {const: 0}, summary: {type: 'null'}}}
+          else: {properties: {observedMinutes: {minimum: 1}, summary: {type: object}}}
+        - if: {properties: {state: {const: complete}}}
+          then: {properties: {observedMinutes: {const: 60}, completeMinutes: {const: 60}}}
+          else: {properties: {completeMinutes: {maximum: 59}}}
+    HourlyMetrics:
+      allOf:
+        - {$ref: '#/components/schemas/HourlyStatus'}
+        - type: object
+          required: [series]
+          properties:
+            series:
+              type: array
+              maxItems: 744
+              items: {$ref: '#/components/schemas/HourlyPoint'}
+          if: {properties: {updatedAt: {type: 'null'}}}
+          then: {properties: {series: {maxItems: 0}}}
+          else: {properties: {series: {minItems: 1}}}
     Metrics:
       allOf:
         - {$ref: '#/components/schemas/Traffic'}
@@ -1586,6 +1692,11 @@ components:
             ready: {type: boolean}
             revision: {$ref: '#/components/schemas/UInt', description: 读取当前资源时的配置版本，累计计数和日志可以跨版本}
             plugins: {$ref: '#/components/schemas/PluginMetrics'}
+            hourly:
+              description: 仅启用小时历史时出现，历史序列通过 GET /metrics/hourly 读取
+              allOf:
+                - {$ref: '#/components/schemas/HourlyStatus'}
+                - {type: object, properties: {enabled: {const: true}}}
             active: {$ref: '#/components/schemas/UInt', description: 正在处理的 HTTP 请求和四层会话总数}
             startedAt: {type: string, format: date-time, description: 本次进程指标窗口起点}
             uptimeSeconds: {$ref: '#/components/schemas/UInt'}

@@ -22,6 +22,7 @@
 | `GATEPINE_AI_MAX_INFLIGHT` | 所有 AI 部署共享的在途 POST 上限，1 至 1024，默认 32。调整前评估大请求与流式会话的内存峰值，见[模型接入](../03-config/03-ai-gateway.md) |
 | `GATEPINE_POOL_KEYS` | 回源池注册表容量，默认 256，允许 1 至 1024。对照 `upstreamPools.evicted`、回源重连及描述符余量后再调节，重启生效 |
 | `GATEPINE_POOL_IDLE` | 显式设置 1 到 256 时固定每池空闲上限。未设置时每池基础值 32，明文 HTTP/1.1 每池最多再借 32，全实例共享 256 条余量，见[性能回归](./04-performance.md) |
+| `GATEPINE_METRICS_HISTORY_HOURS` | 默认 0 关闭。1 至 744 启用独立的[小时合计](./12-hourly.md)，仅保存全实例统计，重启生效 |
 | `GATEPINE_BOOTSTRAP_TOKEN` | 默认不设，只能本地直接初始化。容器首次启动需临时高强度令牌。完成初始化后移除并重启 |
 | `GATEPINE_UPSTREAM_CA` | 启动时读取的附加 PEM 信任根文件，用于内网 HTTPS 回源。默认 WebPKI 根 |
 | `GATEPINE_KEY_*` | 为单密钥策略和业务调用方提供密钥。配置只引用变量名，变量值需通过运行环境注入。新增或更改变量后重启实例 |

@@ -16,6 +16,7 @@
 > - `src/runtime.rs`、`src/history.rs`、`src/history/operations.rs` — 预览、发布、版本、操作记录与审计
 > - `src/tls.rs`、`src/tls/renewal.rs`、`src/metrics.rs`、`src/metrics/dashboard.rs`、`src/metrics/targets.rs` — 证书、续期回执和统计
 > - `src/metrics/export.rs`、`src/metrics/live.rs`、`src/stream.rs`、`src/proxy.rs`、`src/web/grpc.rs` — 监控导出、会话与 RPC 终态
+> - `src/metrics/hourly.rs`、`src/metrics/hourly/store.rs` — 小时合计、覆盖范围和持久化状态
 > - `src/llm.rs`、`src/llm/usage.rs` — 推理服务的响应与用量统计
 > - `src/ai.rs`、`src/ai/validation.rs`、`src/ai/capabilities.rs`、`src/ai/stats.rs`、`src/ai/stats/decisions.rs` — AI 部署校验、选择与计数
 > - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
@@ -89,7 +90,7 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 
 | 权限 | 最低角色 | 允许的管理操作 |
 |---|---|---|
-| `metrics:read` | `viewer` | `GET /metrics`、`GET /metrics/prometheus` |
+| `metrics:read` | `viewer` | `GET /metrics`、`GET /metrics/hourly`、`GET /metrics/prometheus` |
 | `config:read` | `viewer` | `GET /config`、`GET /revisions`、`GET /revisions/{revision}`、`POST /preview`、`POST /simulate`、`POST /simulate/compare`、`GET /certificates` |
 | `audit:read` | `viewer` | `GET /audit`、`GET /audit/page` |
 | `config:write` | `operator` | `POST /publish`、`POST /rollback`、`GET /operations/{operationId}`。可单独授予。发布和回滚成功时返回完整配置，操作查询仅返回状态与版本信息 |
@@ -282,6 +283,7 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 | `POST /certificates/import` | 提交 `id`、`certPem` 和 `keyPem`。证书链上限 1 MiB，私钥上限 64 KiB。保存返回的 `id`、`certFile` 和 `keyFile`，将该对象写入 `config.certificates`，由 HTTPS 监听器引用，再预览发布 |
 | `GET /certificates` | 只列当前配置引用的证书，每行 `revision` 为读取配置的版本。证书读取失败时返回 `status=unavailable` 和空 `expiresAt`。轮换步骤见[证书轮换](../05-maintenance/03-certificates.md) |
 | `GET /metrics` | 返回进程计数、最近 60 个分钟桶、路由统计、最多 100 条近期日志和上游状态。`revision` 是读取资源信息时的配置版本，累计数据可跨版本。`rssBytes` 是进程常驻内存，读取失败或不支持的平台返回 0 |
+| `GET /metrics/hourly` | 读取可选的跨重启全实例合计。默认最近 24 个 UTC 小时，详见[小时统计](../05-maintenance/12-hourly.md) |
 | `GET /metrics/prometheus` | 使用管理凭据拉取 Prometheus 0.0.4 文本，可为采集器签发仅含 `metrics:read` 的 `viewer` 访问密钥 |
 | `GET /audit` | 合并配置事件和最近 200 条身份事件，按时间倒序返回最多 300 条。`user.role`、`user.disable`、`user.enable` 分别记录角色变更、停用和启用。变更原因会进入审计，避免填写密钥 |
 | `GET /audit/page` | 按筛选条件跨两库查询，返回本页和翻页位置，适用于超过 300 条的检索 |
@@ -299,7 +301,7 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 | `from`、`until` | RFC 3339 时间，带时区，最多三位秒小数。含起点、不含终点，同时提供时起点须更早 |
 | `limit`、`cursor` | 每页 1 至 100 条，默认 50。首次不带游标，重访使用响应的 `cursor`，下一页使用 `nextCursor`，末页为 `null` |
 
-条件取交集，未选参数省略，拒绝重复与未知参数。每页重新鉴权，继续检索时沿用原管理凭据、条件和每页条数。首屏起最多 10 分钟有效，实例最多保留 1024 个位置。值不合法返回 422，位置失效、筛选条件变化、历史裁剪或实例重启后原游标返回 409，此时从第一页重新查询。每次最多并行两次审计分页读取，繁忙时返回 503，客户端可稍后重试。界面与筛选示例见[审计检索](../11-hosts/10-audit.md)。
+条件取交集，未选参数省略，拒绝重复与未知参数。每页重新鉴权，继续检索时沿用原管理凭据、条件和每页条数。重新登录后原会话位置失效。原地轮换管理密钥时保留密钥身份，权限未变的新值可继续翻页，旧值失效。首屏起最多 10 分钟有效，实例最多保留 1024 个位置。值不合法返回 422，位置失效、筛选条件变化、历史裁剪或实例重启后原游标返回 409，此时从第一页重新查询。每次最多并行两次审计分页读取，繁忙时返回 503，客户端可稍后重试。界面与筛选示例见[审计检索](../11-hosts/10-audit.md)。
 
 ## 六、区分业务并发与请求统计
 
@@ -444,7 +446,7 @@ AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出�
 
 没有样本时平均值与分位值均为 0。绘图时先检查样本数，空分钟留空。HTTP 耗时包含 SSE 和 gRPC 在内的完整请求生命周期。WebSocket 只将握手计入 HTTP，升级成功后的隧道独立计时。顶层 `active` 不单列隧道，连接槽位看 `connections.active`。四层连接限额与 UDP 局部丢弃不产生 HTTP 或会话时长样本。
 
-`routes`、`services` 和 `apis` 在事件结束时取得完整字节，WebSocket 隧道释放时另向原握手对象追加隧道字节。升级不会增加第二条日志或第二次请求。存在在途长流时，对象累计流量可落后于顶层。按协议的计量位置见[业务流量处理](../04-modules/01-data-plane.md)。
+`routes`、`services` 和 `apis` 在事件结束时取得完整字节，WebSocket 隧道释放时另向原握手对象追加隧道字节。升级不会增加第二条日志或第二次请求。若全双工请求的上传在响应之后结束，上传释放时再向原路由、服务和接口补记差额，不新增请求、不追改已发出的插件通知。存在在途长流时，对象累计流量可落后于顶层。按协议的计量位置见[业务流量处理](../04-modules/01-data-plane.md)。
 
 ### 8、判读原生 gRPC 完成结果
 
@@ -474,6 +476,30 @@ AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出�
 HTTP 和全部事件的最高有限桶为 120 秒。会话直方图另有 180、300、600、900、1800、3600、7200、21600、43200、86400、604800 秒上界。超过最大有限上界时，JSON 的溢出桶分位值取该组观测最大耗时，[Prometheus 分位数函数](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile)对最高无穷桶返回前一桶上界。数分钟的 SSE 响应可能集中落入 HTTP 溢出桶，应结合原始请求记录与溢出样本量判断。
 
 迁移步骤与隔离复核见[日常运维](../05-maintenance/01-operations.md)。访问日志的请求 ID、原始 URL、gRPC 消息和元数据均不作为导出标签。
+
+### 10、查询本机小时合计
+
+`GET /admin/v1/metrics/hourly?hours=24` 接受一个可省略的 `hours` 整数。默认 24，范围 1 至 744，未知、重复、非整数或越界参数返回 422。鉴权与 `GET /metrics` 相同。关闭时接口仍可用。读取只访问内存中的历史快照，不触发写盘或补采。
+
+`GET /metrics` 仅在启用时增加 `hourly` 状态对象。独立接口直接在顶层返回相同字段及 `series` 数组，不嵌套 `hourly`。
+
+| 状态字段 | 含义 |
+|---|---|
+| `enabled`、`retentionHours` | 是否启用及配置的保留小时数，关闭时为 `false` 和 0 |
+| `status` | `disabled` 已关闭，`starting` 初始化中，`ready` 已有可用快照，`degraded` 维护失败。降级时仍可返回 HTTP 200 和最近成功的快照 |
+| `updatedAt` | 本进程最近一次成功加载或提交的 UTC 时间，RFC 3339 毫秒精度，尚未成功为 `null` |
+| `writeFailures`、`droppedMinutes`、`clockSkews` | 本进程累计的历史维护失败次数、放弃的分钟数和检测到的时钟异常次数。启动加载失败也计入失败，正常滚动不增加丢弃数，重启后计数清零 |
+
+关闭或 `updatedAt=null` 时，`series=[]`。有成功快照时，按请求时刻对应的 UTC 自然小时向前取 `min(hours, retentionHours)` 项，含当前小时，按时间升序。实时接口的 `series` 每项是一分钟，历史接口的 `series` 每项是一小时，两者不可直接拼接。
+
+| 每小时字段 | 含义 |
+|---|---|
+| `time` | UTC 小时起点，区间含起点、不含下一小时起点 |
+| `state` | `missing` 未观察，`partial` 有样本但未完整覆盖，`complete` 覆盖 60 个完整分钟 |
+| `observedMinutes`、`completeMinutes` | 两者均为 0 至 60。观察数含部分分钟，完整数不大于观察数。进程在同一分钟内多次重启，按同一覆盖分钟计 |
+| `summary` | 缺口为 `null`。其余小时即使没有业务流量也返回合计对象 |
+
+合计的 `requests`、`errors`、`bytesIn`、`bytesOut` 沿用实时统计的事件与传输口径，在观察到的分钟内累加。`httpSamples` 是已结束 HTTP 请求数。`httpAvgMs`、`httpP95Ms` 和 `httpP99Ms` 分别为 HTTP 平均耗时与合并直方图后的分位估计，单位毫秒。没有 HTTP 样本时三项均为 `null`，适用于只有四层流量的小时。实时统计另有独立的空值约定。
 
 ## 七、处理错误与验证契约
 
