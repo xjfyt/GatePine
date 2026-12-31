@@ -82,10 +82,9 @@ impl Drop for Access {
             self.status = 499;
             self.trace.reason = "cancelled";
         }
-        let usage = self
-            .llm
-            .take()
-            .and_then(|tracker| tracker.finish(self.status, received, self.sent));
+        let usage = self.llm.take().and_then(|tracker| {
+            tracker.finish_with_reason(self.status, received, self.sent, self.trace.reason)
+        });
         if let Some(lease) = self.ai.take() {
             lease.finish(self.status, usage);
         }
@@ -505,7 +504,11 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
                     )
                     .await;
                     if let Some(registry) = observation {
-                        log.llm = Some(Box::new(registry.start(&service.id, res.headers())));
+                        log.llm = Some(Box::new(
+                            registry
+                                .start(&service.id, res.headers())
+                                .started_at(log.start),
+                        ));
                     }
                     log.upstream = target;
                     res
@@ -525,7 +528,9 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
                     .await;
                     if let Some(lease) = lease {
                         log.ai = Some(Box::new(lease));
-                        log.llm = Some(Box::new(observation.translated(&service, &res)));
+                        log.llm = Some(Box::new(
+                            observation.translated(&service, &res).started_at(log.start),
+                        ));
                     }
                     log.service = service;
                     log.upstream = endpoint;

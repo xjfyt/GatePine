@@ -160,3 +160,162 @@ fn service_cardinality_is_bounded_and_empty_body_has_no_first_byte() {
     );
     assert!(stats["firstByteMs"].is_null());
 }
+
+#[test]
+fn live_stream_watermark_is_global_even_when_service_peaks_do_not_overlap() {
+    let reg = Arc::new(Registry::default());
+    let first = reg.start("alpha", &headers(SSE));
+    let live = reg.snapshot().unwrap();
+    assert_eq!(live["requests"], 0);
+    assert_eq!(live["activeStreams"], 1);
+    assert_eq!(live["services"][0]["activeStreams"], 1);
+    for key in [
+        "usageCoverage",
+        "firstByteMs",
+        "firstContentMs",
+        "firstContentP50Ms",
+        "firstContentP95Ms",
+        "durationP50Ms",
+        "durationP95Ms",
+    ] {
+        assert!(live.get(key).unwrap().is_null(), "{key}");
+    }
+    let second = reg.start("alpha", &headers(SSE));
+    assert_eq!(reg.snapshot().unwrap()["peakStreams"], 2);
+    first.finish(200, 0, 0);
+    second.finish_with_reason(499, 0, 10, "cancelled");
+    let third = reg.start("beta", &headers(SSE));
+    let fourth = reg.start("beta", &headers(SSE));
+    third.finish_with_reason(499, 0, 0, "upstream");
+    fourth.finish_with_reason(502, 0, 10, "stream_error");
+    drop(reg.start("beta", &headers(SSE)));
+    let row = reg.snapshot().unwrap();
+    assert_eq!(row["requests"], 5);
+    assert_eq!(row["streams"], 5);
+    assert_eq!(row["peakStreams"], 2);
+    assert_eq!(row["activeStreams"], 0);
+    assert_eq!(row["completedStreams"], 1);
+    assert_eq!(row["cancelledStreams"], 2);
+    assert_eq!(row["failedStreams"], 2);
+    assert_eq!(row["usageUnknown"], 5);
+    assert_eq!(row["usageCoverage"], 0.0);
+    for service in row["services"].as_array().unwrap() {
+        assert_eq!(service["activeStreams"], 0);
+        assert_eq!(service["peakStreams"], 2);
+    }
+}
+
+#[test]
+fn translated_content_is_independent_of_first_byte_and_terminal_usage() {
+    let reg = Arc::new(Registry::default());
+    let mut response = axum::response::Response::default();
+    *response.headers_mut() = headers(SSE);
+    let signals = StreamUsage::default();
+    response.extensions_mut().insert(signals.clone());
+    let start = Instant::now() - Duration::from_millis(100);
+    let mut tracker = reg.translated("origin", &response).started_at(start);
+    tracker.chunk(b": ping\n\n", Duration::from_millis(2));
+    signals
+        .0
+        .content
+        .set(start + Duration::from_millis(42))
+        .unwrap();
+    signals.mark_content();
+    signals.finish(ReportedUsage(0, 0));
+    signals.finish(ReportedUsage(7, 4));
+    assert_eq!(tracker.finish(200, 0, 12), Some((0, 0)));
+    let row = reg.snapshot().unwrap();
+    assert_eq!(row["firstByteMs"], 2.0);
+    assert_eq!(row["firstContentSamples"], 1);
+    assert_eq!(row["firstContentMs"], 42.0);
+    assert_eq!(row["firstContentP50Ms"], 42.0);
+    assert_eq!(row["firstContentP95Ms"], 42.0);
+    assert!(row["durationP95Ms"].as_f64().unwrap() >= 100.0);
+    assert_eq!(row["usageSamples"], 1);
+    assert_eq!(row["usageUnknown"], 0);
+    assert_eq!(row["usageCoverage"], 1.0);
+
+    let second = StreamUsage::default();
+    response.extensions_mut().insert(second.clone());
+    let cancelled = reg.translated("origin", &response);
+    second.mark_content();
+    second.finish(ReportedUsage(100, 5));
+    assert_eq!(cancelled.finish_with_reason(499, 1, 10, "cancelled"), None);
+    let row = reg.snapshot().unwrap();
+    assert_eq!(row["firstContentSamples"], 2);
+    assert_eq!(row["usageSamples"], 1);
+    assert_eq!(row["usageUnknown"], 1);
+    assert_eq!(row["usageCoverage"], 0.5);
+    assert_eq!(row["inputTokens"], 0);
+    assert_eq!(row["outputTokens"], 0);
+}
+
+#[test]
+fn passive_streams_empty_ai_streams_and_non_streaming_json_have_no_content_sample() {
+    let reg = Arc::new(Registry::default());
+    send(&reg, "origin", &headers(JSON), BODY, 200);
+    send(
+        &reg,
+        "origin",
+        &headers(SSE),
+        b"data: {\"text\":\"output\"}\n\n",
+        200,
+    );
+    let mut response = axum::response::Response::default();
+    *response.headers_mut() = headers(SSE);
+    response.extensions_mut().insert(StreamUsage::default());
+    let mut stream = reg.translated("origin", &response);
+    stream.chunk(b"data: [DONE]\n\n", Duration::from_millis(9));
+    stream.finish(200, 0, 14);
+    let row = reg.snapshot().unwrap();
+    assert_eq!(row["firstContentSamples"], 0);
+    assert!(row["firstContentMs"].is_null());
+    assert!(row["firstContentP50Ms"].is_null());
+    assert!(row["firstContentP95Ms"].is_null());
+    assert_eq!(row["usageSamples"], 1);
+    assert_eq!(row["usageUnknown"], 2);
+    assert_eq!(row["streams"], 2);
+    assert_eq!(row["requests"], 3);
+}
+
+#[test]
+fn percentile_rank_uses_ceiling_and_keeps_multi_minute_streams() {
+    let mut distribution = Latency::default();
+    assert_eq!(distribution.percentile_ms(50), None);
+    for ms in [1; 9]
+        .into_iter()
+        .chain([2, 5, 5, 5, 5, 5, 5, 5, 5, 121_000, 3_600_000])
+    {
+        distribution.observe(Duration::from_millis(ms));
+    }
+    assert_eq!(distribution.samples, 20);
+    assert_eq!(distribution.percentile_ms(50), Some(2.0));
+    assert_eq!(distribution.percentile_ms(95), Some(180_000.0));
+    assert_eq!(distribution.percentile_ms(99), Some(3_600_000.0));
+    let mut sub_ms = Latency::default();
+    sub_ms.observe(Duration::from_micros(91));
+    assert_eq!(sub_ms.percentile_ms(95), Some(0.091));
+}
+
+#[test]
+fn live_streams_in_the_overflow_bucket_close_without_creating_new_labels() {
+    let reg = Arc::new(Registry::default());
+    for i in 0..SERVICES {
+        send(&reg, &format!("s{i}"), &headers(JSON), &[], 204);
+    }
+    let first = reg.start("extra", &headers(SSE));
+    let second = reg.start("extra-2", &headers(SSE));
+    let overflow = |stats: Value| {
+        let services = stats["services"].as_array().unwrap();
+        assert_eq!(services.len(), SERVICES + 1);
+        services.iter().find(|s| s["id"] == OTHER).unwrap().clone()
+    };
+    assert_eq!(overflow(reg.snapshot().unwrap())["activeStreams"], 2);
+    first.finish(200, 0, 1);
+    second.finish_with_reason(504, 0, 2, "idle_timeout");
+    let row = overflow(reg.snapshot().unwrap());
+    assert_eq!(row["activeStreams"], 0);
+    assert_eq!(row["peakStreams"], 2);
+    assert_eq!(row["completedStreams"], 1);
+    assert_eq!(row["failedStreams"], 1);
+}

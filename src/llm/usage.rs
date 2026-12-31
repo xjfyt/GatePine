@@ -4,6 +4,7 @@ use serde::Deserialize;
 
 pub(super) const DOCUMENT: usize = 64 * 1024;
 pub(super) const STREAM: usize = 8 * 1024 * 1024;
+const SSE_REUSE_LIMIT: usize = 8 * 1024;
 type Pair = (u64, u64);
 
 #[derive(Deserialize, Default)]
@@ -46,6 +47,7 @@ pub(super) struct Observer {
     event_len: usize,
     line: usize,
     after_cr: bool,
+    first_line_read: bool,
     input: Option<u64>,
     pair: Option<Pair>,
 }
@@ -78,7 +80,12 @@ impl Observer {
                     self.dispatch();
                 }
                 self.event_len = 0;
-                self.buffer.clear();
+                if self.buffer.capacity() > SSE_REUSE_LIMIT {
+                    self.buffer = Vec::new();
+                } else {
+                    self.buffer.clear();
+                }
+                self.first_line_read = true;
                 self.line = 0;
                 continue;
             }
@@ -96,8 +103,11 @@ impl Observer {
     }
 
     fn end_line(&mut self) {
-        let line = &self.buffer[self.line..];
-        let line = line.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(line);
+        let mut line = &self.buffer[self.line..];
+        if !self.first_line_read {
+            self.first_line_read = true;
+            line = line.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(line);
+        }
         if let Some(data) = line.strip_prefix(b"data:") {
             let data = data.strip_prefix(b" ").unwrap_or(data);
             let len = data.len();
@@ -149,5 +159,35 @@ impl Observer {
             self.dispatch();
         }
         self.pair
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passive_stream_releases_large_scratch_without_losing_usage() {
+        let mut observer = Observer::default();
+        let large = format!(
+            "\u{feff}data: {{\"text\":\"{}\",\r\ndata: \"usage\":{{\"input_tokens\":1,\"output_tokens\":2}}}}\r\n",
+            "x".repeat(48 * 1024)
+        );
+        for part in large.as_bytes().chunks(73) {
+            assert!(observer.feed(part, true));
+        }
+        assert!(observer.buffer.capacity() > SSE_REUSE_LIMIT);
+        assert!(observer.feed(b"\r\n", true));
+        assert!(observer.buffer.capacity() <= SSE_REUSE_LIMIT);
+        for _ in 0..4096 {
+            assert!(observer.feed(b"data: {\"delta\":\"x\"}\n\n", true));
+        }
+        assert!(observer.buffer.capacity() <= SSE_REUSE_LIMIT);
+        // A BOM can be stripped only at the start of the stream.
+        assert!(observer.feed(
+            b"\xef\xbb\xbfdata: {\"usage\":{\"input_tokens\":3,\"output_tokens\":4}}\n\n",
+            true
+        ));
+        assert_eq!(observer.finish(true), Some((1, 2)));
     }
 }
