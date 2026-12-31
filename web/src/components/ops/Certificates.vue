@@ -138,7 +138,7 @@ const { page, visible } = usePage(query)
       <span v-if="attention" class="op-tag warn">{{ attention }} 张需关注</span>
     </div>
     <p v-if="failed || basisError" role="alert" class="ops-failure">{{ failed || basisError }}</p>
-    <div v-if="filtered.length" class="ops-scroll">
+    <div v-if="filtered.length" class="ops-scroll op-mobile-list">
       <table>
         <thead><tr><th>证书 / 域名</th><th>有效状态</th><th>到期时间</th><th>关联监听器</th><th v-if="admin">管理</th></tr></thead>
         <tbody>
@@ -195,4 +195,11 @@ const { page, visible } = usePage(query)
 .pem-section input[type=file] {position:absolute;inset:0;opacity:0;cursor:pointer}
 .pem-section .op-btn:focus-within {outline:2px solid currentColor}
 .pem-section textarea {font:12px/1.55 ui-monospace,monospace}
+@media(max-width:720px) {
+  .ops-scroll td:nth-child(2) {align-self:start}
+  .ops-scroll td:nth-child(3) {grid-column:1/3;color:var(--muted)}
+  .ops-scroll td:nth-child(3)::before {content:"到期时间　"}
+  .ops-scroll td:nth-child(4) {grid-column:1}
+  .ops-scroll td:nth-child(4) .op-chips::before {content:"监听器";font-size:12px;color:var(--muted)}
+}
 </style>

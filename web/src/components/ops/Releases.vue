@@ -92,7 +92,7 @@ const { page, visible } = usePage(query)
     </Search>
     <p class="ops-failure" v-if="failed" role="alert">{{ failed }}</p>
     <div class="ops-line" v-else-if="ctx.dirty"><Info :size="14"/>有未发布的改动，请先发布或放弃草案再回滚。</div>
-    <div v-if="filtered.length" class="ops-scroll">
+    <div v-if="filtered.length" class="ops-scroll op-mobile-list">
       <table>
         <thead><tr><th>版本</th><th>发布说明</th><th>发布人</th><th>发布时间</th><th>操作</th></tr></thead>
         <tbody>
@@ -149,6 +149,13 @@ const { page, visible } = usePage(query)
 <style scoped>
 .op-summary {gap:6px}
 details {min-width:0}
-summary {cursor:pointer;color:var(--green)}
+summary {cursor:pointer;color:var(--blue)}
 pre.op-wrap {max-width:100%;padding:12px;background:var(--bg);border-radius:7px;line-height:1.55;white-space:pre-wrap}
+@media(max-width:720px) {
+  .ops-scroll td:first-child {grid-column:1;grid-row:1}
+  .ops-scroll td:nth-child(2) {grid-column:1/3;grid-row:2;font-weight:520}
+  .ops-scroll td:nth-child(3) {grid-column:1/3;grid-row:3;color:var(--muted)}
+  .ops-scroll td:nth-child(4) {grid-column:1/3;grid-row:4;color:var(--muted)}
+  .ops-scroll td:last-child {grid-column:2;grid-row:1}
+}
 </style>

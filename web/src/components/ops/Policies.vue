@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Gauge, Layers3, Pencil, Plus, Search, ShieldCheck, SlidersHorizontal, Trash2 } from 'lucide-vue-next'
+import { ArrowUpRight, Gauge, Layers3, Pencil, Plus, Search, ShieldCheck, SlidersHorizontal, Trash2 } from 'lucide-vue-next'
 import Pager from './Pager.vue'
 import type { Context, Policy } from '../../types'
 import Dialog from './Dialog.vue'
@@ -202,9 +202,9 @@ const { page, visible } = usePage(keyword, group)
         <thead><tr><th>策略标识</th><th>已配置规则</th><th>绑定路由</th><th>操作</th></tr></thead>
         <tbody>
           <tr v-for="{ policy, tags, routes } in visible(rows)" :key="policy.id">
-            <td><strong>{{ policy.id }}</strong></td>
+            <td><strong class="op-title"><ShieldCheck :size="15"/>{{ policy.id }}</strong></td>
             <td><div class="op-chips"><span v-for="tag in tags" :key="tag" class="op-tag">{{ tag }}</span><span v-if="!tags.length">—</span></div></td>
-            <td><button type="button" class="op-btn compact" :title="routes.slice(0, 8).join('、') + (routes.length > 8 ? ' …' : '')" @click="open(policy,'routes')">
+            <td><button type="button" class="op-btn compact" :class="{ 'policy-bound':routes.length }" :title="routes.slice(0, 8).join('、') + (routes.length > 8 ? ' …' : '')" @click="open(policy,'routes')">
               <Layers3 :size="14" />{{ routes.length ? routes.length + ' 条路由' : '未绑定' }}
             </button></td>
             <td>
@@ -226,7 +226,10 @@ const { page, visible } = usePage(keyword, group)
       <span>为多个 HTTP 或 HTTPS 路由复用同一组规则。</span>
       <div v-if="!readOnly" class="policy-starters">
         <button v-for="tab in fields.slice(0,3)" :key="tab.id" type="button" class="policy-start" @click="open(undefined,tab.id)">
-          <component :is="tab.icon" :size="18"/><strong>{{ tab.title }}</strong><span>{{ tab.detail }}</span>
+          <component :is="tab.icon" class="policy-start-icon" :size="18" />
+          <strong>{{ tab.title }}</strong>
+          <span>{{ tab.detail }}</span>
+          <ArrowUpRight class="policy-start-arrow" :size="15" aria-hidden="true" />
         </button>
       </div>
     </div>
@@ -237,7 +240,7 @@ const { page, visible } = usePage(keyword, group)
     subtitle="每项规则独立启用。保存到草案后，需发布配置才会生效。"
     :submit="readOnly ? undefined : '保存到草案'" :error="error" @submit="save" @close="dialog = undefined">
     <label>策略标识<input v-model.trim="form.id" :readonly="readOnly || !!sourceId" maxlength="64" placeholder="portal-access"></label>
-    <div class="policy-tabs">
+    <div class="policy-tabs" role="group" aria-label="策略设置">
       <button v-for="tab in fields" :key="tab.id" type="button" :aria-pressed="section === tab.id"
         @click="section = tab.id"><component :is="tab.icon" :size="14" />{{ tab.title }}{{ tab.id === 'routes' ? ' · ' + bound.length : '' }}</button>
     </div>
@@ -269,7 +272,10 @@ const { page, visible } = usePage(keyword, group)
     </template>
     <template v-else>
       <span class="ops-tip">仅 HTTP 与 HTTPS 可用。新策略追加至已选路由的末尾，同名头按顺序覆盖。</span>
-      <input v-model="routeFilter" type="search" aria-label="搜索路由" placeholder="搜索路由、域名、路径或监听器">
+      <div class="policy-filter">
+        <Search :size="15" aria-hidden="true" />
+        <input v-model="routeFilter" type="search" aria-label="搜索路由" placeholder="搜索路由、域名、路径或监听器">
+      </div>
       <div class="policy-routes">
         <label class="op-check" v-for="r in options.slice(0, shownRoutes)" :key="r.id">
           <input v-model="bound" type="checkbox" :value="r.id" :disabled="readOnly">
@@ -290,22 +296,39 @@ const { page, visible } = usePage(keyword, group)
 </template>
 
 <style scoped>
-.policy-starters { display:grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap:10px; width:min(100%,540px); margin-top:12px }
-.policy-start { display:grid; justify-items:start; justify-content:start; gap:6px; border:1px solid #dee6e3; background:#fff; color:#1b6955; text-align:left; border-radius:12px; padding:16px; cursor:pointer }
-.policy-start:hover { background:#f5faf8; border-color:#8cb9aa }
-.policy-start strong { font-size:14px; color:#203f38 }
-.policy-start span, .policy-routes small { color:#64766f; font-size:12px }
-.policy-tabs { display:flex; flex-wrap:wrap; gap:4px; padding:4px; background:#f2f5f4; border-radius:10px }
-.policy-tabs button { flex:1; display:flex; align-items:center; justify-content:center; color:#586a64; background:none; font-size:13px; gap:5px; cursor:pointer; white-space:nowrap; padding:8px; border:0; border-radius:7px }
-.policy-tabs button[aria-pressed=true] { color:#176950; background:white; box-shadow:0 1px 4px #0f402114; font-weight:600 }
+.op-btn.policy-bound { color:var(--blue); background:var(--hover); border-color:var(--line) }
+.op-btn.policy-bound:hover { background:var(--soft); border-color:#b8cdf5 }
+.policy-starters { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; width:min(100%,588px); margin-top:14px }
+.policy-start {
+  position:relative; min-width:0; display:grid; justify-items:start; justify-content:start; gap:4px;
+  border:1px solid var(--line); background:var(--panel); color:var(--blue); text-align:left;
+  border-radius:12px; padding:16px; box-shadow:var(--shadow)
+}
+.policy-start-icon { box-sizing:content-box; padding:8px; background:var(--soft); border-radius:9px; margin-bottom:8px }
+.policy-start-arrow { position:absolute; right:14px; top:15px; color:var(--muted) }
+.policy-start:is(:hover,:focus-visible) { background:var(--hover); border-color:#b8cdf5; box-shadow:0 3px 12px #2359ce0c }
+.policy-start:is(:hover,:focus-visible) .policy-start-arrow { color:var(--blue) }
+.policy-start strong { font-size:14px; color:var(--text) }
+.policy-start span, .policy-routes small { color:var(--muted); font-size:12px }
+.policy-tabs { display:flex; flex-wrap:wrap; gap:4px; padding:4px; background:var(--bg); border:1px solid var(--subline); border-radius:10px }
+.policy-tabs button { flex:1; color:var(--muted); font-size:13px; gap:5px; white-space:nowrap; padding:8px; border-radius:7px }
+.policy-tabs button:hover { color:var(--navy) }
+.policy-tabs button[aria-pressed=true] { color:var(--blue); background:var(--panel); box-shadow:0 1px 4px #153a8417; font-weight:600 }
+.policy-filter { position:relative }
+.policy-filter > svg { position:absolute; left:11px; top:50%; transform:translateY(-50%); color:var(--muted); pointer-events:none }
+.policy-filter input[type=search] { padding-left:34px }
 .policy-routes { max-height:270px; overflow:auto; display:grid; gap:8px }
-.policy-routes label { display:flex; flex-direction:row; align-items:center; gap:12px; padding:10px; border:1px solid #e6ede9; border-radius:9px; cursor:pointer }
-.policy-routes label:has(:checked) { background:#f1faf7; border-color:#a3cfc2 }
-.policy-routes input[type=checkbox] { width:16px; height:16px; flex:none }
-.policy-routes span { display:grid; gap:4px; overflow-wrap:anywhere }
+.policy-routes label { display:flex; align-items:center; gap:12px; padding:10px 12px; border:1px solid var(--line); border-radius:8px; cursor:pointer }
+.policy-routes label:has(:disabled) { cursor:default }
+.policy-routes label:has(:enabled):hover { background:var(--hover) }
+.policy-routes label:has(:checked) { color:var(--navy); background:var(--soft); border-color:#b8cdf5 }
+.policy-routes input[type=checkbox] { width:16px; height:16px; flex:none; accent-color:var(--blue) }
+.policy-routes span { display:grid; gap:2px; overflow-wrap:anywhere }
 @media(max-width:650px) {
-  .policy-starters { grid-template-columns:1fr }
-  .policy-start { grid-template-columns:auto auto 1fr; align-items:center; gap:10px }
+  .policy-starters { grid-template-columns:1fr; gap:8px }
+  .policy-start { grid-template-columns:auto 1fr auto; align-items:center; padding:12px; gap:0 10px }
+  .policy-start-icon { grid-row:span 2; margin:0 }
+  .policy-start-arrow { position:static; grid-column:3; grid-row:1 / span 2 }
   .policy-tabs button { flex:1 1 42% }
 }
 </style>
