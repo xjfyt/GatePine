@@ -7,6 +7,9 @@ import {
 import Traffic from './Traffic.vue'
 import RolloutTraffic from './components/overview/RolloutTraffic.vue'
 import FlowLimits from './components/overview/FlowLimits.vue'
+import PoolPressure from './components/overview/PoolPressure.vue'
+import PluginSummary from './components/overview/PluginSummary.vue'
+import { nodeSummary } from './components/overview/poolPressure'
 import type { LogScope } from './components/overview/logFilter'
 import AccessLog from './components/overview/AccessLog.vue'
 import Summary from './components/overview/Summary.vue'
@@ -38,10 +41,8 @@ const resources = computed(() => [
   { name: '策略', icon: Layers3, page: 'policies', total: props.published.policies.length },
 ])
 const notes = computed(() => new Map(props.published.services.map(s => [s.id, s.note?.trim()])))
-const unhealthy = computed(() => props.metrics?.health.filter(endpoint => !endpoint.healthy) ?? [])
-const health = computed(() => [
-  ...unhealthy.value, ...(props.metrics?.health.filter(endpoint => endpoint.healthy) ?? []),
-])
+const health = computed(() => nodeSummary(props.metrics?.health ?? []))
+const matching = computed(() => props.metrics?.revision == null || props.metrics.revision === props.ctx.revision)
 // Pass dashboard drill-down only for this navigation. A later visit via
 // the sidebar starts with all records, including after a browser back action.
 const logScope = ref<LogScope>({})
@@ -77,35 +78,41 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
           <Process :metrics="metrics" />
         </div>
       </template>
-      <RolloutTraffic v-if="!firstRoute" :published="published" :revision="ctx.revision" :logs="metrics.logs" @logs="openLogs" />
+      <RolloutTraffic v-if="!firstRoute && matching" :published="published" :revision="ctx.revision" :logs="metrics.logs" @logs="openLogs" />
       <FlowLimits v-if="metrics.serviceLimits?.length || metrics.consumers?.length" :metrics="metrics" @logs="openLogs" />
-      <LlmPanel v-if="metrics.llm && metrics.llm.requests > 0" :llm="metrics.llm" :services="published.services" />
-      <div v-if="!firstRoute || health.length" class="split">
+      <LlmPanel v-if="metrics.llm && (metrics.llm.requests > 0 || (metrics.llm.activeStreams ?? 0) > 0)" :llm="metrics.llm" :services="matching ? published.services : []" />
+      <div v-if="!firstRoute || health.rows.length" class="split">
         <Ranking :metrics="metrics" :ctx="ctx" :published="published" @logs="openLogs" />
         <section class="panel endpoints">
           <header>
             <h2 title="按网关调度器的摘除状态统计，未摘除不代表探测成功。">上游节点</h2>
-            <span class="badge" :class="unhealthy.length ? 'warn' : health.length ? 'ok' : ''">
-              {{ health.length ? (health.length - unhealthy.length) + ' / ' + health.length + ' 可调度' : '未配置' }}
+            <span class="badge" :class="health.excluded || health.draining ? 'warn' : health.rows.length ? 'ok' : ''">
+              {{ health.rows.length ? health.serving + ' / ' + health.rows.length + ' 可调度' : '未配置' }}
             </span>
           </header>
-          <div v-if="health.length" class="nodes">
-            <div v-for="node in health" :key="node.service + '/' + node.endpoint">
-              <span class="server" :class="{offline: !node.healthy}"><Server :size="16" /></span>
+          <div v-if="health.rows.length" class="nodes">
+            <div v-for="node in health.rows" :key="node.service + '/' + node.endpoint">
+              <span class="server" :class="{offline: !node.healthy && !node.drain, draining: node.drain}"><Server :size="16" /></span>
               <div class="node-label">
-                <b class="clip" :title="node.service">{{ node.service }} <small v-if="notes.get(node.service)">· {{ notes.get(node.service) }}</small></b>
+                <b class="clip" :title="node.service">{{ node.service }} <small v-if="matching && notes.get(node.service)">· {{ notes.get(node.service) }}</small></b>
                 <span class="clip muted mono" :title="node.endpoint">{{ node.endpoint }}</span>
               </div>
-              <span :class="node.healthy ? 'serving' : 'danger'"><i />{{ node.healthy ? '可调度' : '已摘除' }}</span>
+              <div class="node-status">
+                <span :class="node.drain ? 'maintenance' : node.healthy ? 'serving' : 'danger'"><i />{{ node.drain ? '维护中' : node.healthy ? '可调度' : '已摘除' }}</span>
+                <small v-if="node.inFlight != null">在途 {{ count(node.inFlight) }}</small>
+              </div>
             </div>
           </div>
           <div v-else class="blank"><ServerOff :size="20" />暂无上游节点</div>
           <footer>
             <button class="link" @click="ctx.navigate('services')">查看上游服务<ArrowRight :size="13" /></button>
-            <span v-if="unhealthy.length" class="danger">{{ unhealthy.length }} 个已摘除</span>
+            <span v-if="health.draining" class="maintenance">{{ health.draining }} 个维护中</span>
+            <span v-if="health.excluded" class="danger">{{ health.excluded }} 个已摘除</span>
           </footer>
         </section>
       </div>
+      <PoolPressure v-if="metrics.upstreamPools" :metrics="metrics" @logs="openLogs" />
+      <PluginSummary v-if="metrics.plugins" :stats="metrics.plugins" @logs="openLogs" />
       <section class="panel resources">
         <header><h2>已发布资源</h2><span class="badge mono">v{{ ctx.revision }}</span></header>
         <button v-for="item in resources" :key="item.page" @click="ctx.navigate(item.page)">
@@ -136,7 +143,7 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
 .insights { grid-template-columns:repeat(3,minmax(0,1fr)) }
 .endpoints { display:flex; flex-direction:column; overflow:hidden }
 .endpoints > header { padding:18px 20px 12px }
-.endpoints footer { padding:0 20px; border-top:1px solid var(--subline); min-height:48px; font-size:12px }
+.endpoints footer { padding:8px 20px; border-top:1px solid var(--subline); min-height:48px; font-size:12px; flex-wrap:wrap }
 .resources { display:grid; align-items:center; grid-template-columns:auto repeat(5,minmax(0,1fr)); gap:8px; padding:12px 14px }
 .resources header { padding-inline:6px 12px }
 .resources button { font-size:13px; gap:8px; padding:10px; border-radius:7px; color:#42567b }
@@ -153,6 +160,11 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
 .nodes i { width:6px; height:6px; border-radius:50%; background:currentColor }
 .nodes .server { width:32px; height:32px; justify-content:center; background:var(--soft); color:var(--blue); border-radius:9px }
 .nodes .offline { color:var(--danger); background:#fff1ed }
+.nodes .draining { color:#995c14; background:#fff4df }
+.maintenance { color:#995c14 }
+.node-status { display:grid; justify-items:end; font-size:12px }
+.node-status span { display:flex; align-items:center; gap:6px }
+.node-status small { font-size:11px; color:var(--muted) }
 .node-label { display:grid; flex:1; min-width:0; gap:2px }
 .node-label small { color:var(--muted); font-size:12px; font-weight:400 }
 .serving { color:#127e72 }

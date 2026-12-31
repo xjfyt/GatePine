@@ -92,3 +92,10 @@ test('request identifiers, raw reasons and translated causes distinguish errors 
   assert.equal(reasonLabel('constructor'),'constructor')
   assert.equal(reasonLabel(undefined),'')
 })
+
+test('versionless and historical rows cannot be found using a different revision’s notes', () => {
+  const find = revision => filterLogs([entry,...split],notes,{...all,query:'华东'},undefined,revision)
+  assert.equal(find(3).length, 4)
+  assert.equal(find(1).length, 0)
+  assert.equal(find(0).length, 0)
+})

@@ -12,12 +12,16 @@ export type LogScope = {
 
 const reasons = new Map([
   ['upstream','上游响应'], ['idle_timeout','响应体空闲超时'], ['service_busy','服务并发已满'],
-  ['no_healthy','无可用节点'], ['upstream_timeout','等待响应头超时'], ['upstream_error','上游连接失败'],
+  ['no_healthy','无可用节点'], ['upstream_timeout','等待响应头超时'], ['upstream_error','回源交换失败'],
   ['shutdown','网关停机'], ['invalid_request','请求无效'], ['body_limit','请求体超限'],
   ['forbidden','访问被拒绝'], ['unmatched','未匹配路由'], ['policy','策略处理'],
   ['preflight','跨域预检'], ['static','静态资源'], ['redirect','重定向'], ['ai','AI 网关'],
-  ['cancelled','客户端取消'], ['internal','内部错误'], ['invalid_source','来源信息无效'],
+  ['cancelled','请求取消'], ['internal','内部错误'], ['invalid_source','来源信息无效'],
   ['stream_error','响应流异常'],
+  ['plugin_denied','插件拒绝'], ['plugin_unavailable','插件不可用'],
+  ['udp_queue_full','UDP 入站队列满'], ['udp_session_limit','UDP 会话已满'],
+  ['udp_receive_error','UDP 接收失败'], ['udp_reply_budget','UDP 回包内存已满'],
+  ['udp_reply_timeout','UDP 回包超时'],
 ])
 
 export function reasonLabel(reason?:string) {
@@ -37,6 +41,19 @@ export function version(row:LogEntry) {
 
 export function hasUpstream(row:LogEntry) {
   return !!row.upstream && row.upstream !== '-'
+}
+
+export function matchingRevision(row:LogEntry, revision:number) {
+  return !!version(row) && row.revision === revision
+}
+
+export function similarScope(row:LogEntry) {
+  const scope:LogScope = {}
+  if (version(row)) scope.revision = version(row)
+  if (row.service) scope.service = row.service
+  if (row.route) scope.route = row.route
+  if (row.reason) scope.reason = row.reason
+  return scope
 }
 
 type Branch = 'primary' | 'canary'
@@ -105,7 +122,7 @@ export function filterLogs(
     if (status === 'error' && row.status < 400) return false
     if (status !== 'all' && status !== 'error' && Math.floor(row.status / 100) !== Number(status)) return false
     if (!term) return true
-    const showNote = !row.revision || !revision || row.revision === revision
+    const showNote = revision == null || matchingRevision(row,revision)
     return [row.route, row.upstream, row.method, String(row.status), row.service, row.requestId,
       row.reason, reasonLabel(row.reason),
       version(row) ? 'v' + version(row) : '', showNote ? notes.get(row.route) : '',

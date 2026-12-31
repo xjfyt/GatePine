@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { byPressure, callerRows, serviceRows, utilization } from './limits.ts'
+import { byPressure, callerRows, gauges, serviceRows, utilization } from './limits.ts'
 
 test('idle-only protection shows activity without inventing a concurrency cap', () => {
   const idle = { service:'stream', inFlight:8, maxInFlight:0, responseIdleMs:5000, idleTimeouts:3, rejected:0 }
@@ -33,4 +33,18 @@ test('caller quotas are distinct across policies and do not conflate cumulative 
   assert.equal(utilization(found[1]),0)
   assert.deepEqual(byPressure(rows,'Internal'),[rows[1]])
   assert.deepEqual(byPressure(rows,'missing'),[])
+})
+
+test('caller pressure ranks by the busiest limit, preserving actual overage and optional fields', () => {
+  const base = {policy:'a',consumer:'plain',rpm:10,windowRequests:8,requests:8,rejected:0}
+  const rows = callerRows([
+    base, {...base,consumer:'parallel',active:2,maxConcurrency:2,windowTokens:0,tpm:0},
+    {...base,consumer:'model',active:1,maxConcurrency:3,windowTokens:120,tpm:100,tokenRejected:1},
+  ])
+  assert.deepEqual(byPressure(rows,'').map(row=>row.id), ['model','parallel','plain'])
+  assert.deepEqual(gauges(rows[0]), [{name:'请求',used:8,limit:10}])
+  assert.deepEqual(gauges(rows[1]).map(g=>g.name), ['请求','并发'])
+  assert.deepEqual(gauges(rows[2]).map(utilization), [.8,1/3,1.2])
+  const [delayed] = callerRows([{...base,windowTokens:0,tpm:0,lateUsage:1}])
+  assert.deepEqual(gauges(delayed).at(-1), {name:'Token',used:0,limit:0})
 })

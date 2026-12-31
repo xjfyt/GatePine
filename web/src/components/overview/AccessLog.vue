@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef } from 'vue'
-import { ArrowDownWideNarrow, Check, ChevronDown, Copy, Download, ListFilter, Pause, Play, Search, X } from 'lucide-vue-next'
-import type { Config, GatewayMetrics, LogEntry } from '../../types'
+import { ArrowDownWideNarrow, Check, ChevronDown, ChevronRight, Copy, Download, ListFilter, Pause, Play, Search, X } from 'lucide-vue-next'
+import type { AiDecision, Config, GatewayMetrics, LogEntry } from '../../types'
+import RequestDiagnosis from './RequestDiagnosis.vue'
+import { decisionFor } from './diagnosis'
 import { precise } from './display'
-import { branchLabel, filterLogs, reasonLabel, version, type LogScope } from './logFilter'
+import { branchLabel, filterLogs, matchingRevision, reasonLabel, version, type LogScope } from './logFilter'
 import { label } from './ranking'
 
 const props = defineProps<{ metrics: GatewayMetrics; published: Config; revision:number; initial:LogScope }>()
@@ -28,16 +30,27 @@ const timestamp = new Intl.DateTimeFormat('zh-CN', {
 })
 
 function note(row:LogEntry) {
-  if (row.revision && row.revision !== props.revision) return ''
+  if (!matchingRevision(row,props.revision)) return ''
   return notes.value.get(row.route)
 }
 function serviceName(row:LogEntry) {
   if (!row.service) return '—'
-  const text = row.revision && row.revision !== props.revision ? '' : serviceNotes.value.get(row.service)
+  const text = matchingRevision(row,props.revision) ? serviceNotes.value.get(row.service) : ''
   return [row.service,text].filter(Boolean).join(' · ')
 }
 function side(row:LogEntry) {
-  return branchLabel(row,definitions.value.get(row.route),props.revision)
+  const current = props.metrics.revision ?? props.revision
+  return branchLabel(row,current === props.revision ? definitions.value.get(row.route) : undefined,current)
+}
+const selected = shallowRef<{row:LogEntry; side:string; decision?:AiDecision}>()
+function inspect(row:LogEntry) {
+  // Freeze only the selected row and optional decision. A poll can rotate
+  // both windows while the dialog is open, independently of list pausing.
+  selected.value = {row,side:side(row),decision:decisionFor(row,props.metrics.ai?.recent)}
+}
+function similar(scope:LogScope) {
+  Object.assign(filters,scope)
+  selected.value = undefined
 }
 const copied = ref('')
 const manualCopy = ref('')
@@ -187,7 +200,9 @@ function download() {
             <span v-else>—</span>
           </td>
           <td class="status">
-            <span class="badge mono" :class="row.status >= 500 ? 'bad' : row.status >= 400 ? 'warn' : 'ok'">{{ row.status }}</span>
+            <button class="badge mono" :class="row.status >= 500 ? 'bad' : row.status >= 400 ? 'warn' : 'ok'"
+                    title="查看请求诊断" aria-haspopup="dialog" :aria-label="'诊断 '+row.status+' '+(row.requestId || displayTime(row.time))"
+                    @click="inspect(row)">{{ row.status }}<ChevronRight :size="12"/></button>
             <button v-if="row.reason" class="focus cause" :title="row.reason" @click="filters.reason=row.reason">{{ reasonLabel(row.reason) }}</button>
           </td>
           <td class="elapsed" :title="row.durationMs + ' ms'">
@@ -207,6 +222,9 @@ function download() {
       <b>{{ logs.length ? '没有符合筛选条件的记录' : '暂无访问记录' }}</b>
       <span>{{ logs.length ? '请调整搜索词或筛选条件。' : '网关完成请求或转发后，记录会显示在这里。' }}</span>
     </div>
+    <RequestDiagnosis v-if="selected" :row="selected.row" :side="selected.side" :decision="selected.decision"
+                      :time="displayTime(selected.row.time)" :duration="duration(selected.row.durationMs)"
+                      @close="selected=undefined" @scope="similar"/>
   </section>
 </template>
 
@@ -254,7 +272,8 @@ td,th { padding:11px 12px; white-space:nowrap; text-overflow:ellipsis; overflow:
 .mono { font-size:12px }
 td.time,.upstream,small { color:var(--muted) }
 td.method,.route { font-weight:550 }
-.status span { border-radius:6px; font-weight:600 }
+.status .badge { border-radius:6px; font-weight:600; padding-inline:7px 4px; gap:2px }
+.status .badge:hover { box-shadow:inset 0 0 0 1px currentColor }
 small { display:block; font-size:11.5px; font-weight:400; overflow:hidden; text-overflow:ellipsis }
 .elapsed > div { font-size:12px; justify-content:space-between }
 .track { width:43%; height:4px; background:var(--subline); border-radius:4px }

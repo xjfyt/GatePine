@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { ChevronLeft, ChevronRight, Gauge, Search } from 'lucide-vue-next'
 import type { GatewayMetrics } from '../../types'
 import { count, percent, precise } from './display'
-import { byPressure, callerRows, serviceRows, utilization } from './limits'
+import { byPressure, callerRows, gauges, serviceRows, utilization } from './limits'
 import type { LogScope } from './logFilter'
 
 const props = defineProps<{metrics:GatewayMetrics}>()
@@ -47,7 +47,7 @@ function timeoutLabel(ms?:number) {
     <table v-if="visible.length" :class="{services:isService}" :aria-label="isService ? '服务并发限制' : '调用方限额使用情况'">
       <thead><tr>
         <th>{{ isService ? '服务' : '调用方 · 所属策略' }}</th>
-        <th class="usage">{{ isService ? '在途请求 / 并发上限' : '本窗口请求 / 分钟上限' }}</th>
+        <th class="usage">{{ isService ? '在途请求 / 并发上限' : '当前占用 / 上限' }}</th>
         <th>{{ isService ? '响应体空闲上限' : '累计放行' }}</th>
         <th>累计拒绝</th>
         <th v-if="isService">累计空闲超时</th>
@@ -58,21 +58,25 @@ function timeoutLabel(ms?:number) {
             <b :title="row.id">{{ row.id }}</b>
             <small v-if="row.policy" :title="row.policy">策略 {{ row.policy }}</small>
           </td>
-          <td class="usage" :class="{full:utilization(row)>=1}" :data-label="isService ? '在途' : '本窗口'">
-            <div>
-              <span>{{ count(row.used) }} <em>/ {{ row.limit ? count(row.limit) : '不限' }}</em></span>
-              <div v-if="row.limit" class="track" :title="percent(row.used,row.limit)">
-                <i :style="{width:Math.min(utilization(row),1)*100+'%'}"/>
+          <td class="usage" :data-label="isService ? '在途' : undefined">
+            <div v-for="gauge in gauges(row)" :key="gauge.name" :class="{full:utilization(gauge)>=1}">
+              <em v-if="gauge.name">{{ gauge.name }}</em>
+              <span>{{ count(gauge.used) }} <em>/ {{ gauge.limit ? count(gauge.limit) : '不限' }}</em></span>
+              <div v-if="gauge.limit" class="track" :title="percent(gauge.used,gauge.limit)">
+                <i :style="{width:Math.min(utilization(gauge),1)*100+'%'}"/>
               </div>
             </div>
           </td>
           <td :data-label="isService ? '空闲上限' : '累计放行'">
             {{ isService ? timeoutLabel(row.idleMs) : count(row.requests ?? 0) }}
+            <small v-if="row.caller?.lateUsage" title="已过本次准入窗口后才收到的用量报告次数">迟报 {{ count(row.caller.lateUsage) }}</small>
           </td>
           <td data-label="累计拒绝" :class="{danger:row.rejected}">
             <button v-if="isService && row.rejected" :aria-label="'查看 '+row.id+' 的并发拒绝日志'"
                     title="在最近 100 条日志中查询并发拒绝" @click="emit('logs',{service:row.id,reason:'service_busy'})">{{ count(row.rejected) }}</button>
             <span v-else>{{ count(row.rejected) }}</span>
+            <small v-if="row.caller?.concurrencyRejected">并发 {{ count(row.caller.concurrencyRejected) }}</small>
+            <small v-if="row.caller?.tokenRejected">Token {{ count(row.caller.tokenRejected) }}</small>
           </td>
           <td v-if="isService" data-label="累计空闲超时" :class="{danger:row.timeouts}">
             <button v-if="row.timeouts" :aria-label="'查看 '+row.id+' 的空闲超时日志'"
@@ -84,7 +88,7 @@ function timeoutLabel(ms?:number) {
     </table>
     <div v-else class="empty" role="status">未找到匹配的{{ isService ? '服务' : '调用方或策略' }}</div>
     <footer>
-      <span>{{ isService ? '在途请求含未结束的流和已升级连接' : '同一策略下，调用方的多把密钥共享每分钟额度' }}</span>
+      <span>{{ isService ? '在途请求含未结束的流和已升级连接' : '同一调用方在同一策略下共享额度。请求数和已知 AI Token 按分钟计，并发按在途计。' }}</span>
       <div v-if="pages > 1">
         <button class="icon-btn" :disabled="!page" aria-label="流量保护上一页" @click="page--"><ChevronLeft :size="15"/></button>
         {{ page + 1 }} / {{ pages }}
@@ -114,7 +118,13 @@ td:last-child, th:last-child { padding-right:20px }
 .identity b { font-weight:550 }
 .identity small { font-size:11.5px; color:var(--muted) }
 .usage { width:30%; text-align:left }
+@container limits (width >= 660px) {
+  table:not(.services) .usage { width:39% }
+}
 .usage > div { gap:12px }
+.usage > div + div { margin-top:4px }
+.usage > div > em { width:39px; flex-shrink:0; font-size:12px }
+td > small { display:block; color:var(--muted); font-size:11.5px; font-weight:400 }
 .usage span { font-weight:600 }
 .usage em { font-style:normal; font-weight:400; color:var(--muted) }
 .track { flex:1; height:6px; border-radius:5px; background:#eaf1fc; overflow:hidden }
@@ -146,8 +156,8 @@ footer div { margin-left:auto; gap:5px }
   .identity,.usage { grid-column:1/-1 }
   .identity b,.identity small { white-space:normal; overflow-wrap:anywhere }
   td[data-label]::before { display:block; content:attr(data-label); color:var(--muted); font-size:11px; font-weight:400 }
-  .usage { display:flex; gap:8px; align-items:center; width:100% }
-  .usage > div { flex:1; min-width:0 }
+  .services .usage { display:flex; gap:8px; align-items:center }
+  .usage > div { flex:1; min-width:0; gap:8px }
 }
 @container limits (width < 350px) {
   .tabs { width:100% }
