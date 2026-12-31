@@ -11,7 +11,7 @@
 > - `src/pool/limits.rs`、`src/proxy/guarded.rs` — 服务回源并发和响应正文空闲限制
 > - `src/proxy/client.rs`、`src/proxy/http1.rs` — 回源池注册表和空闲连接余量
 > - `src/pool.rs`、`src/pool/dns.rs` — 节点维护、探活、地址切换及在途计数
-> - `src/plugins.rs`、`src/plugins/reports.rs` — 本机插件绑定、授权和完成事件
+> - `src/plugins.rs`、`src/plugins/reports.rs`、`src/plugins/observations.rs` — 本机插件绑定、授权、完成事件和按 ID 观测
 > - `src/admin/audit_page.rs`、`src/history/audit.rs` — 审计检索、游标和跨库分页
 > - `src/runtime.rs`、`src/history.rs`、`src/history/operations.rs` — 预览、发布、版本、操作记录与审计
 > - `src/tls.rs`、`src/tls/renewal.rs`、`src/metrics.rs`、`src/metrics/dashboard.rs`、`src/metrics/targets.rs` — 证书、续期回执和统计
@@ -22,7 +22,7 @@
 > - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
 >
 > **维护提示** — 调整路径、权限、字段、默认值或错误处理时，连同同目录的 OpenAPI 定义和控制台调用方一起核对
-> **最后验证** — 2027-01-01，macOS arm64 通过既有 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误、四层会话、WebSocket、gRPC 及 Prometheus 文本与 JSON 指标。新增 `affinity` 按代码静态核对。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
+> **最后验证** — 2027-01-01，macOS arm64 通过既有 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误、四层会话、WebSocket、gRPC 及 Prometheus 文本与 JSON 指标。新增 `affinity` 与按 ID 查询插件状态按代码和契约静态核对。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
 
 ## 一、确认管理入口
 
@@ -90,7 +90,7 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 
 | 权限 | 最低角色 | 允许的管理操作 |
 |---|---|---|
-| `metrics:read` | `viewer` | `GET /metrics`、`GET /metrics/hourly`、`GET /metrics/prometheus` |
+| `metrics:read` | `viewer` | `GET /metrics`、`GET /metrics/plugins`、`GET /metrics/hourly`、`GET /metrics/prometheus` |
 | `config:read` | `viewer` | `GET /config`、`GET /revisions`、`GET /revisions/{revision}`、`POST /preview`、`POST /simulate`、`POST /simulate/compare`、`GET /certificates` |
 | `audit:read` | `viewer` | `GET /audit`、`GET /audit/page` |
 | `config:write` | `operator` | `POST /publish`、`POST /rollback`、`GET /operations/{operationId}`。可单独授予。发布和回滚成功时返回完整配置，操作查询仅返回状态与版本信息 |
@@ -294,6 +294,7 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 | `POST /certificates/import` | 提交 `id`、`certPem` 和 `keyPem`。证书链上限 1 MiB，私钥上限 64 KiB。保存返回的 `id`、`certFile` 和 `keyFile`，将该对象写入 `config.certificates`，由 HTTPS 监听器引用，再预览发布 |
 | `GET /certificates` | 只列当前配置引用的证书，每行 `revision` 为读取配置的版本。证书读取失败时返回 `status=unavailable` 和空 `expiresAt`。轮换步骤见[证书轮换](../05-maintenance/03-certificates.md) |
 | `GET /metrics` | 返回进程计数、最近 60 个分钟桶、路由统计、最多 100 条近期日志和上游状态。`revision` 是读取资源信息时的配置版本，累计数据可跨版本。`rssBytes` 是进程常驻内存，读取失败或不支持的平台返回 0 |
+| `GET /metrics/plugins` | 按插件 ID 查询当前策略引用、在途授权、报告占用和最近结果。只读取内存，不触发插件调用 |
 | `GET /metrics/hourly` | 读取可选的跨重启全实例合计。默认最近 24 个 UTC 小时，详见[小时统计](../05-maintenance/12-hourly.md) |
 | `GET /metrics/prometheus` | 使用管理凭据拉取 Prometheus 0.0.4 文本，可为采集器签发仅含 `metrics:read` 的 `viewer` 访问密钥 |
 | `GET /audit` | 合并配置事件和最近 200 条身份事件，按时间倒序返回最多 300 条。`user.role`、`user.disable`、`user.enable` 分别记录角色变更、停用和启用。变更原因会进入审计，避免填写密钥 |
@@ -435,7 +436,7 @@ AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出�
 
 ### 6、检查插件授权与完成报告
 
-只有启用插件目录时 `GET /metrics` 才返回 `plugins`。计数反映当前进程所有插件的合计值。报告投递与授权相互独立，重启会清空计数。
+只有启用插件目录时 `GET /metrics` 才返回 `plugins`。这里和 Prometheus 都只提供进程合计，重启后重新累计。报告投递失败不改变授权结果。
 
 | 字段 | 如何处理 |
 |---|---|
@@ -444,6 +445,31 @@ AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出�
 | `busy`、`unavailable` | 前者检查授权并发和报告名额，后者检查插件进程、套接字、超时与协议。两类均导致新授权返回 503 |
 | `reportPending`、`reportCapacity` | 已预留、排队中及投递中的报告数与上限 256。长流结束前可能持续占用预留名额 |
 | `reportAcknowledged`、`reportFailed`、`reportRetries` | 已确认、放弃投递的事件数及额外尝试次数。报告未能送达时核对插件侧持久记录，不能从计数推断所有报告均已完成结算 |
+
+按插件排查时调用 `GET /admin/v1/metrics/plugins`，无需查询参数或请求体。所有登录角色和有 `metrics:read` 的访问密钥均可读取。凭据无效时返回 401，权限不足时返回 403。成功时返回 200，顶层固定包含下表五个字段。接口不列出插件目录、套接字路径、策略名、路由、请求标识、凭据或原始错误，也不探测插件。
+
+| 字段 | 口径 |
+|---|---|
+| `enabled` | 是否启用插件目录。关闭时 `rows=[]`、`evictions=0`。开启但既无引用也无样本时同样返回空数组 |
+| `revision` | 查询策略所用的快照版本，不含草案。用于核对引用，无法限定计数的起点 |
+| `capacity` | 固定为 512，仅限制进程内保留样本的插件 ID 数。授权和报告名额仍由所有插件共享 |
+| `evictions` | 本进程累计淘汰的空闲样本数。样本满时新 ID 可替换空闲项，授权或报告名额仍在使用的项保留 |
+| `rows` | 已就绪快照的策略引用与保留样本按 ID 合并去重，区分大小写，按 ASCII 升序，最多 4096 个配置引用加 512 个样本，共 4608 行 |
+
+每行的 `id` 为插件标识。`configured=true` 表示当前快照已就绪且至少有一条策略引用它，包括未挂到任何路由的策略。核对线上引用时，另查同一实例、同一版本的 `GET /metrics`，确认 `ready=true`。未就绪时只列出保留样本，`configured` 均为 `false`。恢复失败或关闭插件目录时，空列表不能说明已保存的引用全部移除。
+
+`sampled=true` 表示内存中有该 ID 的记录，可能只发生过尚未完成或已取消的授权。没有样本时各计数和占用为零，最近结果和时间均为 `null`。既无引用又无样本的 ID 不出现。
+
+每行包含 `GET /metrics` 中 `plugins` 的九个计数和占用字段，不重复返回 `concurrencyLimit`、`reportCapacity`。同一 ID 跨策略和版本合并，样本被淘汰或进程重启后重新累计，逐行相加可能与进程合计不同。`inFlight` 与 `reportPending` 可同时包含同一请求。授权完成前取消不会增加授权结果数。
+
+| 最近结果字段 | 如何判读 |
+|---|---|
+| `lastAuthorization` | `allowed` 放行，`denied` 插件业务拒绝，`rejected` 本机方法名或业务凭据校验失败。后两种均累计到 `denied` |
+| 同一字段的故障和容量结果 | `busy` 表示授权或报告名额已满。`offline` 表示连接时套接字不存在或拒绝连接，`unavailable` 表示其他不可用。后两种均累计到 `unavailable` |
+| `lastReport` | `acknowledged` 收到确认，`failed` 结束投递仍未确认。单次重试不产生新终态 |
+| `lastAuthorizationAt`、`lastReportAt` | 各自结果的记录时间，RFC 3339 UTC 毫秒。尚无对应结果时该结果与时间同时为 `null`，四个字段始终存在 |
+
+两种最近结果可能来自不同请求。一次放行无法证明插件仍然在线，旧 ID 的占用暂时归零也无法排除持有旧快照的请求稍后进入授权。切换示例见[接口定义](./openapi.yaml)的 `pluginMetrics`，停旧进程前按[插件运维步骤](../04-modules/04-extensions.md)复核旧流和报告。
 
 ### 7、读取 HTTP 延迟与会话时长
 

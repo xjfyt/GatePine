@@ -1,5 +1,6 @@
 use super::*;
 use crate::model::Policy;
+use serde_json::{Value, json};
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
@@ -40,6 +41,37 @@ fn context() -> Context<'static> {
         consumer_policy: Some("auth"),
         consumer: Some("team"),
     }
+}
+
+fn observed(host: &Host, revision: u64, ids: &[&str]) -> Value {
+    let mut config = Config::default();
+    for id in ids {
+        config.policies.push(Policy {
+            id: "private-policy".into(),
+            plugin: Some(PluginBinding {
+                id: (*id).into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+    serde_json::to_value(host.observations(revision, Some(&config))).unwrap()
+}
+
+fn row<'a>(view: &'a Value, id: &str) -> &'a Value {
+    view["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap()
+}
+
+fn assert_timestamp(value: &Value) {
+    let time = value.as_str().unwrap();
+    assert_eq!(time.len(), 24);
+    assert!(time.ends_with('Z'));
+    assert!(chrono::DateTime::parse_from_rfc3339(time).is_ok());
 }
 
 async fn receive(listener: &UnixListener) -> (UnixStream, Request) {
@@ -99,6 +131,41 @@ fn bindings_and_private_directory_are_checked_without_contacting_plugins() {
     assert!(Host::open(alias.join("")).is_err());
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
     assert!(Host::open(dir.path().into()).is_err());
+}
+
+#[tokio::test]
+async fn observations_merge_configured_ids_without_probing_or_creating_samples() {
+    let disabled = Host(None);
+    assert_eq!(
+        observed(&disabled, 8, &[]),
+        json!({"enabled":false, "revision":8, "capacity":512, "evictions":0, "rows":[]})
+    );
+    let (_dir, host, binding, listener) = fixture();
+    let original = host.metrics();
+    let view = observed(&host, 9, &[&binding.id, "Auth", "Auth", "auth"]);
+    assert_eq!(view["enabled"], true);
+    assert_eq!(view["revision"], 9);
+    assert_eq!(view["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(view["rows"][0]["id"], "Auth");
+    assert_eq!(view["rows"][1]["id"], "auth");
+    assert_eq!(
+        view["rows"][2],
+        json!({
+            "id":"test-v1","configured":true,"sampled":false,"inFlight":0,
+            "allowed":0,"denied":0,"unavailable":0,"busy":0,"reportPending":0,
+            "reportAcknowledged":0,"reportFailed":0,"reportRetries":0,
+            "lastAuthorization":null,"lastAuthorizationAt":null,
+            "lastReport":null,"lastReportAt":null
+        })
+    );
+    assert!(!view.to_string().contains("private-policy"));
+    assert_eq!(observed(&host, 10, &[])["rows"], json!([]));
+    assert_eq!(host.metrics(), original);
+    assert!(
+        timeout(Duration::from_millis(10), listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -200,6 +267,20 @@ async fn an_accepted_stream_keeps_metadata_only_and_retries_its_original_target(
     );
     assert!(next.unwrap().is_none());
     assert_eq!(host.metrics().unwrap()["reportPending"], 1);
+    let view = observed(&host, 53, &[&binding.id]);
+    let old = row(&view, "test-v1");
+    assert_eq!(old["configured"], false);
+    assert_eq!(old["sampled"], true);
+    assert_eq!(old["inFlight"], 0);
+    assert_eq!(old["reportPending"], 1);
+    assert_eq!(old["lastAuthorization"], "allowed");
+    assert_timestamp(&old["lastAuthorizationAt"]);
+    assert!(old["lastReport"].is_null());
+    let new = row(&view, "test-v2");
+    assert_eq!(new["configured"], true);
+    assert_eq!(new["allowed"], 1);
+    assert_eq!(new["reportPending"], 0);
+    assert!(!view.to_string().contains("demo-only"));
     receipt.finish(200, 11, 45, Some((0, 7)));
     let (mut first_io, first) = receive(&listener).await;
     // A stale acknowledgement must not settle the event.
@@ -223,6 +304,15 @@ async fn an_accepted_stream_keeps_metadata_only_and_retries_its_original_target(
     assert_eq!(metrics["reportPending"], 0);
     assert_eq!(metrics["reportAcknowledged"], 1);
     assert_eq!(metrics["reportFailed"], 0);
+    let view = observed(&host, 54, &["test-v1"]);
+    let old = row(&view, "test-v1");
+    assert_eq!(old["configured"], true);
+    assert_eq!(old["reportPending"], 0);
+    assert_eq!(old["reportRetries"], 1);
+    assert_eq!(old["reportAcknowledged"], 1);
+    assert_eq!(old["lastReport"], "acknowledged");
+    assert_timestamp(&old["lastReportAt"]);
+    assert!(row(&view, "test-v2")["lastReport"].is_null());
 }
 
 #[tokio::test]
@@ -241,6 +331,15 @@ async fn failures_and_declines_do_not_trigger_completion_or_transfer_credentials
             reply(&listener, action),
         );
         assert_eq!(result.err().unwrap().as_u16(), expected);
+        let view = observed(&host, 52, &[]);
+        assert_eq!(
+            row(&view, &binding.id)["lastAuthorization"],
+            if expected == 503 {
+                "unavailable"
+            } else {
+                "denied"
+            }
+        );
         let Request::Authorize(auth) = request else {
             panic!()
         };
@@ -284,6 +383,13 @@ async fn failures_and_declines_do_not_trigger_completion_or_transfer_credentials
     assert_eq!(metrics["denied"], 9);
     assert_eq!(metrics["unavailable"], 3);
     assert_eq!(metrics["reportPending"], 0);
+    let view = observed(&host, 52, &[]);
+    let current = row(&view, &binding.id);
+    assert_eq!(current["denied"], 9);
+    assert_eq!(current["unavailable"], 3);
+    assert_eq!(current["lastAuthorization"], "rejected");
+    assert_eq!(current["reportPending"], 0);
+    assert!(current["lastReport"].is_null());
 }
 
 #[tokio::test]
@@ -308,6 +414,12 @@ async fn busy_gates_reject_before_opening_a_socket() {
     );
     assert_eq!(host.metrics().unwrap()["busy"], 2);
     assert_eq!(host.metrics().unwrap()["reportPending"], REPORTS);
+    let view = observed(&host, 52, &[]);
+    let current = row(&view, &binding.id);
+    assert_eq!(current["busy"], 2);
+    assert_eq!(current["lastAuthorization"], "busy");
+    assert_eq!(current["inFlight"], 0);
+    assert_eq!(current["reportPending"], 0);
     drop(slots);
     assert_eq!(host.metrics().unwrap()["reportPending"], 0);
 }
@@ -322,9 +434,19 @@ async fn approval_releases_authorization_permit_and_cancellation_reports_unknown
         accepted = receive(&listener) => accepted,
     };
     assert_eq!(host.metrics().unwrap()["reportPending"], 1);
+    let view = observed(&host, 52, &[]);
+    let current = row(&view, &binding.id);
+    assert_eq!(current["inFlight"], 1);
+    assert_eq!(current["reportPending"], 1);
     drop(pending);
     assert_eq!(host.metrics().unwrap()["reportPending"], 0);
     assert_eq!(host.metrics().unwrap()["inFlight"], 0);
+    let view = observed(&host, 52, &[]);
+    let current = row(&view, &binding.id);
+    assert_eq!(current["inFlight"], 0);
+    assert_eq!(current["reportPending"], 0);
+    assert!(current["lastAuthorization"].is_null());
+    assert!(current["lastReport"].is_null());
     let (authorized, request) = tokio::join!(
         host.authorize(&binding, context(), &mut headers),
         reply(&listener, Action::Allow),
@@ -351,6 +473,10 @@ async fn timeout_and_exhausted_retries_release_all_slots() {
     );
     assert_eq!(expired.err(), Some(StatusCode::SERVICE_UNAVAILABLE));
     assert_eq!(host.metrics().unwrap()["reportPending"], 0);
+    assert_eq!(
+        observed(&host, 52, &[])["rows"][0]["lastAuthorization"],
+        "unavailable"
+    );
     binding.timeout_ms = 0;
     let (approved, _) = tokio::join!(
         host.authorize(&binding, context(), &mut headers),
@@ -363,6 +489,92 @@ async fn timeout_and_exhausted_retries_release_all_slots() {
     assert_eq!(metrics["reportPending"], 0);
     assert_eq!(metrics["reportFailed"], 1);
     assert_eq!(metrics["reportRetries"], 2);
+    let view = observed(&host, 52, &[]);
+    let current = row(&view, &binding.id);
+    assert_eq!(current["lastAuthorization"], "allowed");
+    assert_eq!(current["lastReport"], "failed");
+    assert_timestamp(&current["lastReportAt"]);
+    assert_eq!(current["reportFailed"], 1);
+    assert_eq!(current["reportRetries"], 2);
+    assert_eq!(current["reportPending"], 0);
+}
+
+#[tokio::test]
+async fn refused_and_missing_sockets_are_offline_observations() {
+    let (dir, host, binding, listener) = fixture();
+    drop(listener);
+    for attempt in 1..=2 {
+        if attempt == 2 {
+            fs::remove_file(socket(dir.path(), &binding)).unwrap();
+        }
+        let result = host
+            .authorize(&binding, context(), &mut HeaderMap::new())
+            .await;
+        assert_eq!(result.err(), Some(StatusCode::SERVICE_UNAVAILABLE));
+        let view = serde_json::to_value(host.observations(53, None)).unwrap();
+        let current = row(&view, &binding.id);
+        assert_eq!(current["configured"], false);
+        assert_eq!(current["lastAuthorization"], "offline");
+        assert_eq!(current["unavailable"], attempt);
+        assert_eq!(current["reportPending"], 0);
+        assert!(current["lastReport"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn a_full_history_keeps_every_permit_holder_and_does_not_limit_new_calls() {
+    let (_dir, host, binding, listener) = fixture();
+    let active = host.0.as_ref().unwrap();
+    let samples = &active.observations;
+    let reports: Vec<_> = (0..REPORTS)
+        .map(|i| {
+            let guard = samples.begin(&format!("report-{i}"), active.auth.try_acquire().unwrap());
+            let slot = guard.reserve(active.reports.reserve().unwrap());
+            guard.complete(None);
+            slot
+        })
+        .collect();
+    let authorizations: Vec<_> = (0..AUTHORIZATIONS)
+        .map(|i| samples.begin(&format!("auth-{i}"), active.auth.try_acquire().unwrap()))
+        .collect();
+
+    // Rotate more than a full table of unrelated IDs while every business
+    // permit is held. Snapshots and configuration must not pin idle entries.
+    let capacity = 512;
+    for i in 0..2 * capacity {
+        samples.busy(&format!("busy-{i}"));
+    }
+    let view = observed(&host, 53, &["busy-0", "busy-0", "auth-0", "unseen"]);
+    assert_eq!(view["capacity"], capacity);
+    assert_eq!(view["evictions"], capacity + AUTHORIZATIONS + REPORTS);
+    assert_eq!(view["rows"].as_array().unwrap().len(), capacity + 2);
+    assert_eq!(row(&view, "busy-0")["sampled"], false);
+    assert_eq!(row(&view, "busy-0")["busy"], 0);
+    assert_eq!(row(&view, "auth-0")["configured"], true);
+    for i in 0..REPORTS {
+        assert_eq!(row(&view, &format!("report-{i}"))["reportPending"], 1);
+    }
+    for i in 0..AUTHORIZATIONS {
+        assert_eq!(row(&view, &format!("auth-{i}"))["inFlight"], 1);
+    }
+    drop(authorizations);
+    drop(reports);
+
+    let mut headers = HeaderMap::new();
+    let (authorized, _) = tokio::join!(
+        host.authorize(&binding, context(), &mut headers),
+        reply(&listener, Action::Allow)
+    );
+    drop(authorized.unwrap().unwrap());
+    let ((), _) = tokio::join!(host.drain(), reply(&listener, Action::Ack));
+    let view = observed(&host, 54, &[]);
+    let current = row(&view, &binding.id);
+    assert_eq!(current["allowed"], 1);
+    assert_eq!(current["reportAcknowledged"], 1);
+    assert_eq!(current["reportPending"], 0);
+    assert_eq!(view["rows"].as_array().unwrap().len(), capacity);
+    assert_eq!(host.metrics().unwrap()["reportPending"], 0);
+    assert_eq!(host.metrics().unwrap()["inFlight"], 0);
 }
 
 #[tokio::test]

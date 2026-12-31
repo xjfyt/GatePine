@@ -270,6 +270,13 @@ async fn metrics(State(rt): Shared, Extension(reader): Extension<hourly::Reader>
     view["ready"] = json!(snapshot.ready);
     Json(view)
 }
+async fn plugin_metrics(State(rt): Shared) -> Json<crate::plugins::Snapshot> {
+    let snapshot = rt.snapshot();
+    // Failed restore keeps unvalidated configuration for repair. Only a
+    // ready snapshot can supply trusted, bounded plugin IDs to metrics.
+    let active = snapshot.ready.then_some(snapshot.config.as_ref());
+    Json(rt.plugins.observations(snapshot.revision, active))
+}
 async fn prometheus(State(rt): Shared) -> Result<impl IntoResponse, Error> {
     // Limit concurrent snapshot construction, including jobs whose clients
     // disconnect while spawn_blocking is still rendering the text.
@@ -355,6 +362,7 @@ pub fn router(rt: Arc<Runtime>, auth: Arc<Auth>, hourly: hourly::Reader) -> Rout
             .route("/metrics", get(metrics))
             .route("/metrics/hourly", get(history_metrics))
             .layer(Extension(hourly))
+            .route("/metrics/plugins", get(plugin_metrics))
             .route("/metrics/prometheus", get(prometheus)),
     ))
     .merge(scoped(

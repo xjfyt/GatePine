@@ -1,6 +1,6 @@
 //! Admission reserves capacity through the last delivery attempt. An SSE
 //! connection holds metadata and a permit, not an RPC socket or a sender task.
-use super::{Counters, Failure, REPORTS, Target};
+use super::{Counters, Failure, REPORTS, Target, observations::Reservation};
 use futures_util::{StreamExt, stream};
 use gatepine_plugin_wire::{Action, Authorize, Finish, Request, Usage};
 use std::{
@@ -26,7 +26,7 @@ pub(crate) struct Receipt {
 }
 
 struct Report {
-    _slot: OwnedSemaphorePermit,
+    slot: Reservation,
     target: Target,
     event: Request,
     stats: Arc<Counters>,
@@ -64,7 +64,7 @@ impl Queue {
 
     pub(super) fn receipt(
         &self,
-        permit: OwnedSemaphorePermit,
+        slot: Reservation,
         target: Target,
         grant: Authorize,
         stats: Arc<Counters>,
@@ -87,7 +87,7 @@ impl Queue {
         Box::new(Receipt {
             sender: self.sender.clone(),
             report: Some(Report {
-                _slot: permit,
+                slot,
                 target,
                 event,
                 stats,
@@ -145,8 +145,9 @@ impl Report {
             if delay != 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 self.stats.retries.fetch_add(1, Ordering::Relaxed);
+                self.slot.retry();
             }
-            if self.target.call(&self.event).await == Some(Action::Ack) {
+            if matches!(self.target.call(&self.event).await, Ok(Action::Ack)) {
                 self.acknowledged = true;
                 break;
             }
@@ -156,6 +157,7 @@ impl Report {
 
 impl Drop for Report {
     fn drop(&mut self) {
+        self.slot.complete(self.acknowledged);
         let counter = if self.acknowledged {
             &self.stats.acknowledged
         } else {

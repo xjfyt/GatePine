@@ -612,6 +612,65 @@ paths:
           content: {application/json: {schema: {$ref: '#/components/schemas/Metrics'}}}
         '403': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
+  /admin/v1/metrics/plugins:
+    get:
+      operationId: pluginMetrics
+      security: *sessionOrKey
+      x-access-key-scope: metrics:read
+      summary: 按本机插件 ID 查看配置引用、授权和完成报告
+      description: |
+        任一登录角色或获授权的管理密钥可查。无须参数。只读取当前快照及进程内记录，不扫描套接字或调用插件。
+        核对线上引用前另查同版本 GET /admin/v1/metrics 的 ready。未就绪时只返回保留样本，configured 均为 false。
+        最近一次结果无法证明当前可用。单次占用归零后，持有旧快照的请求仍可能开始授权。
+        GET /admin/v1/metrics 中的 plugins 和 Prometheus 保留进程合计，不按 ID 展开。
+      responses:
+        '200':
+          description: 按 ID 排序的插件观测结果，关闭插件目录时也可查询
+          headers: *headers
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PluginMetricsReport'}
+              example:
+                enabled: true
+                revision: 12
+                capacity: 512
+                evictions: 0
+                rows:
+                  - id: meter-v1
+                    configured: false
+                    sampled: true
+                    inFlight: 0
+                    allowed: 3
+                    denied: 0
+                    unavailable: 0
+                    busy: 0
+                    reportPending: 1
+                    reportAcknowledged: 2
+                    reportFailed: 0
+                    reportRetries: 0
+                    lastAuthorization: allowed
+                    lastAuthorizationAt: '2027-01-01T01:20:00.000Z'
+                    lastReport: acknowledged
+                    lastReportAt: '2027-01-01T01:19:59.000Z'
+                  - id: meter-v2
+                    configured: true
+                    sampled: false
+                    inFlight: 0
+                    allowed: 0
+                    denied: 0
+                    unavailable: 0
+                    busy: 0
+                    reportPending: 0
+                    reportAcknowledged: 0
+                    reportFailed: 0
+                    reportRetries: 0
+                    lastAuthorization: null
+                    lastAuthorizationAt: null
+                    lastReport: null
+                    lastReportAt: null
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
   /admin/v1/metrics/hourly:
     get:
       operationId: hourlyMetrics
@@ -1607,8 +1666,87 @@ components:
         reportCapacity: {type: integer, const: 256}
         reportPending: {type: integer, minimum: 0, maximum: 256, description: 已预留、排队中或投递中的完成事件}
         reportAcknowledged: {$ref: '#/components/schemas/UInt', description: 已收到确认的事件数}
-        reportFailed: {$ref: '#/components/schemas/UInt', description: 已尝试后放弃投递的事件数}
+        reportFailed: {$ref: '#/components/schemas/UInt', description: 结束投递仍未收到确认的事件数}
         reportRetries: {$ref: '#/components/schemas/UInt', description: 额外投递尝试次数}
+    PluginMetricsReport:
+      type: object
+      additionalProperties: false
+      required: [enabled, revision, capacity, evictions, rows]
+      properties:
+        enabled: {type: boolean, description: 当前进程是否启用本机插件目录}
+        revision: {$ref: '#/components/schemas/UInt', description: 读取策略引用时的快照版本，计数可以跨版本}
+        capacity: {type: integer, const: 512, description: 最多保留多少个插件 ID 的样本，独立于授权和报告名额}
+        evictions: {$ref: '#/components/schemas/UInt', description: 本次进程累计淘汰的空闲样本数，持有授权或报告名额的样本保留}
+        rows:
+          type: array
+          description: 启用插件目录时，已就绪快照的策略引用和保留样本按区分大小写的 ID 去重，按 ASCII 升序返回
+          maxItems: 4608
+          items: {$ref: '#/components/schemas/PluginMetricsRow'}
+          allOf:
+            - contains: {properties: {sampled: {const: true}}}
+              minContains: 0
+              maxContains: 512
+            - contains: {properties: {configured: {const: true}}}
+              minContains: 0
+              maxContains: 4096
+      if: {properties: {enabled: {const: false}}}
+      then: {properties: {evictions: {const: 0}, rows: {maxItems: 0}}}
+    PluginMetricsRow:
+      type: object
+      additionalProperties: false
+      description: 同一 ID 跨策略和版本合并，进程重启或样本淘汰后重新累计。授权和报告占用可重叠
+      required: [id, configured, sampled, inFlight, allowed, denied, unavailable, busy, reportPending,
+        reportAcknowledged, reportFailed, reportRetries, lastAuthorization, lastAuthorizationAt, lastReport, lastReportAt]
+      properties:
+        id: {type: string, minLength: 1, maxLength: 32, pattern: '^[A-Za-z0-9_-]+$'}
+        configured: {type: boolean, description: 当前快照已就绪且至少一条策略引用该 ID，包括尚未绑定路由的策略}
+        sampled: {type: boolean, description: 进程内保有该 ID 的样本，可能只有正在进行或已取消的授权}
+        inFlight: {type: integer, minimum: 0, maximum: 64, description: 当前占用的授权名额}
+        allowed: {$ref: '#/components/schemas/UInt', description: 放行次数}
+        denied: {$ref: '#/components/schemas/UInt', description: 插件业务拒绝及本机方法名或凭据校验失败次数}
+        unavailable: {$ref: '#/components/schemas/UInt', description: 授权不可用次数，包含 offline}
+        busy: {$ref: '#/components/schemas/UInt', description: 授权或报告名额不足次数}
+        reportPending: {type: integer, minimum: 0, maximum: 256, description: 预留、排队或投递中的报告名额，含长流和重试等待}
+        reportAcknowledged: {$ref: '#/components/schemas/UInt', description: 收到确认的完成事件数}
+        reportFailed: {$ref: '#/components/schemas/UInt', description: 结束投递仍未收到确认的事件数}
+        reportRetries: {$ref: '#/components/schemas/UInt', description: 额外投递尝试次数}
+        lastAuthorization:
+          type: [string, 'null']
+          enum: [allowed, denied, rejected, busy, offline, unavailable, null]
+          description: 最近完成的授权。denied 为插件业务拒绝，rejected 为本机输入拒绝，offline 为套接字不存在或拒绝连接。无结果为 null
+        lastAuthorizationAt: {$ref: '#/components/schemas/PluginResultTime', description: 最近授权结果记录时间}
+        lastReport:
+          type: [string, 'null']
+          enum: [acknowledged, failed, null]
+          description: 最近完成事件的最终投递结果，独立于授权。未取得终态时为 null
+        lastReportAt: {$ref: '#/components/schemas/PluginResultTime', description: 最近报告终态记录时间}
+      allOf:
+        - if: {properties: {sampled: {const: false}}}
+          then:
+            properties:
+              configured: {const: true}
+              inFlight: {const: 0}
+              allowed: {const: 0}
+              denied: {const: 0}
+              unavailable: {const: 0}
+              busy: {const: 0}
+              reportPending: {const: 0}
+              reportAcknowledged: {const: 0}
+              reportFailed: {const: 0}
+              reportRetries: {const: 0}
+              lastAuthorization: {const: null}
+              lastReport: {const: null}
+        - if: {properties: {lastAuthorization: {const: null}}}
+          then: {properties: {lastAuthorizationAt: {const: null}}}
+          else: {properties: {lastAuthorizationAt: {type: string}}}
+        - if: {properties: {lastReport: {const: null}}}
+          then: {properties: {lastReportAt: {const: null}}}
+          else: {properties: {lastReportAt: {type: string}}}
+    PluginResultTime:
+      type: [string, 'null']
+      format: date-time
+      pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$'
+      description: UTC 毫秒时间，尚无对应结果时为 null
     UpstreamPools:
       type: object
       description: HTTP 类回源池汇总，仅按池键计数，无法据此推断套接字数。创建和淘汰计数在进程重启后重新开始。

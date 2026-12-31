@@ -14,7 +14,9 @@ use std::{
 };
 use tokio::{sync::Semaphore, time::timeout};
 
+mod observations;
 mod reports;
+pub(crate) use observations::Snapshot;
 pub(crate) use reports::Receipt;
 #[cfg(all(test, unix))]
 mod tests;
@@ -53,6 +55,7 @@ struct Enabled {
     reports: reports::Queue,
     closing: AtomicBool,
     stats: Arc<Counters>,
+    observations: observations::Observations,
 }
 
 struct Target {
@@ -61,10 +64,12 @@ struct Target {
     deadline: Duration,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum Failure {
     Denied(StatusCode),
+    Rejected(StatusCode),
     Busy,
+    Offline,
     Unavailable,
 }
 
@@ -104,7 +109,7 @@ fn bearer(headers: &mut HeaderMap) -> Result<String, Failure> {
                 && (1..=2048).contains(&token.len())
                 && token.bytes().all(|b| b.is_ascii_graphic())
         })
-        .ok_or(Failure::Denied(StatusCode::UNAUTHORIZED))?
+        .ok_or(Failure::Rejected(StatusCode::UNAUTHORIZED))?
         .1
         .to_owned();
     headers.remove(AUTHORIZATION);
@@ -140,6 +145,7 @@ impl Host {
             reports: reports::Queue::start()?,
             closing: AtomicBool::new(false),
             stats: Arc::default(),
+            observations: Default::default(),
         }))))
     }
 
@@ -169,9 +175,13 @@ impl Host {
         let stats = &host.stats;
         let (counter, result) = match outcome {
             Ok(receipt) => (&stats.allowed, Ok(receipt)),
-            Err(Failure::Denied(status)) => (&stats.denied, Err(status)),
+            Err(Failure::Denied(status) | Failure::Rejected(status)) => {
+                (&stats.denied, Err(status))
+            }
             Err(Failure::Busy) => (&stats.busy, Err(StatusCode::SERVICE_UNAVAILABLE)),
-            Err(Failure::Unavailable) => (&stats.unavailable, Err(StatusCode::SERVICE_UNAVAILABLE)),
+            Err(Failure::Offline | Failure::Unavailable) => {
+                (&stats.unavailable, Err(StatusCode::SERVICE_UNAVAILABLE))
+            }
         };
         counter.fetch_add(1, Ordering::Relaxed);
         result
@@ -218,20 +228,39 @@ impl Enabled {
         context: Context<'_>,
         headers: &mut HeaderMap,
     ) -> Result<Option<Box<Receipt>>, Failure> {
-        let _auth = self.auth.try_acquire().map_err(|_| Failure::Busy)?;
+        validate(binding).map_err(|_| Failure::Unavailable)?;
+        let Ok(permit) = self.auth.try_acquire() else {
+            self.observations.busy(&binding.id);
+            return Err(Failure::Busy);
+        };
+        let auth = self.observations.begin(&binding.id, permit);
+        let outcome = self.exchange(binding, context, headers, &auth).await;
+        auth.complete(outcome.as_ref().err());
+        outcome
+    }
+
+    async fn exchange(
+        &self,
+        binding: &PluginBinding,
+        context: Context<'_>,
+        headers: &mut HeaderMap,
+        auth: &observations::Authorization<'_>,
+    ) -> Result<Option<Box<Receipt>>, Failure> {
         if self.closing.load(Ordering::Acquire)
             || context.consumer.is_some() != context.consumer_policy.is_some()
-            || validate(binding).is_err()
         {
             return Err(Failure::Unavailable);
         }
         if context.method.as_str().len() > 32 {
-            return Err(Failure::Denied(StatusCode::BAD_REQUEST));
+            return Err(Failure::Rejected(StatusCode::BAD_REQUEST));
         }
         let bearer = (binding.credential == "bearer")
             .then(|| bearer(headers))
             .transpose()?;
-        let reserved = binding.report.then(|| self.reports.reserve()).transpose()?;
+        let reserved = binding
+            .report
+            .then(|| self.reports.reserve().map(|slot| auth.reserve(slot)))
+            .transpose()?;
         let target = Target {
             path: socket(&self.root, binding),
             uid: self.uid,
@@ -252,12 +281,12 @@ impl Enabled {
             bearer,
             report: binding.report,
         });
-        match target.call(&request).await {
-            Some(Action::Allow) => {}
-            Some(Action::Unauthorized) => return Err(Failure::Denied(StatusCode::UNAUTHORIZED)),
-            Some(Action::Forbidden) => return Err(Failure::Denied(StatusCode::FORBIDDEN)),
-            Some(Action::Limited) => return Err(Failure::Denied(StatusCode::TOO_MANY_REQUESTS)),
-            _ => return Err(Failure::Unavailable),
+        match target.call(&request).await? {
+            Action::Allow => {}
+            Action::Unauthorized => return Err(Failure::Denied(StatusCode::UNAUTHORIZED)),
+            Action::Forbidden => return Err(Failure::Denied(StatusCode::FORBIDDEN)),
+            Action::Limited => return Err(Failure::Denied(StatusCode::TOO_MANY_REQUESTS)),
+            Action::Ack => return Err(Failure::Unavailable),
         }
         let Some(permit) = reserved else {
             return Ok(None);
@@ -276,23 +305,35 @@ impl Enabled {
 
 impl Target {
     #[cfg(unix)]
-    async fn call(&self, request: &Request) -> Option<Action> {
+    async fn call(&self, request: &Request) -> Result<Action, Failure> {
+        use std::io::ErrorKind;
         timeout(self.deadline, async {
-            let mut socket = tokio::net::UnixStream::connect(&self.path).await.ok()?;
-            if socket.peer_cred().ok()?.uid() != self.uid {
-                return None;
+            let mut socket =
+                tokio::net::UnixStream::connect(&self.path)
+                    .await
+                    .map_err(|error| match error.kind() {
+                        ErrorKind::NotFound | ErrorKind::ConnectionRefused => Failure::Offline,
+                        _ => Failure::Unavailable,
+                    })?;
+            if socket.peer_cred().map_err(|_| Failure::Unavailable)?.uid() != self.uid {
+                return Err(Failure::Unavailable);
             }
-            wire::write_frame(&mut socket, request).await.ok()?;
-            let reply: wire::Reply = wire::read_frame(&mut socket).await.ok()?;
+            wire::write_frame(&mut socket, request)
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            let reply: wire::Reply = wire::read_frame(&mut socket)
+                .await
+                .map_err(|_| Failure::Unavailable)?;
             (reply.version == wire::VERSION && reply.request_id == request.request_id())
                 .then_some(reply.action)
+                .ok_or(Failure::Unavailable)
         })
         .await
-        .ok()?
+        .unwrap_or(Err(Failure::Unavailable))
     }
 
     #[cfg(not(unix))]
-    async fn call(&self, _: &Request) -> Option<Action> {
-        None
+    async fn call(&self, _: &Request) -> Result<Action, Failure> {
+        Err(Failure::Unavailable)
     }
 }
