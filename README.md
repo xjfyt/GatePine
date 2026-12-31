@@ -22,7 +22,7 @@ GatePine 是面向自托管网站、API 和内网端口的 Rust 网关。一个�
 - 按需安装[独立 Rust 插件](./docs/10-developer-api/04-plugins.md)，对接自己的认证系统、记录用量或演练[点数预留与结算](./docs/10-developer-api/06-credits.md)。默认不启动插件进程，示例不处理真实款项。
 - 可按路由启用 [AI 网关](./docs/03-config/03-ai-gateway.md)，同一模型别名跨多家供应商分流。内置 OpenAI 兼容、Anthropic 和 Gemini 协议转换，支持聊天、向量和无状态文本 Responses，按任务和[能力](./docs/03-config/04-ai-capabilities.md)选择部署，按并发、请求数和已上报 Token 限制新请求。
 - 用[请求样例](./docs/11-hosts/04-simulation.md)对照线上与草案的选路和策略，遇到并发变更时[逐项合并草案](./docs/11-hosts/09-merge.md)。通过发布历史回滚，用[审计检索](./docs/11-hosts/10-audit.md)核对操作。
-- 在“用户与权限”绑定 OIDC 身份，在“访问密钥”按用途给 MCP、Skill 和自动化客户端授予管理 API 权限。当前提供 HTTP 管理接口，MCP 服务端及 Skill 连接器留待后续接入。
+- 在“用户与权限”绑定 OIDC 身份，在“访问密钥”按用途给 MCP、Skill 和自动化客户端授予管理 API 权限。通过[本机 MCP 连接器](./docs/10-developer-api/08-mcp.md)按需读取运行概况、近期流量、推理和插件汇总，不新增网络端口。暂未提供独立 Skill 连接器。
 
 当前版本处于首版验证阶段，采用 [MIT 许可](./LICENSE)。可查阅[工程进度与实测数据](./PROGRESS.md)、[下一阶段任务](./docs/09-archive/plans/2026-12-31-next-stage.md)和[持续集成记录](https://github.com/xjfyt/GatePine/actions/workflows/ci.yml)。
 
