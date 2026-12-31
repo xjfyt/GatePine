@@ -13,6 +13,8 @@
 
 ## 一、选择接入方式
 
+接入新端点前先看[供应商兼容清单](./05-providers.md)，区分预设、隔离协议验证和真实模型权限。按部署声明[模型能力](./04-ai-capabilities.md)，用[长流验证](../05-maintenance/05-stream-bench.md)检查输出、用量与取消。
+
 普通网站、API 和四层代理沿用[原有配置](./01-configuration.md)。如果应用直接使用供应商原生协议，只需要观察返回的用量，可在 `proxy` 路由的上游服务开启 `llm`。需要在多个供应商之间分流、对外固定模型名或集中注入上游凭据时，在 HTTP(S) 监听器上单独创建 `action: "ai"` 路由。
 
 [回环示例](../../examples/ai-loopback.json)在 `/ai` 下提供接口。调用方使用的模型名始终是 `chat`。部署 `demo-chat` 将它映射为服务 `demo-origin` 上的 `demo-chat-v1`。换模型时保持别名和入口路径不变，应用即可沿用原配置。
