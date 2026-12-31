@@ -2,7 +2,7 @@
 //! A single publication worker owns the SQLite write and the in-memory swap.
 use crate::{
     files,
-    history::History,
+    history::{History, OperationId},
     metrics::Metrics,
     model::*,
     policy::{self, Policies},
@@ -25,6 +25,11 @@ use tokio::{
     sync::{Mutex, Semaphore},
 };
 use tokio_util::sync::CancellationToken;
+
+pub enum Candidate {
+    New(Box<Config>),
+    Restore(u64),
+}
 
 pub struct Snapshot {
     pub ready: bool,
@@ -254,34 +259,70 @@ impl Runtime {
     pub async fn publish(
         self: &Arc<Self>,
         base: u64,
-        cfg: Config,
+        candidate: Candidate,
         actor: String,
         reason: String,
+        operation: Option<OperationId>,
     ) -> Result<(u64, Arc<Config>)> {
+        let reason = reason.trim();
         ensure!(
-            !reason.trim().is_empty() && reason.chars().count() <= 300,
+            !reason.is_empty() && reason.chars().count() <= 300,
             "请填写 1 至 300 字的变更原因"
         );
+        let reason = reason.to_owned();
         let rt = self.clone();
-        // A disconnected client must not cancel activation after SQLite commit.
+        // Own the entire operation in one task, including the receipt. A client
+        // disconnect after acceptance must not cancel the swap or leave it pending.
         tokio::spawn(async move {
-            let mut active = rt.bound.lock().await;
-            ensure!(!rt.cancel.is_cancelled(), "进程正在关闭");
-            ensure!(
-                rt.snapshot.load().revision == base,
-                "版本已更新，请刷新后重试"
-            );
-            let cfg = Arc::new(cfg);
-            let prepared = rt.prepare(cfg.clone(), &active).await?;
-            let (store, c) = (rt.history.clone(), cfg.clone());
-            let revision =
-                tokio::task::spawn_blocking(move || store.commit(base, &c, &actor, &reason))
-                    .await??;
-            rt.activate(revision, prepared, &mut active);
-            tracing::info!(revision, "configuration published");
-            Ok((revision, cfg))
+            if let Some(ref op) = operation {
+                let (db, owner, key) = (rt.history.clone(), actor.clone(), op.clone());
+                tokio::task::spawn_blocking(move || db.begin_operation(&owner, &key)).await??;
+            }
+            let result = rt
+                .apply_change(base, candidate, actor.clone(), reason, operation.clone())
+                .await;
+            if result.is_err()
+                && let Some(op) = operation
+            {
+                let db = rt.history.clone();
+                tokio::task::spawn_blocking(move || db.fail_operation(&actor, &op)).await??;
+            }
+            result
         })
         .await?
+    }
+
+    async fn apply_change(
+        self: &Arc<Self>,
+        base: u64,
+        candidate: Candidate,
+        actor: String,
+        reason: String,
+        operation: Option<OperationId>,
+    ) -> Result<(u64, Arc<Config>)> {
+        let mut active = self.bound.lock().await;
+        ensure!(!self.cancel.is_cancelled(), "进程正在关闭");
+        ensure!(
+            self.snapshot.load().revision == base,
+            "版本已更新，请刷新后重试"
+        );
+        let (cfg, reason) = match candidate {
+            Candidate::New(cfg) => (Arc::from(cfg), reason),
+            Candidate::Restore(target) => {
+                let db = self.history.clone();
+                let cfg = tokio::task::spawn_blocking(move || db.load(target)).await??;
+                (Arc::new(cfg), format!("恢复版本 {target} · {reason}"))
+            }
+        };
+        let prepared = self.prepare(cfg.clone(), &active).await?;
+        let (store, c) = (self.history.clone(), cfg.clone());
+        let revision = tokio::task::spawn_blocking(move || {
+            store.commit_operation(base, &c, &actor, &reason, operation.as_ref())
+        })
+        .await??;
+        self.activate(revision, prepared, &mut active);
+        tracing::info!(revision, "configuration published");
+        Ok((revision, cfg))
     }
     fn activate(
         self: &Arc<Self>,

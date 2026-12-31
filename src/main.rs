@@ -88,6 +88,7 @@ async fn main() -> Result<()> {
         .context("管理端口绑定失败")?;
     let auth = Arc::new(auth::Auth::open(&path.join("auth.db"))?);
     let history = Arc::new(history::History::open(&path.join("gateway.db"))?);
+    history.recover_operations()?;
     let count = workers::configured()?;
     let (_guard, workers) = workers::Workers::start(count)?;
     let rt = Runtime::new(&path, history, args.max_connections, workers)?;

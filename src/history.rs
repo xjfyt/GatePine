@@ -13,6 +13,9 @@ use std::{
     time::Duration,
 };
 
+mod operations;
+pub use operations::{DuplicateOperation, OperationId, Receipt};
+
 const REVISIONS: u64 = 100;
 const AUDIT_EVENTS: i64 = 5_000;
 
@@ -89,6 +92,7 @@ impl History {
             1 => {}
             _ => anyhow::bail!("不支持的配置数据库版本 {version}"),
         }
+        operations::initialize(&tx)?;
         tx.commit()?;
         Ok(Self(Mutex::new(db)))
     }
@@ -129,7 +133,19 @@ impl History {
         decode(&text)
     }
 
-    pub fn commit(&self, base: u64, config: &Config, actor: &str, reason: &str) -> Result<u64> {
+    #[cfg(test)]
+    fn commit(&self, base: u64, config: &Config, actor: &str, reason: &str) -> Result<u64> {
+        self.commit_operation(base, config, actor, reason, None)
+    }
+
+    pub fn commit_operation(
+        &self,
+        base: u64,
+        config: &Config,
+        actor: &str,
+        reason: &str,
+        op: Option<&OperationId>,
+    ) -> Result<u64> {
         ensure!(reason.chars().count() <= 1_024, "发布说明最多 1024 个字符");
         let content = serde_json::to_string(config)?;
         let mut db = self.db()?;
@@ -157,6 +173,9 @@ impl History {
         )?;
         let detail = format!("版本 {base} → {revision} · {reason}");
         append_event(&tx, actor, "publish", &detail, &at)?;
+        if let Some(op) = op {
+            operations::finish(&tx, actor, op, revision)?;
+        }
         tx.commit()?;
         Ok(revision)
     }

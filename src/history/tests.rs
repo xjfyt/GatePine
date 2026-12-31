@@ -131,3 +131,61 @@ fn an_invalid_saved_version_is_never_treated_as_empty() -> Result<()> {
     assert!(db.load(1).is_err());
     Ok(())
 }
+
+#[test]
+fn unfinished_receipts_are_failed_on_exclusive_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("op.db");
+    let key = OperationId::parse("a".repeat(32))?;
+    let finished = OperationId::parse("b".repeat(32))?;
+    let db = History::open(&path)?;
+    db.begin_operation("alice", &key)?;
+    db.begin_operation("alice", &finished)?;
+    assert_eq!(db.receipt("bob", &key)?, Receipt::Missing);
+    assert_eq!(db.receipt("alice", &key)?, Receipt::Pending);
+    db.commit_operation(0, &sample("blue"), "alice", "ok", Some(&finished))?;
+    drop(db);
+    let db = History::open(&path)?;
+    db.recover_operations()?;
+    assert_eq!(db.receipt("alice", &key)?, Receipt::Failed);
+    assert_eq!(db.receipt("alice", &finished)?, Receipt::Committed(1));
+    assert!(
+        db.begin_operation("alice", &key)
+            .unwrap_err()
+            .is::<DuplicateOperation>()
+    );
+    Ok(())
+}
+
+#[test]
+fn operation_and_revision_are_atomic_and_pending_rows_survive_pruning() -> Result<()> {
+    let db = History::open(Path::new(":memory:"))?;
+    let key = OperationId::parse("a".repeat(32))?;
+    db.begin_operation("alice", &key)?;
+    db.db()?.execute_batch(
+        "CREATE TEMP TRIGGER abort_operation BEFORE UPDATE ON operations
+         BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+    )?;
+    assert!(
+        db.commit_operation(0, &sample("blue"), "alice", "fail", Some(&key))
+            .is_err()
+    );
+    assert_eq!(db.current()?.0, 0);
+    assert!(db.audit()?.is_empty());
+    assert_eq!(db.receipt("alice", &key)?, Receipt::Pending);
+    db.db()?.execute_batch(
+        "DROP TRIGGER abort_operation;
+         WITH RECURSIVE entries(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM entries WHERE i<5000)
+         INSERT INTO operations(actor,operation,revision) SELECT 'alice',printf('%032x',i),0 FROM entries;",
+    )?;
+    let other = OperationId::parse("b".repeat(32))?;
+    db.begin_operation("alice", &other)?;
+    db.fail_operation("alice", &other)?;
+    assert_eq!(db.receipt("alice", &key)?, Receipt::Pending);
+    assert_eq!(
+        db.receipt("alice", &OperationId::parse(format!("{:032x}", 1))?)?,
+        Receipt::Missing
+    );
+    assert_eq!(db.receipt("alice", &other)?, Receipt::Failed);
+    Ok(())
+}

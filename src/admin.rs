@@ -1,9 +1,10 @@
 //! Administrative HTTP surface. Authentication precedes request body extraction.
 use crate::{
     auth::{self, Auth, Identity},
+    history::{DuplicateOperation, OperationId, Receipt},
     model::Config,
     routing,
-    runtime::Runtime,
+    runtime::{Candidate, Runtime},
     tls,
 };
 use axum::{
@@ -28,7 +29,9 @@ impl IntoResponse for Error {
 }
 impl From<anyhow::Error> for Error {
     fn from(e: anyhow::Error) -> Self {
-        let status = if e.is::<crate::history::Conflict>() || e.to_string().contains("版本已更新")
+        let status = if e.is::<crate::history::Conflict>()
+            || e.is::<DuplicateOperation>()
+            || e.to_string().contains("版本已更新")
         {
             StatusCode::CONFLICT
         } else {
@@ -81,8 +84,16 @@ struct Change {
     config: Config,
     #[serde(default)]
     reason: String,
+    #[serde(default, deserialize_with = "OperationId::present")]
+    operation_id: Option<OperationId>,
 }
 async fn preview(State(rt): Shared, Json(input): Json<Change>) -> Output {
+    if input.operation_id.is_some() {
+        return Err(Error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "预览不接受 operationId".into(),
+        ));
+    }
     let result = rt
         .preview(input.base_revision, input.config.clone())
         .await?;
@@ -102,9 +113,10 @@ async fn publish(
     let (revision, cfg) = rt
         .publish(
             input.base_revision,
-            input.config,
+            Candidate::New(Box::new(input.config)),
             id.username.clone(),
             input.reason,
+            input.operation_id,
         )
         .await?;
     Ok(Json(
@@ -117,6 +129,8 @@ struct Restore {
     base_revision: u64,
     revision: u64,
     reason: String,
+    #[serde(default, deserialize_with = "OperationId::present")]
+    operation_id: Option<OperationId>,
 }
 async fn rollback(
     State(rt): Shared,
@@ -124,15 +138,47 @@ async fn rollback(
     Json(input): Json<Restore>,
 ) -> Output {
     writable(&id)?;
-    let store = rt.history.clone();
-    let cfg = blocking(move || store.load(input.revision)).await?;
-    let reason = format!("恢复版本 {} · {}", input.revision, input.reason);
     let (revision, cfg) = rt
-        .publish(input.base_revision, cfg, id.username.clone(), reason)
+        .publish(
+            input.base_revision,
+            Candidate::Restore(input.revision),
+            id.username.clone(),
+            input.reason,
+            input.operation_id,
+        )
         .await?;
     Ok(Json(
         json!({"revision":revision,"config":cfg.as_ref(),"ready":true}),
     ))
+}
+async fn operation(
+    State(rt): Shared,
+    Extension(id): Extension<Arc<Identity>>,
+    Path(operation): Path<String>,
+) -> Output {
+    writable(&id)?;
+    let key = OperationId::parse(operation)?;
+    let db = rt.history.clone();
+    let result = blocking(move || db.receipt(&id.username, &key)).await?;
+    // The SQLite transaction commits immediately before the snapshot swap.
+    // Never confirm the new version while the runtime still serves the old one.
+    let active = rt.snapshot();
+    let status = match result {
+        Receipt::Missing => "unknown",
+        Receipt::Failed => "failed",
+        Receipt::Pending => "pending",
+        Receipt::Committed(n) if n > active.revision => "pending",
+        Receipt::Committed(n) if n < active.revision => "superseded",
+        Receipt::Committed(_) if !active.ready => "unknown",
+        Receipt::Committed(_) => "applied",
+    };
+    let mut result_json = json!({"status":status,"currentRevision":active.revision});
+    if let Receipt::Committed(n) = result
+        && matches!(status, "applied" | "superseded")
+    {
+        result_json["revision"] = json!(n);
+    }
+    Ok(Json(result_json))
 }
 async fn revisions(State(rt): Shared) -> Output {
     blocking(move || rt.history.list()).await.map(Json)
@@ -222,6 +268,7 @@ pub fn router(rt: Arc<Runtime>, auth: Arc<Auth>) -> Router {
     .merge(scoped(
         "config:write",
         Router::new()
+            .route("/operations/{operationId}", get(operation))
             .route("/publish", post(publish))
             .route("/rollback", post(rollback)),
     ))
