@@ -24,7 +24,8 @@ export function createClient(expired: () => void) {
       response = await fetch('/admin/v1' + path, {
         method, headers,
         body: body === undefined ? undefined : JSON.stringify(body),
-        credentials: 'omit',
+        // Only the short-lived OIDC handoff needs the HttpOnly return cookie.
+        credentials: path === '/oidc/exchange' && method === 'POST' ? 'same-origin' : 'omit',
         cache: 'no-store',
         redirect: 'error',
         signal: AbortSignal.timeout(path === '/publish' || path === '/rollback' ? 60000 : 20000),

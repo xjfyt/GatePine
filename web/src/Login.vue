@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ArrowRight, CircleAlert, Eye, EyeOff, KeyRound, LoaderCircle, LockKeyhole, RefreshCw, UserRound } from 'lucide-vue-next'
+import { ArrowRight, CircleAlert, Eye, EyeOff, KeyRound, LoaderCircle, LockKeyhole, RefreshCw, ShieldCheck, UserRound } from 'lucide-vue-next'
 import type { Context, Session, Status } from './types'
 import { ApiError } from './client'
-import FirGrove from './FirGrove.vue'
+import Starfield from './Starfield.vue'
 
 const props = defineProps<{status:Status|null;api:Context['api'];loading:boolean;failure:string}>()
 const emit = defineEmits<{authenticated:[session:Session];retry:[]}>()
@@ -14,7 +14,15 @@ const reveal = ref(false)
 const pending = ref(false)
 const error = ref('')
 const setup = computed(() => props.status && !props.status.initialized)
-const host = location.host
+const sso = computed(() => props.status?.initialized && props.status.oidc)
+function signInWithProvider() {
+  if (!sso.value || pending.value) return
+  try {
+    const url = new URL(sso.value.loginUrl,location.origin)
+    if (url.origin !== location.origin || !url.pathname.startsWith('/admin/v1/oidc/')) throw new Error()
+    location.assign(url.href)
+  } catch { error.value='单点登录地址无效，请联系管理员。' }
+}
 async function submit() {
   if (pending.value || !props.status) return
   error.value = ''
@@ -37,86 +45,77 @@ async function submit() {
 
 <template>
   <main class="sign-in">
-    <aside aria-hidden="true">
-      <FirGrove/>
-      <div class="art-title">
-        <div class="signin-brand"><img src="/pine.svg" alt="" width="37" height="37"> GatePine <span>松关</span></div>
-      </div>
-      <div class="art-host mono"><i/> {{ host }}</div>
-    </aside>
+    <Starfield/>
     <section>
-      <div class="sign-body">
-        <div class="signin-brand compact"><img src="/pine.svg" alt="" width="34" height="34"> GatePine <span>松关</span></div>
-        <div v-if="loading" class="waiting" role="status"><LoaderCircle class="gp-spin" :size="18"/> 正在连接网关…</div>
-        <div v-else-if="!status" role="alert">
-          <h1>控制台连接中断</h1>
-          <p>{{ failure || '无法获取当前网关状态。' }}</p>
-          <button class="btn" @click="emit('retry')"><RefreshCw :size="16"/>重试连接</button>
-        </div>
-        <form v-else @submit.prevent="submit">
-          <h1>{{ setup ? '创建管理员账号' : '登录控制台' }}</h1>
-          <p>{{ setup ? '首次使用松关，请为当前实例设置管理员。' : '使用此网关的管理账号登录。' }}</p>
-          <label>账号
-            <span><UserRound :size="17"/><input v-model.trim="username" name="username" placeholder="输入账号" maxlength="64" autocomplete="username" required spellcheck="false" autocapitalize="none"></span>
-          </label>
-          <label>密码
-            <span><LockKeyhole :size="17"/>
-              <input v-model="password" name="password" :type="reveal?'text':'password'" :placeholder="setup ? '至少 12 个字符' : '输入密码'" :autocomplete="setup?'new-password':'current-password'" required>
-              <button :aria-label="reveal?'隐藏密码':'显示密码'" :aria-pressed="reveal" type="button" class="icon-btn" @click="reveal=!reveal"><component :is="reveal?EyeOff:Eye" :size="17"/></button>
-            </span>
-          </label>
-          <label v-if="setup && status.requiresBootstrapToken">初始化令牌
-            <span><KeyRound :size="17"/><input v-model="bootstrapToken" name="bootstrapToken" type="password" placeholder="GATEPINE_BOOTSTRAP_TOKEN" required autocomplete="off"></span>
-            <small>由部署时设置的环境变量提供。未设置时请在网关本机初始化。</small>
-          </label>
-          <div v-if="error||failure" role="alert" class="login-error"><CircleAlert :size="16"/>{{ error||failure }}</div>
-          <button type="submit" class="btn primary sign-submit" :disabled="pending">
-            {{ setup ? '创建并登录' : '登录' }} <LoaderCircle v-if="pending" class="gp-spin" :size="17"/><ArrowRight v-else :size="17"/>
-          </button>
-        </form>
+      <div class="brand"><img src="/pine.svg" alt="" width="36" height="36">GatePine</div>
+      <div v-if="loading" class="waiting" role="status"><LoaderCircle class="gp-spin" :size="18"/> 正在连接网关…</div>
+      <div v-else-if="!status" role="alert" class="waiting offline">
+        <h1>控制台连接中断</h1>
+        <p>{{ failure || '无法获取当前网关状态。' }}</p>
+        <button class="btn" @click="emit('retry')"><RefreshCw :size="16"/>重试连接</button>
       </div>
-      <footer>GatePine <span v-if="status" class="mono">v{{ status.version }}</span></footer>
+      <form v-else @submit.prevent="submit">
+        <h1>{{ setup ? '创建管理员账号' : '登录控制台' }}</h1>
+        <label for="username">账号</label>
+        <div class="field">
+          <UserRound :size="17"/>
+          <input id="username" v-model.trim="username" name="username" placeholder="输入账号" maxlength="64" autocomplete="username" required spellcheck="false" autocapitalize="none">
+        </div>
+        <label for="password">密码</label>
+        <div class="field">
+          <LockKeyhole :size="17"/>
+          <input id="password" v-model="password" name="password" :type="reveal?'text':'password'" :placeholder="setup ? '至少 12 个字符' : '输入密码'" :autocomplete="setup?'new-password':'current-password'" required>
+          <button :aria-label="reveal?'隐藏密码':'显示密码'" :aria-pressed="reveal" type="button" class="icon-btn" @click="reveal=!reveal"><component :is="reveal?EyeOff:Eye" :size="17"/></button>
+        </div>
+        <template v-if="setup && status.requiresBootstrapToken">
+          <label for="bootstrapToken">初始化令牌</label>
+          <div class="field">
+            <KeyRound :size="17"/>
+            <input id="bootstrapToken" v-model="bootstrapToken" name="bootstrapToken" type="password" placeholder="GATEPINE_BOOTSTRAP_TOKEN" required autocomplete="off">
+          </div>
+          <small>令牌由部署时设置的环境变量提供。未设置时请在网关本机初始化。</small>
+        </template>
+        <div v-if="error||failure" role="alert" class="login-error"><CircleAlert :size="16"/>{{ error||failure }}</div>
+        <button type="submit" class="btn primary sign-submit" :disabled="pending">
+          {{ setup ? '创建并登录' : '登录' }} <LoaderCircle v-if="pending" class="gp-spin" :size="17"/><ArrowRight v-else :size="17"/>
+        </button>
+        <template v-if="sso">
+          <div class="divider">或</div>
+          <button class="btn sign-sso" type="button" :disabled="pending" @click="signInWithProvider">
+            <ShieldCheck :size="17"/>{{ sso.label && !sso.label.includes('登录') ? '使用 ' + sso.label + ' 登录' : sso.label || '单点登录' }}
+          </button>
+        </template>
+      </form>
     </section>
+    <footer>GatePine <span v-if="status">v{{ status.version }}</span></footer>
   </main>
 </template>
 
 <style scoped>
-.sign-in{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(450px,1fr);min-height:100dvh;background:white;padding:18px}
-aside{position:relative;overflow:hidden;border-radius:20px;background:#104a3c}
-.gp-grove{position:absolute;inset:0;width:100%;height:100%}
-.art-title,.art-host{position:absolute;left:7%;color:white}
-.art-title{top:6%}
-.art-host{bottom:5%;display:flex;align-items:center;gap:10px;font-size:12px;color:#d3ebdf}
-.art-host i{width:7px;height:7px;background:#a5dab5;border-radius:50%;box-shadow:0 0 0 4px #9ff9b51a}
-.signin-brand{display:flex;align-items:center;gap:11px;font-weight:670;font-size:23px;letter-spacing:-.7px}
-.signin-brand img{box-shadow:0 0 0 1px #ecfff933;border-radius:10px}
-.signin-brand span{font-size:16px;font-weight:500;letter-spacing:.04em;opacity:.94}
-section{display:flex;align-items:center;justify-content:center;position:relative;min-height:calc(100dvh - 36px);padding:58px 32px 90px}
-.sign-body{max-width:362px;width:100%}
-.compact{display:none}
-h1{font-size:28px;letter-spacing:-.03em}
-p{color:var(--muted);margin:10px 0 32px}
-label{display:block;font-size:13px;margin:20px 0 0;font-weight:560}
-label span{position:relative;display:flex;align-items:center;margin-top:7px;color:#798989}
-label span>svg{position:absolute;left:14px;pointer-events:none}
-label span input{border-radius:9px;height:44px;padding:0 42px;color:var(--text);font-size:14px}
-label span button{position:absolute;right:6px}
+.sign-in{isolation:isolate;position:relative;display:grid;justify-items:center;align-items:center;min-height:100vh;min-height:100dvh;padding:60px 18px}
+section{position:relative;width:min(100%,420px);min-width:0;border:1px solid white;padding:36px 40px 40px;border-radius:22px;background:#fffffffa;box-shadow:0 24px 70px -16px #184ca72b,0 5px 16px #19397709,0 0 0 1px #517ad215}
+.brand{display:flex;align-items:center;justify-content:center;gap:10px;font-weight:700;font-size:26px;line-height:1.2;letter-spacing:-.95px;color:#102344}
+.brand img{border-radius:10px;box-shadow:0 3px 9px #1c5bd72e}
+h1{font-size:18px;font-weight:550;letter-spacing:.015em;text-align:center;margin:18px 0 27px}
+label{display:block;font-size:13px;margin:18px 0 0;font-weight:550;color:#2b3a58}
+.field{position:relative;display:flex;align-items:center;margin-top:7px;color:#798ba9}
+.field>svg{position:absolute;left:14px;pointer-events:none}
+.field input{border-radius:9px;height:44px;padding:0 42px;color:var(--text);font-size:14px;box-shadow:0 1px 3px #20499608}
+.field button{position:absolute;right:6px}
+.field:focus-within>svg{color:var(--blue)}
 small{display:block;color:var(--muted);font-weight:400;margin-top:7px;font-size:12px}
-.sign-submit{width:100%;height:44px;border-radius:9px;font-size:14px;gap:12px;margin-top:28px}
+.sign-submit,.sign-sso{width:100%;min-height:44px;border-radius:9px;font-size:14px;gap:10px;white-space:normal;overflow-wrap:anywhere}
+.sign-submit{margin-top:27px;background:linear-gradient(180deg,#326dec,#245bda);border-color:#2156cf;box-shadow:inset 0 1px #ffffff35,0 3px 7px #1745ad20}
+.divider{display:flex;align-items:center;gap:15px;margin:16px 0;color:var(--muted);font-size:12px}
+.divider::before,.divider::after{content:'';height:1px;flex:1;background:var(--subline)}
 .waiting,.login-error{display:flex;align-items:center;gap:8px;font-size:13px}
-.login-error{margin-top:16px;color:var(--danger)}
-footer{position:absolute;bottom:23px;color:var(--muted);font-size:12px;display:flex;gap:8px}
-@media(max-width:800px){
-  .sign-in{display:block;padding:0}
-  aside{height:clamp(145px,25dvh,250px);border-radius:0}
-  .art-title{top:12%;left:6%;text-shadow:0 2px 8px #143d39a6}
-  aside::after{content:"";position:absolute;inset:0;background:linear-gradient(140deg,#10352f77,transparent 65%)}
-  .art-title{z-index:1}
-  .art-host{display:none}
-  .gp-grove{height:190%;top:-43%}
-  section{min-height:0;padding:40px 24px 84px}
-  h1{font-size:25px}
-  label span input{font-size:16px}
+.waiting{justify-content:center;min-height:170px;color:var(--muted)}
+.offline{flex-direction:column;gap:14px}.offline h1{margin:16px 0 0}
+.login-error{margin-top:16px;color:var(--danger);overflow-wrap:anywhere}
+footer{position:absolute;bottom:23px;color:#456399;font-size:12px;display:flex;gap:6px;letter-spacing:.015em}
+@media(max-width:520px){
+  section{padding:30px 24px;border-radius:18px}
+  .field input{font-size:16px}
+  footer{bottom:18px}
 }
-@media(max-height:620px) and (max-width:800px){aside{display:none}.compact{display:flex;margin-bottom:24px}}
 </style>

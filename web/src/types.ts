@@ -15,7 +15,7 @@ export interface Context {
 
 export interface Identity { username: string; role: Role }
 export interface Session extends Identity { token: string }
-export interface Status { initialized: boolean; version: string; requiresBootstrapToken?: boolean }
+export interface Status { initialized: boolean; version: string; requiresBootstrapToken?: boolean; oidc?: {issuer:string;label:string;loginUrl:string} }
 export interface Revision { ready?:boolean; revision: number; config: Config }
 export interface Preview { config?: Config; changes: string[]; warnings: string[] }
 export interface LogEntry { time: string; route: string; method: string; status: number; durationMs: number; upstream: string }
@@ -23,7 +23,13 @@ interface Counters { requests: number; errors: number; bytesIn: number; bytesOut
 export interface GatewayMetrics extends Counters {
   ready?: boolean
   active: number; uptimeSeconds: number; p95Ms: number; p99Ms: number; rssBytes: number
-  series: Array<Counters & {time: string}>
+  p50Ms?: number; p90Ms?: number; avgMs?: number; rps?: number
+  statusCodes?: { success:number; redirect:number; clientError:number; serverError:number; other:number }
+  protocols?: Array<{name:string;requests:number}>
+  latencyBuckets?: Array<{leMs:number|null;count:number}>
+  cpuPercent?: number|null
+  connections?: {active:number;limit:number}
+  series: Array<Counters & {time: string;p95Ms?:number}>
   routes: Array<Counters & {id: string}>
   logs: LogEntry[]
   health: Array<{service: string; endpoint: string; healthy: boolean}>
