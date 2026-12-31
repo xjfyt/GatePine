@@ -13,6 +13,43 @@ const EVENT_LIMIT: usize = 256 * 1024;
 const REUSE_LIMIT: usize = 8 * 1024;
 const DONE: &[u8] = b"data: [DONE]\n\n";
 
+/// A completed event can lend its large allocation to its own projected
+/// output. Keep the vector private so callers can only emit re-encoded data.
+pub(in crate::ai) struct OutputBuffer {
+    bytes: Vec<u8>,
+    hint: usize,
+}
+
+impl OutputBuffer {
+    pub(in crate::ai) fn encode(
+        self,
+        name: Option<&str>,
+        value: &Value,
+        alias: &str,
+    ) -> Result<Bytes> {
+        let mut out = self.bytes;
+        debug_assert!(out.is_empty());
+        out.reserve(self.hint + alias.len() + 192);
+        if let Some(name) = name {
+            out.extend_from_slice(b"event: ");
+            out.extend_from_slice(name.as_bytes());
+            out.push(b'\n');
+        }
+        out.extend_from_slice(b"data: ");
+        serde_json::to_writer(&mut out, value)?;
+        out.extend_from_slice(b"\n\n");
+        // A large provider-only field may project to a tiny delta. Don't let
+        // a slow reader pin all the discarded input behind a few output bytes.
+        Ok(
+            if out.capacity() > REUSE_LIMIT && out.len() < out.capacity() / 4 {
+                Bytes::copy_from_slice(&out)
+            } else {
+                out.into()
+            },
+        )
+    }
+}
+
 /// The prefix holds joined data fields. The suffix holds the unfinished line.
 /// Split UTF-8, CRLF pairs and the leading BOM may span transport frames.
 #[derive(Default)]
@@ -31,7 +68,7 @@ impl Parser {
         &mut self,
         pending: &mut Bytes,
         decode: impl FnOnce(&[u8]) -> Result<T>,
-    ) -> Result<Option<T>> {
+    ) -> Result<Option<(T, OutputBuffer)>> {
         for (index, &byte) in pending.iter().enumerate() {
             if self.push(byte)? {
                 // Detach a small remainder once as we cross the threshold.
@@ -45,21 +82,25 @@ impl Parser {
                     pending.slice(start..)
                 };
                 let event = decode(&self.data);
-                self.reset();
-                return event.map(Some);
+                let output = self.reset();
+                return event.map(|event| Some((event, output)));
             }
         }
         *pending = Bytes::new();
         Ok(None)
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> OutputBuffer {
         self.line = 0;
-        if self.data.capacity() > REUSE_LIMIT {
-            self.data = Vec::new();
+        let hint = self.data.len().min(REUSE_LIMIT);
+        // Never expose upstream bytes or trailing capacity in the new frame.
+        self.data.clear();
+        let bytes = if self.data.capacity() > REUSE_LIMIT {
+            std::mem::take(&mut self.data)
         } else {
-            self.data.clear();
-        }
+            Vec::new()
+        };
+        OutputBuffer { bytes, hint }
     }
 
     fn push(&mut self, byte: u8) -> Result<bool> {
@@ -192,14 +233,15 @@ impl Decoder {
                 // frames so an idle input cannot starve timers and shutdown.
                 tokio::task::consume_budget().await;
             }
-            let Some((event, len)) = self.parser.read(&mut self.pending, |data| {
-                Ok((self.wire.event(data)?, data.len()))
-            })?
+            let Some((event, output)) = self
+                .parser
+                .read(&mut self.pending, |data| self.wire.event(data))?
             else {
                 continue;
             };
             match event {
                 Event::Skip => {
+                    drop(output);
                     tokio::task::consume_budget().await;
                     continue;
                 }
@@ -219,11 +261,7 @@ impl Decoder {
                     value["created"] = self.created.into();
                     value["model"] = self.alias.as_str().into();
                     value["object"] = "chat.completion.chunk".into();
-                    // Upstream metadata may be much larger than the projected delta.
-                    let mut out = Vec::with_capacity(len.min(REUSE_LIMIT) + self.alias.len() + 192);
-                    out.extend_from_slice(b"data: ");
-                    serde_json::to_writer(&mut out, &value)?;
-                    out.extend_from_slice(b"\n\n");
+                    let out = output.encode(None, &value, &self.alias)?;
                     if !self.content
                         && !matches!(&self.wire, Wire::Anthropic(state) if !state.in_block())
                         && has_content(&value)
@@ -232,7 +270,7 @@ impl Decoder {
                         self.content = true;
                     }
                     self.sent = true;
-                    return Ok(Some(out.into()));
+                    return Ok(Some(out));
                 }
             }
         }
@@ -287,7 +325,89 @@ pub(super) fn translate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn large_chat_hands_off_its_scratch_but_tiny_projections_detach() {
+        for (content, private, reuse) in [
+            (
+                "松".to_owned() + &"x".repeat(248 * 1024),
+                "secret".to_owned(),
+                true,
+            ),
+            (String::new(), "secret".repeat(40 * 1024), false),
+        ] {
+            let mut parser = Parser {
+                data: Vec::with_capacity(EVENT_LIMIT),
+                ..Parser::default()
+            };
+            let allocation = parser.data.as_ptr();
+            let input = json!({"choices":[{"delta":{"content":content}}],"private":private});
+            let mut pending = Bytes::from(format!("data: {input}\n\ndata: [DONE]\n\n"));
+            let mut wire = Wire::OpenAi;
+            let (Event::Chunk(value), output) = parser
+                .read(&mut pending, |data| wire.event(data))
+                .unwrap()
+                .unwrap()
+            else {
+                panic!("expected chat delta");
+            };
+            assert!(output.bytes.is_empty());
+            assert_eq!(output.bytes.as_ptr(), allocation);
+            assert!(parser.data.capacity() <= REUSE_LIMIT);
+            let frame = output.encode(None, &value, "alias").unwrap();
+            assert_eq!(frame.as_ptr() == allocation, reuse);
+            assert_eq!(frame, format!("data: {value}\n\n"));
+            assert_eq!(value["choices"][0]["delta"]["content"], content);
+            assert!(value.get("private").is_none());
+            assert!(matches!(
+                parser.read(&mut pending, |data| wire.event(data)),
+                Ok(Some((Event::Done, _)))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn fragmented_escaped_tool_arguments_and_bad_input_never_share_output() {
+        let arguments = "松🌲\n\"\\\0".repeat(512);
+        let chunk = json!({"choices":[{"delta":{
+            "tool_calls":[{"function":{"arguments":arguments}}]
+        }}],"private":"hidden"});
+        let escaped = chunk
+            .to_string()
+            .replace('松', r"\u677e")
+            .replace('🌲', r"\ud83c\udf32");
+        let wire = Bytes::from(format!(
+            "data: {escaped}\r\n\r\ndata: {{\"private\":\"{}\"\r\n\r\ndata: [DONE]\r\n\r\n",
+            "hidden".repeat(2048)
+        ));
+        let source = stream::unfold(wire, |mut bytes| async move {
+            (!bytes.is_empty()).then(|| (Ok::<_, std::io::Error>(bytes.split_to(1)), bytes))
+        });
+        let target = AiTarget {
+            provider: "openai".into(),
+            alias: "public-alias".into(),
+            ..Default::default()
+        };
+        let mut frames = translate(Body::from_stream(source), &target, Default::default())
+            .unwrap()
+            .into_data_stream();
+        let first = frames.next().await.unwrap().unwrap();
+        assert!(frames.next().await.unwrap().is_err());
+        let data = first
+            .strip_prefix(b"data: ")
+            .unwrap()
+            .strip_suffix(b"\n\n")
+            .unwrap();
+        let public: Value = serde_json::from_slice(data).unwrap();
+        assert_eq!(public["model"], "public-alias");
+        assert!(public.get("private").is_none());
+        assert_eq!(
+            public["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
+            arguments
+        );
+    }
 
     #[test]
     fn burst_releases_scratch_and_detaches_the_small_pending_tail() {
@@ -298,7 +418,7 @@ mod tests {
         let mut pending = Bytes::from_owner(owner);
         let mut parser = Parser::default();
         let large = parser.read(&mut pending, |data| Ok(data.len())).unwrap();
-        assert_eq!(large, Some(EVENT_LIMIT - 6));
+        assert_eq!(large.map(|(len, _)| len), Some(EVENT_LIMIT - 6));
         assert!(parser.data.capacity() <= REUSE_LIMIT);
         assert!(original.upgrade().is_none());
         assert_eq!(pending, "data: small\n\n");
@@ -306,7 +426,7 @@ mod tests {
             let small = parser
                 .read(&mut pending, |data| Ok(data == b"small\n"))
                 .unwrap();
-            assert_eq!(small, Some(true));
+            assert_eq!(small.map(|(value, _)| value), Some(true));
             assert!(parser.data.capacity() <= REUSE_LIMIT);
             assert!(pending.is_empty());
             pending = Bytes::from_static(b"data: small\n\n");
@@ -335,7 +455,8 @@ mod tests {
             for chunk in wire.as_bytes().chunks(size) {
                 let mut pending = Bytes::copy_from_slice(chunk);
                 while !pending.is_empty() {
-                    if let Some(data) = parser.read(&mut pending, |data| Ok(data.to_vec())).unwrap()
+                    if let Some((data, _)) =
+                        parser.read(&mut pending, |data| Ok(data.to_vec())).unwrap()
                     {
                         seen.push(data);
                     }

@@ -1,7 +1,7 @@
 //! Responses has named SSE events and a terminal response object, unlike
 //! Chat's [DONE] marker. Reuse the same bounded line and data parser.
 use super::{Output, TIMEOUT};
-use crate::ai::adapters::sse::Parser;
+use crate::ai::adapters::sse::{OutputBuffer, Parser};
 use anyhow::{Result, bail, ensure};
 use axum::body::{Body, BodyDataStream, Bytes};
 use futures_util::{StreamExt, stream};
@@ -29,7 +29,7 @@ fn index(value: &Value, name: &str) -> Result<u64> {
 }
 
 impl Decoder {
-    fn event(&mut self, mut value: Value) -> Result<(Bytes, bool)> {
+    fn event(&mut self, mut value: Value, buffer: OutputBuffer) -> Result<(Bytes, bool)> {
         ensure!(value["error"].is_null());
         let Some(Value::String(tag)) = value.get_mut("type").map(Value::take) else {
             bail!("missing event type")
@@ -90,12 +90,7 @@ impl Decoder {
             }
             _ => bail!("unsupported response event"),
         }
-        let mut frame = Vec::new();
-        frame.extend_from_slice(b"event: ");
-        frame.extend_from_slice(kind.as_bytes());
-        frame.extend_from_slice(b"\ndata: ");
-        serde_json::to_writer(&mut frame, &out)?;
-        frame.extend_from_slice(b"\n\n");
+        let frame = buffer.encode(Some(kind), &out, &self.output.alias)?;
         if !self.content
             && kind == "response.output_text.delta"
             && out["delta"].as_str().is_some_and(|s| !s.is_empty())
@@ -112,7 +107,7 @@ impl Decoder {
                 self.usage.finish(crate::llm::ReportedUsage(input, output));
             }
         }
-        Ok((frame.into(), done))
+        Ok((frame, done))
     }
 
     async fn next(&mut self) -> Result<(Bytes, bool)> {
@@ -124,11 +119,11 @@ impl Decoder {
                 self.pending = frame?;
                 tokio::task::consume_budget().await;
             }
-            if let Some(value) = self.parser.read(&mut self.pending, |bytes| {
+            if let Some((value, buffer)) = self.parser.read(&mut self.pending, |bytes| {
                 ensure!(crate::ai::json_within_budget(bytes, 16_384));
                 Ok(serde_json::from_slice(bytes)?)
             })? {
-                return self.event(value);
+                return self.event(value, buffer);
             }
         }
     }
@@ -154,4 +149,50 @@ pub(super) fn translate(body: Body, output: Output, usage: crate::llm::StreamUsa
             Err(_) => Err(crate::ai::adapters::stream_failure(None)),
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn projected_frames_are_independent_across_large_and_empty_text_deltas() {
+        let big = "x".repeat(248 * 1024);
+        let mut upstream = String::new();
+        for (delta, private) in [(big.as_str(), 1), ("", 40 * 1024), ("松🌲", 1)] {
+            let input = json!({
+                "type":"response.output_text.delta", "delta":delta,
+                "private":"hidden".repeat(private),
+            });
+            upstream.push_str(&format!("data: {input}\n\n"));
+        }
+        upstream.push_str("data: {\"type\":\"response.completed\",\"response\":{\"object\":\"response\",\"status\":\"completed\",\"output\":[]}}\n\n");
+        let output = Output {
+            alias: "alias".into(),
+            id: "resp_local".into(),
+            created: 10,
+        };
+        let mut stream =
+            translate(Body::from(upstream), output, Default::default()).into_data_stream();
+        // Keep each frame alive until the source and decoder have been dropped.
+        let mut frames = Vec::new();
+        while let Some(frame) = stream.next().await {
+            frames.push(frame.unwrap());
+        }
+        drop(stream);
+        assert_eq!(frames.len(), 4);
+        for (index, text) in [big.as_str(), "", "松🌲"].into_iter().enumerate() {
+            let bytes = frames[index]
+                .strip_prefix(b"event: response.output_text.delta\ndata: ")
+                .unwrap()
+                .strip_suffix(b"\n\n")
+                .unwrap();
+            let event: Value = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(event["sequence_number"], index);
+            assert_eq!(event["delta"], text);
+            assert!(event.get("private").is_none());
+        }
+        assert!(frames[1].len() < 512);
+        assert!(frames[3].starts_with(b"event: response.completed\ndata: "));
+    }
 }
