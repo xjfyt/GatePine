@@ -1,6 +1,6 @@
 import type { Config, Context, Policy, Preview, Route } from '../../types'
 
-type Rules = Pick<typeof import('./PolicyRules'), 'aggregatePolicyIssue'|'authConflict'|'pluginConflict'|'policyOrigins'|'corsConflict'>
+type Rules = Pick<typeof import('./PolicyRules'), 'routePolicyIssue'|'authConflict'|'pluginConflict'|'policyOrigins'|'corsConflict'>
 export type Mode = 'append' | 'remove'
 export const bindingLimit = 16
 type Change = {
@@ -47,10 +47,8 @@ function chainError(route:Route, ids:string[], policies:Map<string,Policy>, rule
   for (const id of ids) {
     const p = policies.get(id)
     if (!p) return '找不到策略 '+id
-    if (route.action==='aggregate') {
-      const issue = rules.aggregatePolicyIssue(p, route.aggregate?.timeoutMs)
-      if (issue) return id+' · '+issue
-    }
+    const issue = rules.routePolicyIssue(route, p)
+    if (issue) return id+' · '+issue
     if (p.apiKeyEnv || p.consumers?.length) {
       if (key && rules.authConflict(p,key)) return `${key.id} 与 ${id} 的业务鉴权冲突`
       key = p

@@ -26,6 +26,7 @@ export interface Simulation {
   routeId: string
   action: string
   redirectCode?: number
+  redirectKeepQuery?: boolean
   canaryServiceId?: string
   canaryPercent?: number
   affinity?: Required<Affinity> & { candidateServiceId?: string }
@@ -40,6 +41,16 @@ export interface Simulation {
 export interface Comparison {
   baseRevision: number
   results: { before: Simulation, after: Simulation, changed: boolean, changes: string[] }[]
+}
+
+// Never reconstruct Location from the input sample. Both sides of a comparison
+// must use their own server result, including the default for older drafts.
+export function displayTarget(result: Pick<Simulation,'action'|'target'>) {
+  return result.action === 'redirect' ? result.target.split(/[?#]/, 1)[0] : result.target
+}
+
+export function hideQuery(result?: Comparison['results'][number]) {
+  return result?.before.action === 'redirect' || result?.after.action === 'redirect'
 }
 
 export const outcomes: Record<Outcome, string> = {

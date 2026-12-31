@@ -2,8 +2,10 @@
 
 > **对应代码**
 > - `web/src/components/net/SimForm.vue` — 单次试算与样例录入
+> - `web/src/components/simulation/Decision.vue` — 路由、跳转方式与各分支的判定
 > - `web/src/components/simulation/ComparePanel.vue`、`web/src/components/simulation/samples.ts` — 样例管理和版本对照
 > - `web/src/Publish.vue` — 预览待提交的配置
+> - `scripts/redirect-console-smoke.mjs` — 站内重定向、对照脱敏与实际跳转响应回归
 >
 > **维护提示** — 修改试算接口、来源判断、样例格式或会话生命周期时同步核对
 > **最后验证** — 2027-01-01，macOS ARM64、Node 24 和 Chromium 回环，详见[工程进度](../../PROGRESS.md)
@@ -19,6 +21,9 @@
 | 可信代理识别正确 | 直接连接 IP 填已配置的代理测试地址，测试请求头填 `X-Forwarded-For: 192.0.2.10` | 核对来源采用直连还是转发链，留意非法链与来源未知的提示 |
 | 跨域预检可用 | `OPTIONS /api/orders`，另填 `Origin: https://portal.example.com`、`Access-Control-Request-Method: GET`，每行一个头 | 在允许该来源和方法的配置下，核对预检判定和状态码 |
 | 跳转仍指向预期地址 | `GET /old` | 核对 301、302、303、307 或 308 与脱敏后的跳转位置 |
+| 仅为缺少尾斜杠的请求补齐路径 | `GET /api?page=2`、`GET /api/` | 前者精确匹配重定向，目标为 `/api/` 且显示“保留原查询参数”。后者应交给原代理规则 |
+
+单次试算和发布前对照会区分“固定目标”和“保留原查询参数”。结果中的跳转目标隐藏查询串和片段，试算不会跟随跳转。即使已匹配重定向规则，仍要核对分支是否返回 400 或 414。控制台按键值对提交查询条件，重复键、原始编码和完整地址长度请在隔离入口用合成请求核验，详见[控制台操作](./01-console.md)。
 
 “直接连接 IP”指真实连接网关的一跳。没有可用的测试地址时留空，依赖来源的判断需要另行核验。灰度比例描述候选分支，不会随机选择一次后端。TCP、UDP 和 TLS 透传使用各自的监听器与可用的匹配字段。
 
@@ -70,4 +75,11 @@ node --test web/src/components/simulation/samples.test.mjs
 node scripts/compare-console-smoke.mjs target/debug/gatepine
 ```
 
-脚本自行创建临时目录、回环监听、用户与浏览器上下文。覆盖运维和观察者两种角色、来源与路径变化、文件去重与失败、版本冲突、会话过期和窄屏。预期对照不触发任何业务请求或发布。真实环境仍需单独验证网络和权限。
+上述脚本自行创建临时目录、回环监听、用户与浏览器上下文。覆盖运维和观察者两种角色、来源与路径变化、文件去重与失败、版本冲突、会话过期和窄屏。预期对照不触发任何业务请求或发布。真实环境仍需单独验证网络和权限。
+
+修改站内跳转逻辑时，另运行以下检查。浏览器脚本在临时实例中发布固定目标基线，再分别开启和关闭保留选项。检查同一路由在两版中的跳转方式、查询脱敏、策略冲突、窄屏布局和发布后的 `Location`。客户端不跟随跳转。
+
+```bash
+node --test web/src/components/net/pairs.test.mjs web/src/components/net/resources.test.mjs web/src/components/ops/BindingPlan.test.mjs web/src/components/simulation/samples.test.mjs
+node scripts/redirect-console-smoke.mjs target/debug/gatepine
+```

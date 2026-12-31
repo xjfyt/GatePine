@@ -5,7 +5,7 @@ export interface Service {hostHeader?:HostHeader;aggregatePaths?:string[];health
 export interface Affinity {source:'clientIp'|'consumer';sticky?:boolean}
 export interface AggregateSource {name:string;serviceId:string;path:string;required?:boolean}
 export interface Aggregate {timeoutMs?:number;sources:AggregateSource[]}
-export interface Route {aggregate?:Aggregate;affinity?:Affinity;requestId?:boolean;exactPath?:boolean;canaryServiceId?:string;canaryPercent?:number;note?:string;rewritePrefix?:string;redirectCode?:number;id:string;listenerId:string;host:string;pathPrefix:string;methods:string[];headers:Record<string,string>;query:Record<string,string>;priority:number;action:string;serviceId:string;stripPrefix:boolean;mount:string;spa:boolean;redirect:string;policyIds:string[];idleSeconds:number}
+export interface Route {aggregate?:Aggregate;affinity?:Affinity;requestId?:boolean;exactPath?:boolean;canaryServiceId?:string;canaryPercent?:number;note?:string;rewritePrefix?:string;redirectCode?:number;redirectKeepQuery?:boolean;id:string;listenerId:string;host:string;pathPrefix:string;methods:string[];headers:Record<string,string>;query:Record<string,string>;priority:number;action:string;serviceId:string;stripPrefix:boolean;mount:string;spa:boolean;redirect:string;policyIds:string[];idleSeconds:number}
 export interface Certificate {id:string;certFile:string;keyFile:string}
 export interface Consumer {maxConcurrency?:number;tpm?:number;id:string;note?:string;keyEnvs:string[];models:string[];rpm:number}
 export interface PluginBinding {id:string;timeoutMs:number;credential:string;report:boolean}

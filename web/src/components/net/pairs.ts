@@ -73,8 +73,10 @@ export const redirectOptions = new Map([
   [308, '308 · 永久，保留请求方法'],
 ])
 
-export function redirectIssue(value: string, code: number) {
+export function redirectIssue(value: string, code: number, keepQuery = false) {
   if (!redirectOptions.has(code)) return '请选择有效的重定向状态码。'
+  if (keepQuery && (!value.startsWith('/') || value.startsWith('//') || /[?#]/.test(value)))
+    return '请改用不含 ? 或 # 的站内路径，或取消勾选“保留原查询参数”。'
   if (value.length > 8192 || /[^!-~]|\\/.test(value))
     return '重定向地址限 8192 字节，不能有空格或反斜杠，中文请先进行 URL 编码。'
   if (value.startsWith('/')) return pathIssue(value.split(/[?#]/, 1)[0] ?? '', false)

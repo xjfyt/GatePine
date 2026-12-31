@@ -5,7 +5,7 @@ import { address, aiApiPath, validAddress } from './resources'
 import { readPairs, writePairs } from './pairs'
 import TrafficSplit from './TrafficSplit.vue'
 import { tasks, operations } from '../ai/targets'
-import { actions, sampleTarget, type Sample, type Simulation } from '../simulation/samples'
+import { actions, displayTarget, sampleTarget, type Sample, type Simulation } from '../simulation/samples'
 import ComparePanel from '../simulation/ComparePanel.vue'
 import Decision from '../simulation/Decision.vue'
 
@@ -148,14 +148,17 @@ async function simulate() {
       <dl v-if="result.routeId">
         <template v-if="rule?.note"><dt>路由备注</dt><dd>{{ rule.note }}</dd></template>
         <dt>动作</dt><dd>{{ actions[result.action] || result.action }}</dd>
-        <template v-if="result.action === 'redirect'"><dt>状态码</dt><dd>{{ result.redirectCode || rule?.redirectCode || 307 }}</dd></template>
+        <template v-if="result.action === 'redirect'">
+          <dt>状态码</dt><dd>{{ result.redirectCode || rule?.redirectCode || 307 }}</dd>
+          <dt>跳转方式</dt><dd>{{ result.redirectKeepQuery ? '保留原查询参数' : '固定目标' }}</dd>
+        </template>
         <template v-if="http && rule"><dt>匹配方式</dt><dd>{{ rule.exactPath ? '精确路径' : '路径前缀' }}</dd></template>
         <template v-if="result.canaryServiceId && result.canaryPercent">
           <dt>流量分配</dt>
           <dd><TrafficSplit :primary="result.target" :canary="result.canaryServiceId" :percent="result.canaryPercent"/></dd>
           <template v-if="canary?.note"><dt>灰度备注</dt><dd>{{ canary.note }}</dd></template>
         </template>
-        <template v-else-if="!result.aggregate"><dt>目标</dt><dd>{{ result.target }}</dd></template>
+        <template v-else-if="!result.aggregate"><dt>目标</dt><dd>{{ displayTarget(result) }}</dd></template>
         <template v-if="service?.note"><dt>{{ canary ? '主服务备注' : '服务备注' }}</dt><dd>{{ service.note }}</dd></template>
         <template v-if="http && result.path && result.action !== 'redirect'"><dt>{{ result.aggregate ? '入口路径' : '最终路径' }}</dt><dd>{{ result.path }}</dd></template>
       </dl>

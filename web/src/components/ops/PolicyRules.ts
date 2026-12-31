@@ -27,6 +27,16 @@ export function removesRequiredAuth(
 const aggregateHeaders = new Set(['content-type','cache-control','content-length','content-encoding','transfer-encoding'])
 
 // The route editor, a shared policy edit and batch binding must agree.
+export function routePolicyIssue(route:Pick<Route,'action'|'aggregate'|'redirectKeepQuery'>, policy:Policy) {
+  if (route.action === 'aggregate') return aggregatePolicyIssue(policy, route.aggregate?.timeoutMs)
+  if (route.action === 'redirect' && route.redirectKeepQuery) {
+    const headers = [...Object.keys(policy.responseHeaders ?? {}), ...(policy.removeResponseHeaders ?? [])]
+    if (headers.some(name => name.toLowerCase() === 'location'))
+      return '保留原查询参数时，策略不能设置或删除响应头 Location。'
+  }
+  return ''
+}
+
 export function aggregatePolicyIssue(policy:Policy, timeoutMs = 1000) {
   if (Object.keys(policy.requestHeaders ?? {}).length || policy.removeRequestHeaders?.length)
     return 'JSON 聚合不支持设置或删除请求头。'

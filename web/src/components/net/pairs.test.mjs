@@ -40,3 +40,18 @@ test('redirect code set and relative vs absolute destination rules', () => {
   for (const value of ['//example.org', 'ftp://example.org', 'https://name@example.org',
     'http://bad:port', '/a/../b', '/a/%2e%2e', '/hello world', 'docs']) assert.ok(redirectIssue(value, 307))
 })
+
+test('query forwarding requires an unambiguous same-site path and preserves fixed redirects', () => {
+  for (const code of [0,301,302,303,307,308]) {
+    for (const value of ['/', '/api/', '/a%3Fb%23c', '/%E6%9D%BE/', '/' + 'a'.repeat(8191)])
+      assert.equal(redirectIssue(value, code, true), '', value)
+    for (const value of ['https://example.org/docs', 'http://example.org', '/x?', '/x#', '/x?lang=zh#here']) {
+      assert.equal(redirectIssue(value, code, false), '')
+      assert.match(redirectIssue(value, code, true), /取消勾选/)
+    }
+  }
+  for (const value of ['', '//example.org', '///', 'docs/', '/a//b', '/a/..', '/a/%2e%2e',
+    '/a\\b', '/x%2F', '/x%5c', '/x%25', '/x%0a', '/x%zz', '/x%FF', '/' + 'a'.repeat(8192)])
+    assert.ok(redirectIssue(value, 307, true), value)
+  assert.match(redirectIssue('/api/', 304, true), /状态码/)
+})

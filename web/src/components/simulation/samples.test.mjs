@@ -1,12 +1,26 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { exportSamples, importSamples, mergeSamples, sampleTarget, site } from './samples.ts'
+import { displayTarget, exportSamples, hideQuery, importSamples, mergeSamples, sampleTarget, site } from './samples.ts'
 import { clearSamples, useSamples } from './session.ts'
 
 const sample = {
   listenerId:'web', host:'portal.example.com', method:'GET', path:'/api/orders',
   peerIp:'192.0.2.10', headers:{'x-region':'cn'}, query:{page:'2'},
 }
+
+test('single and paired redirect results hide query strings, including one-sided changes',()=>{
+  const proxy = {action:'proxy',target:'catalog'}
+  const fixed = {action:'redirect',target:'https://shop.test/path?private=test#section'}
+  const kept = {action:'redirect',target:'/api/%3F/?private=test',redirectKeepQuery:true}
+  assert.equal(displayTarget(proxy),'catalog')
+  assert.equal(displayTarget(fixed),'https://shop.test/path')
+  assert.equal(displayTarget(kept),'/api/%3F/')
+  assert.equal(displayTarget({...kept,target:'/new/#fragment'}),'/new/')
+  assert.equal(hideQuery(),false)
+  assert.equal(hideQuery({before:proxy,after:proxy}),false)
+  for (const [before,after] of [[proxy,kept],[fixed,proxy],[fixed,kept]])
+    assert.equal(hideQuery({before,after}),true)
+})
 
 test('aggregate comparison preserves the difference between /home and /home? without saving raw query values',()=>{
   const paths=['/home','/home?','/home?&&']

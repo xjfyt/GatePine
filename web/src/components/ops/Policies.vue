@@ -14,7 +14,7 @@ import {
   authConflict, bindingChanges, consumerRows, consumerFields, ConsumerIssue, type ConsumerRow,
   corsConflict, corsDraft, corsFields, headerFields, headerRows, parseAddresses,
   pluginConflict, pluginDraft, pluginFields,
-  aggregatePolicyIssue, policyOrder, policyOrigins, policyTerms, removesAffinityIdentity, removesRequiredAuth, selectBindings, type HeaderRow,
+  routePolicyIssue, policyOrder, policyOrigins, policyTerms, removesAffinityIdentity, removesRequiredAuth, selectBindings, type HeaderRow,
 } from './PolicyRules'
 import { checkNote } from '../net/resources'
 import { usePage, matches, message } from './shared'
@@ -215,10 +215,8 @@ function save() {
         throw Error(type+' 路由 '+route.id+' 需要 API Key 或业务调用方。请保留鉴权规则或调整路由绑定。')
       }
       if (!selected.has(route.id)) continue
-      if (route.action==='aggregate') {
-        const issue = aggregatePolicyIssue(p, route.aggregate?.timeoutMs)
-        if (issue) throw Error('路由 ' + route.id + ' · ' + issue)
-      }
+      const issue = routePolicyIssue(route, p)
+      if (issue) throw Error('路由 ' + route.id + ' · ' + issue)
       const existing = route.policyIds.filter(id => id !== p.id)
       if (existing.length >= 16) throw Error('路由 ' + route.id + ' 最多可绑定 16 项策略')
       for (const id of existing) {

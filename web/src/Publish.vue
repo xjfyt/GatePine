@@ -60,7 +60,7 @@ const changes = computed(() => {
   const report = result.value
   if (!report || !proposal.value) return []
   const config = report.config ?? proposal.value.config
-  const hints = new Map<string,{summary:string;note?:string;hostChanged?:boolean}>()
+  const hints = new Map<string,{summary:string;note?:string;hostChanged?:boolean;redirect?:boolean}>()
   const sourceChanges = new Set(report.trustedProxyChanges)
   for (const l of config.listeners) {
     const source = l.trustedProxies?.length ? '可信代理 ' + l.trustedProxies.length + ' 项' : '使用直连 IP'
@@ -80,13 +80,19 @@ const changes = computed(() => {
       s.maxInFlight && '并发 ' + s.maxInFlight, s.responseIdleMs && '空闲 ' + s.responseIdleMs + ' ms'].filter(Boolean)
     hints.set('服务 · ' + s.id, {hostChanged, summary:limits.join(' · ') || s.note || s.protocol.toUpperCase() + ' · ' + s.endpoints.length + ' 个节点', note:s.note})
   }
-  const previouslyGrouped = new Set(props.published.routes.filter(r => r.affinity).map(r => r.id))
+  const previousRoutes = new Map(props.published.routes.map(r => [r.id, r]))
   for (const r of config.routes) {
+    const previous = previousRoutes.get(r.id)
     const match = (r.exactPath ? '精确 ' : '') + (r.pathPrefix || r.listenerId)
     const share = r.canaryServiceId ? ' · 灰度 ' + r.canaryPercent + '% → ' + r.canaryServiceId : ''
-    const grouping = affinityLabel(r.affinity, !!r.canaryServiceId) || (previouslyGrouped.has(r.id) ? '移除分组设置' : '')
+    const grouping = affinityLabel(r.affinity, !!r.canaryServiceId) || (previous?.affinity ? '移除分组设置' : '')
+    const redirect = r.action === 'redirect'
+      ? '重定向 ' + (r.redirectCode || 307) + ' · ' + (r.redirectKeepQuery ? '保留原查询参数' : '固定目标')
+      : previous?.redirectKeepQuery && '不再保留原查询参数'
     const aggregate = r.aggregate && 'JSON 聚合 · ' + r.aggregate.sources.length + ' 个来源'
-    hints.set('路由 · ' + r.id, {summary:[aggregate, match + share, grouping, r.requestId && '请求 ID'].filter(Boolean).join(' · '), note:r.note})
+    const destination = r.action === 'redirect' ? ' → ' + r.redirect.split(/[?#]/, 1)[0] : ''
+    const summary = [aggregate, redirect, match + share + destination, grouping, r.requestId && '请求 ID'].filter(Boolean).join(' · ')
+    hints.set('路由 · ' + r.id, {summary, redirect:!!redirect, note:r.note})
   }
   for (const p of config.policies) {
     const removals = (p.removeRequestHeaders?.length || 0) + (p.removeResponseHeaders?.length || 0)
@@ -121,7 +127,7 @@ const visible = computed(() => {
   return filtered.value.slice((page.value - 1)*pageSize,page.value*pageSize).map(change => ({
     ...change,
     detail:q && change.hint?.note?.toLowerCase().includes(q)
-      ? (change.hint.hostChanged ? change.hint.summary + ' · ' : '') + change.hint.note
+      ? (change.hint.hostChanged || change.hint.redirect ? change.hint.summary + ' · ' : '') + change.hint.note
       : change.hint?.summary,
   }))
 })
@@ -302,7 +308,8 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
                     </span>
                     <span class="kind">{{ change.kind }}</span>
                     <code>{{ change.id }}</code>
-                    <small v-if="change.hint" :class="{authority:change.hint.hostChanged}" :title="[change.hint.summary,change.hint.note].filter(Boolean).join(' · ')">{{ change.detail }}</small>
+                    <small v-if="change.hint" :class="{authority:change.hint.hostChanged, redirect:change.hint.redirect}"
+                      :title="[change.hint.summary,change.hint.note].filter(Boolean).join(' · ')">{{ change.detail }}</small>
                   </template>
                   <p v-else>{{ change.text }}</p>
                 </div>
@@ -469,7 +476,7 @@ textarea { margin-top:7px;padding:10px 12px }
 .item .kind { color:var(--muted);font-size:12px }
 .item code { font-size:12px }
 .item small { color:var(--muted);font-size:12px;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;text-align:right }
-.item small.authority { grid-column:2/-1;text-align:left;white-space:normal;overflow-wrap:anywhere;line-height:1.55 }
+.item small.authority,.item small.redirect { grid-column:2/-1;text-align:left;white-space:normal;overflow-wrap:anywhere;line-height:1.55 }
 .item p { grid-column:1/-1 }
 .empty { border-top:1px solid var(--subline);padding:13px 14px;color:var(--muted) }
 .empty button { color:var(--blue);margin-left:5px }

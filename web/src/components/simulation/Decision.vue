@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { actions, outcomes, sources, type Simulation } from './samples'
+import { actions, displayTarget, outcomes, sources, type Simulation } from './samples'
 import { affinityLabel } from '../net/affinity'
 import SourceList from '../net/SourceList.vue'
 defineProps<{ result:Simulation, compare?:boolean }>()
@@ -11,8 +11,9 @@ defineProps<{ result:Simulation, compare?:boolean }>()
       <b>{{ result.routeId || '未匹配路由' }}</b>
       <p v-if="result.routeId">
         {{ actions[result.action] || result.action }} {{ result.redirectCode || '' }}
-        <code v-if="!result.canaryPercent && !result.aggregate">{{ result.target }}</code>
+        <code v-if="!result.canaryPercent && !result.aggregate">{{ displayTarget(result) }}</code>
       </p>
+      <p v-if="result.action === 'redirect'" class="source">{{ result.redirectKeepQuery ? '保留原查询参数' : '固定目标' }}</p>
       <p v-if="result.path && result.action!=='redirect'">{{ result.aggregate ? '入口路径' : '最终路径' }} <code>{{ result.path }}</code></p>
     </template>
     <p v-if="result.peerSource || result.policyIds?.length" class="source">

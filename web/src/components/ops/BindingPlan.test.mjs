@@ -24,6 +24,26 @@ const owner = ()=>({
 const review = ctx=>reviewBindings(ctx,['quota'],new Set(['orders']),'append',rules)
 const mounted = ()=>true
 
+test('redirect policy checks cover single and bulk edits without exposing header values',()=>{
+  const cfg = sample()
+  const route = cfg.routes[0] = rule('orders',[],{action:'redirect',redirect:'/api/',redirectKeepQuery:true})
+  const conflicting = policy('location',{responseHeaders:{LoCaTiOn:'https://private.test'}})
+  cfg.policies.push(conflicting)
+  const blocked = plan(cfg,['location'],['orders','private'])
+  assert.equal(blocked.blocked,1)
+  assert.match(blocked.rows[0].conflict,/Location/)
+  assert.doesNotMatch(blocked.rows[0].conflict,/private\.test/)
+  assert.deepEqual(route.policyIds,[])
+  assert.match(rules.routePolicyIssue(route,{removeResponseHeaders:['LOCATION']}),/Location/)
+  assert.equal(rules.routePolicyIssue(route,{requestHeaders:{Location:'x'}}),'')
+  assert.equal(rules.routePolicyIssue(route,{responseHeaders:{'Content-Location':'x'}}),'')
+  route.policyIds = ['location']
+  assert.equal(plan(cfg,['location'],['orders'],'remove').blocked,0)
+  route.policyIds = []
+  route.redirectKeepQuery = false
+  assert.equal(plan(cfg,['location']).blocked,0)
+})
+
 test('consumer affinity keeps its caller identity in both single and batch policy edits',()=>{
   const cfg=sample()
   const route=cfg.routes[0]

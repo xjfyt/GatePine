@@ -5,7 +5,7 @@ import type { Context } from '../../types'
 import Dialog from './Dialog.vue'
 import Pager from './Pager.vue'
 import { usePage, matches, message } from './shared'
-import { aggregatePolicyIssue, authConflict, pluginConflict, corsConflict, policyOrigins } from './PolicyRules'
+import { routePolicyIssue, authConflict, pluginConflict, corsConflict, policyOrigins } from './PolicyRules'
 import { bindingLimit, reviewBindings, routeOptions, togglePage, type Mode } from './BindingPlan'
 
 const props = defineProps<{ctx:Context}>()
@@ -64,7 +64,7 @@ async function submit() {
   try {
     if (step.value===1) {
       review.value = reviewBindings(props.ctx,chosen.value,targets.value,mode.value,
-        {aggregatePolicyIssue,authConflict,pluginConflict,corsConflict,policyOrigins})
+        {routePolicyIssue,authConflict,pluginConflict,corsConflict,policyOrigins})
       filter.value = review.value.blocked ? 'blocked' : ''
       resultPage.value = 1
       go(2)

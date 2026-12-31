@@ -405,7 +405,7 @@ function remove() {
                 </button>
                 <span v-else-if="!row.targetNote" class="net-val" :class="{'muted':row.end==='未关联'}" :title="row.end">{{ row.end }}</span>
                 <small v-if="row.targetNote" :title="row.end+' · '+row.endHint">{{ row.end }} · {{ row.endHint }}</small>
-                <small v-else :title="row.endHint">{{ row.endHint }}</small>
+                <small v-else :class="{ 'net-query':page==='routes' && row.routes[0].redirectKeepQuery }" :title="row.endHint">{{ row.endHint }}</small>
               </td>
               <td><div class="net-actions">
                 <button class="net-icon" aria-label="查看详情" title="查看详情" @click="open('details',row)"><Layers3 :size="16"/></button>
@@ -649,6 +649,7 @@ function remove() {
   overflow:hidden;
 }
 .net-table small { margin-top:4px;font-size:12px;color:var(--net-muted) }
+.net-table small.net-query { white-space:normal;overflow-wrap:anywhere }
 .net-table small:empty { display:none }
 .net-link { color:var(--text);font-size:14px;font-weight:600;border:0;padding:0;background:none }
 .net-id { display:flex;align-items:center;gap:11px }

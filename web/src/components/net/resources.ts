@@ -189,7 +189,7 @@ function checkIpList(entries: string[], label: string) {
 export function routeBehavior(r: Route) {
   if (r.aggregate) return 'JSON 聚合 · ' + r.aggregate.sources.length + ' 个来源'
   if (r.action === 'ai') return '按模型别名分配'
-  if (r.action === 'redirect') return '重定向 ' + (r.redirectCode || 307)
+  if (r.action === 'redirect') return '重定向 ' + (r.redirectCode || 307) + (r.redirectKeepQuery ? ' · 保留原查询参数' : '')
   const type = r.action === 'static' ? '静态目录' : '代理'
   const rewrite = r.rewritePrefix ? '改写至 ' + r.rewritePrefix : r.stripPrefix ? '去前缀' : ''
   const grouping = r.affinity && (r.affinity.source === 'consumer' ? '调用方保持' : r.affinity.sticky ? 'IP 保持' : 'IP 分流')
@@ -240,10 +240,11 @@ export function httpService(service: Service) {
 export function routeOptions(draft: Route, http: boolean, enabled: boolean, services: Service[], consumers: ReadonlySet<string> = new Set()) {
   const issue = affinityIssue(draft, http, enabled, consumers)
   if (issue) throw new Error(issue)
-  const result: Pick<Route, 'requestId' | 'exactPath' | 'canaryServiceId' | 'canaryPercent' | 'affinity'> = {}
+  const result: Pick<Route, 'requestId' | 'exactPath' | 'canaryServiceId' | 'canaryPercent' | 'affinity' | 'redirectKeepQuery'> = {}
   if (!http) return result
   if (draft.requestId) result.requestId = true
   if (draft.action === 'ai') return result
+  if (draft.action === 'redirect' && draft.redirectKeepQuery === true) result.redirectKeepQuery = true
   if (draft.exactPath) result.exactPath = true
   if (draft.affinity) result.affinity = { ...draft.affinity }
   if (!enabled || draft.action !== 'proxy') return result
@@ -270,6 +271,9 @@ export function checkListener(value: Listener, config: Config, original?: string
   if (original && !['http', 'https'].includes(value.protocol) &&
       config.routes.some(r => r.listenerId === original && r.requestId))
     return '关联路由已启用请求 ID，请保留 HTTP 或 HTTPS 协议。'
+  if (original && !['http', 'https'].includes(value.protocol) &&
+      config.routes.some(r => r.listenerId === original && r.redirectKeepQuery))
+    return '关联路由已启用保留原查询参数，请保留 HTTP 或 HTTPS 协议。'
   if (original && !['http', 'https'].includes(value.protocol) &&
       config.routes.some(r => r.listenerId === original && r.affinity))
     return '关联路由已启用分组设置，请保留 HTTP 或 HTTPS 协议。'

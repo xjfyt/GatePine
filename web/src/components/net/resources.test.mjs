@@ -1,7 +1,7 @@
 // Run with Node 24 using node --test src/components/net/resources.test.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { resourceLinks, aiApiPath, describeTarget, prepareRoutePolicy, address, collectSites, checkListener, checkService, validAddress, validSite, checkNote, parseIpList, routeBehavior, routeOptions } from './resources.ts'
+import { resourceLinks, aiApiPath, describeTarget, prepareRoutePolicy, address, collectSites, copySiteDraft, checkListener, checkService, validAddress, validSite, checkNote, parseIpList, routeBehavior, routeOptions } from './resources.ts'
 
 const listener = { id: 'web', protocol:'http', bind:'0.0.0.0', port:8000, maxConnections:0, certificateIds:[] }
 const config = { listeners:[listener], services:[], routes:[], certificates:[], policies:[] }
@@ -178,6 +178,27 @@ test('routing summaries identify rewrites, default redirects and explicit codes'
   assert.equal(routeBehavior({action:'static',spa:true}),'静态目录 · SPA')
   assert.equal(routeBehavior({action:'redirect'}),'重定向 307')
   assert.equal(routeBehavior({action:'redirect',redirectCode:301}),'重定向 301')
+})
+
+test('same-site query forwarding survives editing and copying but cannot follow an action change', () => {
+  const rule = {id:'slash',listenerId:'web',action:'redirect',host:'old.test',exactPath:true,
+    pathPrefix:'/api',redirect:'/api/',redirectCode:301,redirectKeepQuery:true}
+  const cfg = {...config,routes:[rule]}
+  assert.equal(routeBehavior(rule),'重定向 301 · 保留原查询参数')
+  assert.deepEqual(routeOptions(rule,true,false,[]),{exactPath:true,redirectKeepQuery:true})
+  for (const redirectKeepQuery of [false,undefined])
+    assert.deepEqual(routeOptions({...rule,redirectKeepQuery},true,false,[]),{exactPath:true})
+  for (const action of ['proxy','static','aggregate','ai'])
+    assert.equal(Object.hasOwn(routeOptions({...rule,action},true,false,[]),'redirectKeepQuery'),false)
+  assert.deepEqual(routeOptions(rule,false,false,[]),{})
+  const prefix = {...cfg,routes:[{...rule,exactPath:false}]}
+  assert.match(checkListener({...listener,protocol:'tcp'},prefix,'web'),/保留原查询参数/)
+  const copied = copySiteDraft(cfg,collectSites(cfg)[0],'new.test',true).routes[1]
+  assert.equal(copied.host,'new.test')
+  assert.equal(copied.redirectKeepQuery,true)
+  assert.equal(copied.redirect,'/api/')
+  copied.redirectKeepQuery = false
+  assert.equal(rule.redirectKeepQuery,true)
 })
 
 test('AI routes keep their bindings and require one consumer credential, separate from provider secrets', () => {

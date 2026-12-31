@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, reactive, ref } from 'vue'
+import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue'
 import { ArrowRightLeft, BrainCircuit, ChevronDown, CornerUpRight, Files, GitFork, GitMerge, KeyRound, Network, Route as RouteIcon, ShieldCheck, SlidersHorizontal } from 'lucide-vue-next'
 import type { Context, Policy, Route } from '../../types'
 import { address, affinityIssue, aiApiPath, checkId, checkNote, consumerPolicies, httpService, prepareRoutePolicy, routeOptions, validSite } from './resources'
 import { affinityLabel } from './affinity'
 import { aggregateHostIssue, aggregateOptions, aggregatePathIssue, blankAggregate } from './Aggregate'
-import { aggregatePolicyIssue } from '../ops/PolicyRules'
+import { routePolicyIssue } from '../ops/PolicyRules'
 import TrafficSplit from './TrafficSplit.vue'
 import RouteAffinity from './RouteAffinity.vue'
 import { tasks, operations } from '../ai/targets'
@@ -47,6 +47,14 @@ const services = computed(() => config.value.services.filter(s => http.value
   : s.protocol === (tls.value ? 'tcp' : protocol.value)))
 const target = computed(() => services.value.find(s => s.id === draft.serviceId))
 const action = computed(() => http.value ? draft.action : 'proxy')
+// Changing a target keeps the user's intent visible until they resolve it.
+// Leaving the action, including via a listener change, clears the opt-in.
+watch(action, next => {
+  if (next !== 'redirect') delete draft.redirectKeepQuery
+}, { flush:'sync' })
+const keepAllowed = computed(() => !redirectIssue(draft.redirect, code.value, true))
+const redirectError = computed(() => action.value === 'redirect' && (draft.redirect || draft.redirectKeepQuery)
+  ? redirectIssue(draft.redirect, code.value, draft.redirectKeepQuery) : '')
 const aggregating = computed(() => action.value === 'aggregate')
 const detached = computed(() => !aggregating.value && !!draft.aggregate &&
   (!!props.initial?.aggregate || draft.aggregate.sources.some(s => s.name || s.serviceId || s.path)))
@@ -83,17 +91,17 @@ const newPolicy = computed(() => aggregating.value ? aggregatePolicy : aiPolicy)
 const needsAuth = computed(() => aggregating.value || action.value === 'ai')
 const needsPolicy = computed(() => needsAuth.value && !config.value.policies.some(p => p.apiKeyEnv || p.consumers?.length))
 const policyIssue = computed(() => {
-  if (!aggregating.value) return ''
+  if (!aggregating.value && !(action.value === 'redirect' && draft.redirectKeepQuery)) return ''
   for (const policy of config.value.policies) {
     if (!draft.policyIds.includes(policy.id)) continue
-    const issue = aggregatePolicyIssue(policy, draft.aggregate?.timeoutMs)
+    const issue = routePolicyIssue(draft, policy)
     if (issue) return policy.id + ' · ' + issue
   }
   return ''
 })
 const upstream = computed(() => {
   if (action.value === 'static') return draft.mount ? 'sites/' + draft.mount : '待填写目录'
-  if (action.value === 'redirect') return draft.redirect || '待填写地址'
+  if (action.value === 'redirect') return draft.redirect.split(/[?#]/, 1)[0] || '待填写地址'
   if (action.value === 'ai') return targets.value.length ? targets.value.length + ' 个模型部署' : '保存后添加模型部署'
   if (aggregating.value) return (draft.aggregate?.sources.length ?? 0) + ' 个源 · ' + (draft.aggregate?.timeoutMs ?? 1000) + ' 毫秒'
   return target.value?.id || '待选择服务'
@@ -166,7 +174,7 @@ function build(): Route {
     route.spa = draft.spa
     route.stripPrefix = draft.stripPrefix
   } else if (route.action === 'redirect') {
-    const issue = redirectIssue(draft.redirect, code.value)
+    const issue = redirectIssue(draft.redirect, code.value, draft.redirectKeepQuery)
     if (issue) throw new Error(issue)
     route.redirectCode = code.value
     route.redirect = draft.redirect
@@ -345,14 +353,28 @@ function submit() {
           <p class="net-note">通过 OpenAI 兼容接口接入模型。绑定业务调用方或单密钥策略，并在「AI 网关」中配置至少一个模型部署后统一发布。</p>
         </template>
         <template v-else>
-          <label>重定向地址
-            <input v-model.trim="draft.redirect" required placeholder="https://example.com/docs 或 /docs">
-          </label>
-          <label>重定向状态码
-            <select v-model.number="code">
-              <option v-for="[status, text] in redirectOptions" :key="status" :value="status">{{ text }}</option>
-            </select>
-          </label>
+          <div class="net-grid redirect-fields">
+            <label>重定向地址
+              <input v-model.trim="draft.redirect" required placeholder="/docs/ 或 https://example.com/docs"
+                spellcheck="false" :aria-invalid="!!redirectError" aria-describedby="redirect-hint">
+            </label>
+            <label>重定向状态码
+              <select v-model.number="code">
+                <option v-for="[status, text] in redirectOptions" :key="status" :value="status">{{ text }}</option>
+              </select>
+            </label>
+          </div>
+          <div class="query-mode" :class="{ active:draft.redirectKeepQuery && !redirectError }">
+            <label class="net-check">
+              <input type="checkbox" v-model="draft.redirectKeepQuery" aria-describedby="redirect-hint"
+                :disabled="!draft.redirectKeepQuery && !keepAllowed">保留原查询参数
+            </label>
+            <p id="redirect-hint" :class="redirectError ? 'net-error' : 'net-note'" aria-live="polite">
+              {{ redirectError || (draft.redirectKeepQuery
+                ? '原样追加非空查询串。绑定的策略不能改写响应头 Location。'
+                : '默认跳转到固定目标。只有不含 ? 或 # 的站内路径可以保留参数。') }}
+            </p>
+          </div>
           <p v-if="code === 301 || code === 308" class="net-note">永久跳转可能被浏览器长期缓存，正式切换前可用临时状态码验证。</p>
         </template>
         <template v-if="needsPolicy">
@@ -407,7 +429,12 @@ function submit() {
             <code v-for="(e,i) in target.endpoints.slice(0, 3)" :key="i">{{ address(e.host,e.port) }}</code>
             <small v-if="target.endpoints.length > 3">共 {{ target.endpoints.length }} 个节点</small>
           </template>
-          <small v-else-if="action==='redirect'">{{ redirectOptions.get(code) }}</small>
+          <template v-else-if="action==='redirect'">
+            <small>{{ redirectOptions.get(code) }}</small>
+            <small :class="{ grouping:draft.redirectKeepQuery && !redirectError }">
+              {{ redirectError ? '请检查跳转地址' : draft.redirectKeepQuery ? '保留原查询参数' : '固定目标' }}
+            </small>
+          </template>
           <small v-else-if="action==='static'">{{ draft.spa ? 'SPA 首页回退' : '未命中返回 404' }}</small>
           <small v-if="draft.affinity && !groupingIssue" class="grouping">{{ affinityLabel(draft.affinity, rollout) }}</small>
         </li>
@@ -440,7 +467,7 @@ function submit() {
     <div class="net-foot">
       <div v-if="error" class="net-error" role="alert">{{ error }}</div>
       <button type="button" class="btn" @click="emit('cancel')">取消</button>
-      <button type="submit" class="btn primary" :disabled="!protocol || !!groupingIssue || detached || incompatibleMatch || (action === 'proxy' && !services.length)">保存到草案</button>
+      <button type="submit" class="btn primary" :disabled="!protocol || !!groupingIssue || !!redirectError || !!policyIssue || detached || incompatibleMatch || (action === 'proxy' && !services.length)">保存到草案</button>
     </div>
   </form>
 </template>
@@ -452,6 +479,11 @@ function submit() {
 .match-options button[aria-pressed=true]{background:white;color:var(--net-accent);box-shadow:0 1px 3px #17419922}
 .rollout{display:grid;gap:12px;border-radius:10px;border:1px solid var(--net-stroke);padding:12px 14px}
 .rollout.enabled{background:var(--hover,#f6f9ff);border-color:#d8e5ff}
+.query-mode{padding:11px 14px;border:1px solid var(--net-stroke);border-radius:10px}
+.query-mode.active{background:var(--hover,#f6f9ff);border-color:#d8e5ff;color:var(--net-accent)}
+.query-mode p{margin:4px 0 0 22px;font-size:12px}
+.query-mode label:has(:disabled){color:var(--net-muted);cursor:default}
+@media(min-width:700px){.redirect-fields{grid-template-columns:minmax(0,1fr) minmax(0,190px)}}
 .rollout-all{font-size:13px;color:#91530e}
 .incompatible{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
 .route-map li .grouping{color:var(--net-accent);font-weight:560}

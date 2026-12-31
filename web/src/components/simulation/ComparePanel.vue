@@ -6,7 +6,7 @@ import { ApiError } from '../../client'
 import Decision from './Decision.vue'
 import { useSamples } from './session'
 import {
-  exportSamples, fileLimit, headerNames, importSamples, mergeSamples, queryNames,
+  exportSamples, fileLimit, headerNames, hideQuery, importSamples, mergeSamples, queryNames,
   sampleLimit, site, type Comparison, type Sample,
 } from './samples'
 
@@ -171,7 +171,10 @@ async function run() {
             <p v-if="sample.path.length>24"><code>{{ sample.path }}</code></p>
             <div class="conditions">
               <span v-for="(val,key) of sample.headers" :key="'h'+key">{{ key }} · {{ val }}</span>
-              <span v-for="(val,key) of sample.query" :key="'q'+key">{{ key }}={{ val }}</span>
+              <span v-if="hideQuery(result) && Object.keys(sample.query).length">查询参数已隐藏</span>
+              <template v-else>
+                <span v-for="(val,key) of sample.query" :key="'q'+key">{{ key }}={{ val }}</span>
+              </template>
             </div>
             <template v-if="result">
               <p v-if="result.changes.length" class="changed">{{ result.changes.join('。') }}。</p>
