@@ -3,7 +3,7 @@ name = "gatepine"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "GatePine · 松关 — Self-hosted Rust gateway for websites, APIs and streams"
+description = "GatePine — Self-hosted Rust gateway for websites, APIs and streams"
 repository = "https://github.com/xjfyt/GatePine"
 publish = false
 
@@ -26,8 +26,10 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["ring",
 ipnet = "2"
 libc = "0.2"
 mime_guess = "2"
+openidconnect = "4.0.1"
 percent-encoding = "2"
 rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pemfile = "2"
