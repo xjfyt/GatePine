@@ -17,9 +17,9 @@
 .ai-list { overflow:hidden }
 .ai-tools { padding:18px 20px;flex-wrap:wrap;border-bottom:1px solid var(--subline) }
 .ai-tools h2 { font-size:16px }
-.ai-tools label { position:relative;width:230px }
+.ai-tools label { position:relative;width:195px }
 .ai-tools input { padding-left:32px }
-.ai-tools select { width:auto;max-width:150px }
+.ai-tools select { width:auto;max-width:125px }
 .ai-tools input,.ai-tools select { font-size:13px }
 .ai-tools label svg { position:absolute;left:10px;color:var(--muted) }
 table { table-layout:fixed }
@@ -71,8 +71,8 @@ dialog :deep(.ai-body) { padding:20px 24px }
   .ai-summary > div:nth-child(n+3) { border-top:1px solid var(--subline) }
   .ai-tools { padding:14px }
   .ai-tools label,.ai-tools select { order:2 }
-  .ai-tools label { width:calc(100% - 119px) }
-  .ai-tools select { width:110px }
+  .ai-tools label { width:100% }
+  .ai-tools select { width:calc(50% - 5px);max-width:none }
   table,tbody { display:block }
   thead { position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%) }
   tbody tr { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));padding:15px;gap:12px }
@@ -89,9 +89,9 @@ dialog :deep(.ai-body) { padding:20px 24px }
 @container (max-width:400px) {
   .ai-tools h2 { width:100% }
   .ai-tools .spacer { display:none }
-  .ai-tools label { width:calc(100% - 94px) }
+  .ai-tools .btn { flex:1;padding-inline:5px }
   .ai-tools input { padding-right:5px }
-  .ai-tools select { width:85px;padding-inline:4px }
+  .ai-tools select { padding-inline:6px }
 }
 @media(max-width:560px) {
   dialog { max-height:calc(100dvh - 22px);scroll-padding-block:106px }

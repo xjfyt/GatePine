@@ -70,17 +70,25 @@ export function deploymentIssue(t:AiTarget, config:Config, original?:string) {
   if (!route) return '请选择一条 AI 路由。'
   if (!config.policies.some(p => route.policyIds.includes(p.id) && p.apiKeyEnv)) return '请先为 AI 路由绑定含 API Key 的访问策略。'
   if (!Object.hasOwn(protocols,t.provider)) return '请选择支持的供应商协议。'
+  if (t.task !== undefined && t.task !== '' && !Object.hasOwn(taskLabels,t.task)) return '请选择支持的任务类型。'
+  if (t.provider !== 'openai' && t.task && t.task !== 'chat') return '向量和 Responses 仅可用于 OpenAI 兼容协议。'
   if (!validModel(t.alias) || !validModel(t.model)) return '别名和模型名应为 1–128 位英文、数字或 . _ : / - ，请检查路径分隔符。'
   if (t.provider === 'gemini' && /[/:]/.test(t.model)) return 'Gemini 模型名不能包含 / 或 : ，请直接填写模型 ID。'
   if (!validPath(t.basePath)) return '基础路径应以 / 开头，除根路径外不得以 / 结尾，最多 1,024 字节。'
   const valid = (n:number, max:number) => Number.isInteger(n) && n >= 0 && n <= max
   if (!valid(t.priority,1000) || !valid(t.weight,1000)) return '优先级和权重应为 0–1,000 的整数。'
   if (!valid(t.maxConcurrency,1024) || !valid(t.rpm,1000000)) return '并发上限应为 0–1,024 的整数，每分钟请求数应为 0–1,000,000 的整数。'
+  if (!valid(t.tpm === undefined ? 0 : t.tpm,1_000_000_000)) return '每分钟 Token 上限应为 0–1,000,000,000 的整数。'
   const service = config.services.find(s => s.id === t.serviceId)
   return service ? serviceIssue(service,t.keyEnv) : '请关联有效的上游服务。'
 }
 
 export function saveDeployment(config:Config, target:AiTarget, service?:Service) {
+  // Match serde defaults. Saving an unchanged legacy deployment must not
+  // leave an empty task or a zero TPM limit in the pending configuration.
+  target = {...target}
+  if (target.task === '') delete target.task
+  if (target.tpm === 0) delete target.tpm
   const previous = config.aiTargets ?? []
   const aiTargets = previous.some(t => t.id === target.id)
     ? previous.map(item => item.id === target.id ? target : item)
@@ -122,4 +130,75 @@ export function routeOrigin(config:Config, route:Config['routes'][number]) {
   if (!listener || route.host.includes('*')) return ''
   const host = route.host.includes(':') && !route.host.startsWith('[') ? '[' + route.host + ']' : route.host
   return listener.protocol + '://' + host + ':' + listener.port
+}
+
+export const taskLabels = {chat:'对话', embeddings:'向量', responses:'Responses'} as const
+export type Task = keyof typeof taskLabels
+export const operations = {chat:'chat/completions', embeddings:'embeddings', responses:'responses'} as const
+
+// The legacy OpenAI protocol supports embeddings as well as chat. Responses
+// has different semantics and must always be opted into on an individual row.
+export function tasks(t:AiTarget):Task[] {
+  if (t.task) return [t.task]
+  return t.provider === 'openai' ? ['chat', 'embeddings'] : ['chat']
+}
+
+export function taskLabel(t:AiTarget) {
+  return tasks(t).map(k => taskLabels[k]).join(' · ')
+}
+
+export function scheduledAliases(targets:AiTarget[]) {
+  type Alias = {id:string;route:string;name:string;members:AiTarget[];tasks:Task[]}
+  const groups = new Map<string,Alias>()
+  for (const t of targets) {
+    const id = t.routeId + '|' + t.alias
+    const group:Alias = groups.get(id) ?? {id,route:t.routeId,name:t.alias,members:[],tasks:[]}
+    group.members.push(t)
+    for (const task of tasks(t)) if (!group.tasks.includes(task)) group.tasks.push(task)
+    groups.set(id,group)
+  }
+  return Array.from(groups.values())
+}
+
+// Planned shares are conditional on the selected priority and task. Never
+// add requests across tasks, or suggest these are measured traffic ratios.
+export function schedule(members:AiTarget[], task:Task) {
+  const priorities = new Map<number,AiTarget[]>()
+  for (const t of members) {
+    if (!tasks(t).includes(task)) continue
+    const tier = priorities.get(t.priority) ?? []
+    tier.push(t)
+    priorities.set(t.priority,tier)
+  }
+  return [...priorities.entries()].sort(([a],[b]) => a-b).map(([priority,targets]) => {
+    const total = targets.reduce((n,t) => n+(t.weight || 1),0)
+    const entries = targets.map(target => ({target,share:100*(target.weight || 1)/total}))
+    return {priority,entries}
+  })
+}
+
+export function quotaRows(target:AiTarget, stats?:AiTargetMetrics) {
+  const rows = [
+    {label:'并发',used:stats?.active,limit:target.maxConcurrency || 32},
+    {label:'分钟请求',used:stats?.windowRequests,limit:target.rpm},
+    {label:'分钟 Token',used:stats?.windowTokens,limit:target.tpm || 0},
+  ]
+  return rows.map(row => {
+    const percent = row.used != null && row.limit > 0 ? 100*row.used/row.limit : undefined
+    return {...row,percent,full:percent != null && percent >= 100}
+  })
+}
+
+export function quotaStatus(target:AiTarget, stats?:AiTargetMetrics) {
+  if (!stats) return '等待指标'
+  if (stats.cooldownSeconds) return '冷却 ' + stats.cooldownSeconds + ' 秒'
+  const full = quotaRows(target,stats).find(q => q.full)
+  if (full) return full.label + ' 已满'
+  if (stats.windowTokens == null || stats.windowRequests == null) return '缺少窗口指标'
+  return ''
+}
+
+export function sameLimits(a:AiTarget,b:AiTarget) {
+  return (a.maxConcurrency || 32) === (b.maxConcurrency || 32) &&
+    (a.tpm || 0) === (b.tpm || 0) && a.rpm === b.rpm
 }

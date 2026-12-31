@@ -3,14 +3,15 @@ import { computed, ref } from 'vue'
 import { ArrowRight, ChevronRight, ExternalLink, LockKeyhole, Settings2 } from 'lucide-vue-next'
 import type { AiTarget, Config } from '../../types'
 import { aiApiPath, checkId } from '../net/resources'
-import { basePaths, deploymentIssue, isLocal, keyName, protocols, providerOrigin, routeOrigin, saveDeployment, serviceIssue } from './targets'
+import { basePaths, deploymentIssue, operations, tasks, isLocal, keyName, protocols, providerOrigin, routeOrigin, saveDeployment, serviceIssue } from './targets'
 import { presets, serviceFromPreset } from './presets'
 
-const props = defineProps<{config:Config;initial?:AiTarget;routeId?:string;alias?:string}>()
+const props = defineProps<{config:Config;initial?:AiTarget;routeId?:string;alias?:string;initialTask?:AiTarget['task']}>()
 const emit = defineEmits<{save:[config:Config];cancel:[]}>()
 const routes = computed(() => props.config.routes.filter(r => r.action === 'ai'))
 const services = computed(() => props.config.services.filter(s => !serviceIssue(s,isLocal(s) ? '' : 'GATEPINE_AI_CUSTOM')))
-const t = ref<AiTarget>(props.initial ? {...props.initial} : {
+const t = ref<AiTarget>(props.initial ? {task:'',tpm:0,...props.initial} : {
+  task:props.initialTask ?? '',tpm:0,
   id:'',routeId:props.routeId || routes.value[0]?.id || '',alias:props.alias || '',
   provider:'openai',serviceId:services.value.length === 1 ? services.value[0].id : '',
   model:'',basePath:'',keyEnv:'',priority:0,weight:1,maxConcurrency:0,rpm:0,
@@ -25,11 +26,11 @@ const sample = computed(() => {
   const r = route.value
   if (!r) return ''
   const modelsOnly = r.methods?.length && !r.methods.includes('POST')
-  return routeOrigin(props.config,r) + aiApiPath(r.pathPrefix,modelsOnly ? 'models' : 'chat/completions')
+  return routeOrigin(props.config,r) + aiApiPath(r.pathPrefix,modelsOnly ? 'models' : operations[tasks(t.value)[0]])
 })
 const aliases = computed(() => [...new Set(props.config.aiTargets?.filter(row => row.routeId === t.value.routeId).map(row => row.alias))])
 const matches = computed(() => props.config.aiTargets?.filter(row => row.routeId === t.value.routeId &&
-  row.alias === t.value.alias && row.id !== props.initial?.id).length ?? 0)
+  row.alias === t.value.alias && row.id !== props.initial?.id && tasks(row).some(kind => tasks(t.value).includes(kind))).length ?? 0)
 const generated = computed(() => preset.value && serviceFromPreset(preset.value,serviceId.value,workspace.value))
 const candidates = computed(() => preset.value ? services.value.filter(s => generated.value &&
   providerOrigin(s) === providerOrigin(generated.value)) : services.value)
@@ -40,12 +41,17 @@ const needsKey = computed(() => !!service.value && !isLocal(service.value))
 const keepRoute = computed(() => props.initial && props.initial.routeId !== t.value.routeId &&
   !props.config.aiTargets?.some(row => row.routeId === props.initial?.routeId && row.id !== props.initial?.id))
 
+function switchProvider() {
+  t.value.basePath = ''
+  if (t.value.provider !== 'openai') t.value.task = 'chat'
+}
 function applyPreset() {
   const p = preset.value
   workspace.value = ''
   serviceId.value = p ? 'ai-' + p.id : ''
   error.value = ''
   t.value.provider = p?.provider ?? 'openai'
+  if (p && (!t.value.task || p.provider !== 'openai')) t.value.task = 'chat'
   t.value.basePath = p?.basePath ?? ''
   t.value.keyEnv = p ? 'GATEPINE_AI_' + p.id.toUpperCase() : ''
   t.value.serviceId = p ? candidates.value[0]?.id || '' : services.value.length === 1 ? services.value[0].id : ''
@@ -83,7 +89,7 @@ function save() {
       </div>
       <p v-if="route" class="endpoint">
         <code>{{ sample }}</code>
-        <span v-if="matches">同名部署 {{ matches }} 个，将参与流量分配</span>
+        <span v-if="matches">有 {{ matches }} 个同名部署支持相同任务</span>
         <span v-else>调用方在 model 中填写别名</span>
       </p>
       <small v-if="keepRoute" class="ai-warn">移动后请为原路由补充部署，或在发布前移除空路由。</small>
@@ -112,7 +118,7 @@ function save() {
           <input v-model.trim="serviceId" maxlength="64" spellcheck="false" required>
         </label>
         <label v-else>供应商协议
-          <select v-model="t.provider" aria-label="供应商协议" :disabled="!!preset" @change="t.basePath=''">
+          <select v-model="t.provider" aria-label="供应商协议" :disabled="!!preset" @change="switchProvider">
             <option v-for="(title,id) in protocols" :key="id" :value="id">{{ title }}</option>
           </select>
         </label>
@@ -127,15 +133,27 @@ function save() {
         <label>上游模型
           <input v-model.trim="t.model" aria-label="上游模型" :placeholder="preset?.example || '供应商提供的模型 ID'" maxlength="128" spellcheck="false" required>
         </label>
+        <label>任务类型
+          <select v-model="t.task" aria-label="任务类型">
+            <option value="">{{ t.provider==='openai' ? '兼容模式 · 对话和向量' : '兼容模式 · 对话' }}</option>
+            <option value="chat">仅对话</option>
+            <option v-if="t.provider==='openai'" value="embeddings">仅向量</option>
+            <option v-if="t.provider==='openai'" value="responses">Responses · 无状态</option>
+          </select>
+        </label>
+      </div>
+      <small v-if="t.task==='responses'">仅接收无状态文本请求。请确认上游支持 Responses 接口，网关会关闭响应存储。</small>
+      <small v-else-if="t.task==='embeddings' || (!t.task && t.provider==='openai')">请确认上游模型支持向量接口。只用于对话时，建议选择「仅对话」。</small>
+      <div class="pair">
         <label>基础路径
           <input v-model.trim="t.basePath" aria-label="基础路径" :placeholder="'默认 ' + basePaths[t.provider]" maxlength="1024" spellcheck="false">
         </label>
-      </div>
-      <div class="env">
         <label>
           <span><LockKeyhole :size="14"/>密钥环境变量{{ needsKey ? '' : ' · 回环 IP 可留空' }}</span>
           <input v-model.trim="t.keyEnv" aria-label="密钥环境变量" placeholder="GATEPINE_AI_PROVIDER" maxlength="128" spellcheck="false" :required="needsKey" autocomplete="off">
         </label>
+      </div>
+      <div class="env">
         <p>只填写变量名。请在网关进程环境中设置供应商密钥和对应来源。</p>
         <code v-if="origin && keyName(t.keyEnv)">{{ t.keyEnv }}_ORIGIN={{ origin }}</code>
       </div>
@@ -145,9 +163,11 @@ function save() {
           <label>优先级<input v-model.number="t.priority" type="number" min="0" max="1000" required></label>
           <label>权重<input v-model.number="t.weight" type="number" min="0" max="1000" required></label>
           <label>并发上限<input v-model.number="t.maxConcurrency" type="number" min="0" max="1024" required></label>
-          <label>每分钟请求上限<input v-model.number="t.rpm" type="number" min="0" max="1000000" required></label>
+          <label>每分钟请求上限<input aria-label="每分钟请求上限" v-model.number="t.rpm" type="number" min="0" max="1000000" required></label>
+          <label class="wide">每分钟 Token 上限<input v-model.number="t.tpm" aria-label="每分钟 Token 上限" type="number" min="0" max="1000000000" required></label>
         </div>
-        <p>同一路由下，别名相同的部署先选较小的优先级，同级按权重分流。权重 0 按 1 计算，并发 0 默认 32，每分钟请求数 0 表示不限。实际并发还受网关全局上限约束。</p>
+        <p>同一路由下，别名相同的部署先选较小的优先级，同级按权重分流。权重 0 按 1 计算，并发 0 默认 32，分钟额度 0 表示不限。实际并发还受网关全局上限约束。</p>
+        <p>Token 软限按当前 60 秒窗口内的实际用量回报计算。已在途、跨窗口或未回报用量的请求可能导致超额。</p>
       </details>
     </div>
     <footer class="ai-footer">
@@ -170,6 +190,8 @@ summary::-webkit-details-marker { display:none }
 summary svg:last-child { margin-left:auto }
 details[open] summary svg:last-child { transform:rotate(90deg) }
 details .pair { margin:12px 0 }
+.wide { grid-column:1/-1 }
+details p+p { margin-top:6px }
 .env { background:#f6f9ff;border:1px solid #e2ebfb;border-radius:10px;padding:12px 14px;gap:6px }
 .env code,.endpoint code { color:var(--blue);font-size:12px;overflow-wrap:anywhere }
 p,small { color:var(--muted);font-size:12px;line-height:1.65;overflow-wrap:anywhere }

@@ -5,10 +5,11 @@ import {
   Coins, Info, Pencil, Plus, Route, Search, Trash2, X,
 } from 'lucide-vue-next'
 import type { AiTarget, Config, Context, GatewayMetrics } from '../types'
+import DispatchMap from '../components/ai/DispatchMap.vue'
 import Welcome from '../components/ai/Welcome.vue'
 import DeploymentForm from '../components/ai/DeploymentForm.vue'
 import DeploymentDetail from '../components/ai/DeploymentDetail.vue'
-import { aliasCount, protocols, removeDeployment, sameBackend, summarize } from '../components/ai/targets'
+import { aliasCount, protocols, removeDeployment, sameBackend, summarize, taskLabel, taskLabels, tasks, type Task } from '../components/ai/targets'
 
 const props = defineProps<{ctx:Context;metrics:GatewayMetrics|null;published?:Config}>()
 const config = computed(() => props.ctx.config)
@@ -21,12 +22,12 @@ const emptyRoute = computed(() => {
   return routes.value.find(r => !bound.has(r.id))
 })
 const counters = computed(() => props.metrics?.ai?.targets ?? [])
+const publishedTargets = computed(() => new Map(props.published?.aiTargets?.map(t => [t.id,t])))
 const stats = computed(() => {
   const live = new Map(counters.value.map(c => [c.id,c]))
   if (props.published && props.ctx.dirty) {
-    const published = new Map(props.published.aiTargets?.map(t => [t.id,t]))
     for (const target of targets.value) {
-      if (!sameBackend(target,published.get(target.id))) live.delete(target.id)
+      if (!sameBackend(target,publishedTargets.value.get(target.id))) live.delete(target.id)
     }
   }
   return live
@@ -45,20 +46,22 @@ const summary = computed(() => {
 
 const search = ref('')
 const routeFilter = ref('')
+const taskFilter = ref<Task | ''>('')
 const page = ref(1)
 const size = 15
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
   return targets.value.filter(t => (!routeFilter.value || t.routeId === routeFilter.value) &&
-    (!q || [t.alias,t.id,t.model,t.routeId,t.serviceId,protocols[t.provider]].some(x => x.toLowerCase().includes(q))))
+    (!taskFilter.value || tasks(t).includes(taskFilter.value)) &&
+    (!q || [t.alias,t.id,t.model,t.routeId,t.serviceId,protocols[t.provider],taskLabel(t)].some(x => x.toLowerCase().includes(q))))
 })
 const pages = computed(() => Math.max(1,Math.ceil(filtered.value.length/size)))
 const rows = computed(() => filtered.value.slice((page.value-1)*size,page.value*size)
   .map(t => ({t,m:stats.value.get(t.id)})))
-watch([search,routeFilter],() => page.value = 1)
+watch([search,routeFilter,taskFilter],() => page.value = 1)
 watch(pages,n => page.value = Math.min(n,page.value))
 watch(routes,list => { if (!list.some(r => r.id === routeFilter.value)) routeFilter.value = '' })
-function reset() { search.value = routeFilter.value = ''; page.value = 1 }
+function reset() { search.value = routeFilter.value = taskFilter.value = ''; page.value = 1 }
 
 const dialog = ref<HTMLDialogElement>()
 const selected = ref<AiTarget>()
@@ -107,10 +110,15 @@ function save(next:Config) {
         <span v-if="emptyRoute">路由 {{ emptyRoute.id }} 还没有部署。请添加部署，或在发布前移除空路由。</span>
         <span v-else>列表显示当前草案。请求、在途和用量来自已发布的部署。</span>
       </div>
+      <DispatchMap :targets="targets" :stats="stats" :published="publishedTargets" @inspect="open('detail',$event)"/>
       <section class="ai-list panel">
         <div class="ai-tools">
           <h2>模型部署</h2><span class="spacer"/>
           <label><Search :size="16"/><input v-model="search" type="search" placeholder="搜索别名、模型或服务" aria-label="搜索部署"></label>
+          <select v-model="taskFilter" aria-label="筛选部署任务">
+            <option value="">全部任务</option>
+            <option v-for="(label,k) in taskLabels" :key="k" :value="k">{{ label }}</option>
+          </select>
           <select v-model="routeFilter" aria-label="筛选 AI 路由">
             <option value="">全部路由</option>
             <option v-for="r in routes" :key="r.id" :value="r.id">{{ r.id }}</option>
@@ -122,7 +130,7 @@ function save(next:Config) {
           <thead>
             <tr>
               <th scope="col">模型别名 / 部署</th><th scope="col">协议 / 路由</th>
-              <th scope="col">上游模型 / 服务</th><th scope="col">流量分配</th>
+              <th scope="col">上游模型 / 服务</th><th scope="col">任务 / 分配</th>
               <th scope="col">上游请求</th><th scope="col">操作</th>
             </tr>
           </thead>
@@ -137,10 +145,12 @@ function save(next:Config) {
                 <small :title="t.routeId">{{ t.routeId }}</small>
               </td>
               <td data-label="上游"><span :title="t.model">{{ t.model }}</span><small :title="t.serviceId">{{ t.serviceId }}</small></td>
-              <td data-label="分配"><span>优先级 {{ t.priority }}</span><small>权重 {{ t.weight || 1 }}</small></td>
+              <td data-label="任务"><span :title="taskLabel(t)">{{ taskLabel(t) }}</span>
+                <small :title="'优先级 ' + t.priority + ' · 权重 ' + (t.weight || 1)">P{{ t.priority }} · 权重 {{ t.weight || 1 }}</small></td>
               <td data-label="请求">
                 <span :title="format(m?.requests)">{{ format(m?.requests) }}</span>
                 <small v-if="m?.cooldownSeconds" class="cooldown">冷却 {{ m.cooldownSeconds }} 秒</small>
+                <small v-else-if="m?.quotaLimited" class="cooldown">额度受限 {{ format(m.quotaLimited) }}</small>
                 <small v-else-if="m" :class="{errors:m.errors}">错误 {{ format(m.errors) }}</small>
                 <small v-else>暂无指标</small>
               </td>
@@ -172,9 +182,9 @@ function save(next:Config) {
       </header>
       <DeploymentForm v-if="allowed && (mode==='create' || mode==='edit')" :config="config"
         :initial="mode==='edit' ? selected : undefined" :route-id="selected?.routeId || emptyRoute?.id || routeFilter"
-        :alias="selected?.alias" @save="save" @cancel="close"/>
+        :alias="selected?.alias" :initial-task="selected?.task" @save="save" @cancel="close"/>
       <template v-if="mode==='detail' && selected">
-        <DeploymentDetail :target="selected" :config="config" :stats="stats.get(selected.id)"/>
+        <DeploymentDetail :target="selected" :config="config" :stats="stats.get(selected.id)" :published="publishedTargets.get(selected.id)"/>
         <footer class="ai-footer">
           <button class="btn" @click="close">关闭</button>
           <button v-if="allowed" class="btn" @click="open('create',selected)">添加同名部署</button>

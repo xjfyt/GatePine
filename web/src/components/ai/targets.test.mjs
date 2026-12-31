@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   aliasCount, deploymentIssue, isLocal, keyName, providerOrigin, removeDeployment, routeOrigin,
-  sameBackend, saveDeployment, serviceIssue, summarize,
+  sameBackend, saveDeployment, serviceIssue, summarize, scheduledAliases, schedule, quotaRows, quotaStatus, sameLimits, tasks, taskLabel,
 } from './targets.ts'
 import { presets, serviceFromPreset } from './presets.ts'
 
@@ -103,4 +103,67 @@ test('runtime metrics aggregate only reported usage and keep attempts separate f
   const m = {requests:4,errors:1,active:1,limited:1,usageSamples:2,inputTokens:120,outputTokens:45}
   assert.deepEqual(summarize([m,m]),{requests:8,errors:2,active:2,limited:2,usageSamples:4,tokens:330})
   assert.equal(summarize([]).usageSamples,0)
+})
+
+test('legacy tasks remain compatible, Responses is opt-in per deployment', () => {
+  assert.deepEqual(tasks(target),['chat','embeddings'])
+  assert.deepEqual(tasks({...target,task:''}),['chat','embeddings'])
+  assert.deepEqual(tasks({...target,task:'responses'}),['responses'])
+  assert.equal(taskLabel({...target,task:'chat'}),'对话')
+  for (const task of ['responses','embeddings','chat','']) {
+    assert.equal(deploymentIssue({...target,task},config),'')
+  }
+  for (const provider of ['gemini','anthropic']) {
+    const t = {...target,provider,model:'demo'}
+    assert.deepEqual(tasks(t),['chat'])
+    assert.equal(deploymentIssue({...t,task:'chat'},config),'')
+    for (const task of ['embeddings','responses','invalid']) assert.ok(deploymentIssue({...t,task},config))
+  }
+})
+
+test('TPM config accepts only integral limits, edits preserve the same counters', () => {
+  for (const tpm of [0,1,1e9]) assert.equal(deploymentIssue({...target,tpm},config),'')
+  for (const tpm of ['',-1,1e9+1,3.14,null,Infinity]) assert.ok(deploymentIssue({...target,tpm},config))
+  const original = saveDeployment(config,target)
+  assert.deepEqual(saveDeployment(original,{...target,tpm:0,task:''}),original)
+  assert.ok(sameBackend(target,{...target,tpm:6,task:'responses'}))
+  assert.ok(sameLimits(target,{...target,maxConcurrency:32,tpm:0}))
+  for (const patch of [{maxConcurrency:1},{rpm:1},{tpm:1}]) assert.ok(!sameLimits(target,{...target,...patch}))
+})
+
+test('dispatch planning isolates route, alias, priority and task without reordering the config', () => {
+  const rows = [
+    {...target,id:'fallback',priority:10,task:'chat'},
+    {...target,id:'embedding',task:'embeddings'},
+    {...target,id:'specialist',task:'chat',weight:3},
+    {...target,id:'legacy',weight:0},
+    {...target,id:'state',task:'responses'},
+    {...target,id:'other',routeId:'elsewhere'},
+    {...target,id:'another',alias:'alternate'},
+  ]
+  const groups = scheduledAliases(rows)
+  assert.equal(groups.length,3)
+  assert.equal(groups[0].members.length,5)
+  const planned = kind => schedule(groups[0].members,kind)
+    .map(tier => [tier.priority,...tier.entries.map(e => [e.target.id,e.share])])
+  assert.deepEqual(planned('chat'),[[0,['specialist',75],['legacy',25]],[10,['fallback',100]]])
+  assert.deepEqual(planned('embeddings'),[[0,['embedding',50],['legacy',50]]])
+  assert.deepEqual(planned('responses'),[[0,['state',100]]])
+  assert.equal(groups[0].members[0].id,'fallback')
+  assert.equal(rows[3].weight,0)
+})
+
+test('quota display distinguishes unknown, expired, unbounded and oversubscribed windows', () => {
+  const row = {...target,rpm:10,tpm:100}
+  const stats = {windowRequests:1,windowTokens:130,active:0,cooldownSeconds:0}
+  assert.equal(quotaStatus(row),'等待指标')
+  assert.equal(quotaStatus(row,{active:1}),'缺少窗口指标')
+  assert.equal(quotaStatus(row,stats),'分钟 Token 已满')
+  assert.equal(quotaStatus(row,{...stats,windowRequests:10}),'分钟请求 已满')
+  assert.equal(quotaStatus(row,{...stats,cooldownSeconds:30}),'冷却 30 秒')
+  assert.equal(quotaStatus(row,{...stats,active:32}),'并发 已满')
+  assert.equal(quotaStatus(row,{...stats,windowTokens:0,windowRequests:0}),'')
+  assert.equal(quotaStatus(target,stats),'')
+  assert.equal(quotaRows(target,stats)[2].percent,undefined)
+  assert.deepEqual(quotaRows(row,stats).map(x => x.percent),[0,10,130])
 })

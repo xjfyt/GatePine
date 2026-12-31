@@ -10,7 +10,7 @@ defineEmits<{navigate:[page:string];create:[]}>()
   <div class="intro panel">
     <div class="intro-copy">
       <h2>用一个入口连接多个模型</h2>
-      <p>应用通过 OpenAI 兼容接口调用模型别名。网关选择上游、转换协议，按部署统计请求与令牌用量。</p>
+      <p>应用通过 OpenAI 兼容接口调用模型别名。按任务分配对话、向量和无状态 Responses 请求，为每个部署设置并发与分钟额度。</p>
       <button v-if="!allowed" class="btn" @click="$emit('navigate','routes')">查看路由 <ArrowRight :size="15"/></button>
       <button v-else-if="!listener" class="btn primary" @click="$emit('navigate','listeners')">配置监听器 <ArrowRight :size="15"/></button>
       <button v-else-if="!routes" class="btn primary" @click="$emit('navigate','routes')">配置 AI 路由 <ArrowRight :size="15"/></button>
@@ -41,7 +41,7 @@ defineEmits<{navigate:[page:string];create:[]}>()
     </div>
     <div class="step">
       <i><ShieldCheck :size="19"/></i>
-      <div><h3>绑定模型并发布</h3><p>选择已有服务，或使用 {{ presets.length }} 个供应商预设。请在网关环境中设置密钥。</p></div>
+      <div><h3>绑定模型并发布</h3><p>选择已有服务，或使用 {{ presets.length }} 个供应商预设。按模型能力选择任务类型，再设置供应商密钥。</p></div>
       <button @click="$emit('navigate','services')">上游服务<ChevronRight :size="14"/></button>
     </div>
   </div>

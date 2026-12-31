@@ -22,6 +22,12 @@ export const presets:Preset[] = [
     docs:'https://docs.bigmodel.cn/cn/guide/start/quick-start'},
   {id:'kimi',name:'Kimi · 中国',provider:'openai',host:'api.moonshot.cn',basePath:'/v1',example:'kimi-k3.2-flash',
     docs:'https://platform.kimi.com/docs/api/chat'},
+  {id:'siliconflow',name:'硅基流动 · 中国',provider:'openai',host:'api.siliconflow.cn',basePath:'/v1',
+    docs:'https://docs.siliconflow.cn/docs/api/chat-completions-post'},
+  {id:'qianfan',name:'百度千帆',provider:'openai',host:'qianfan.baidubce.com',basePath:'/v2',
+    docs:'https://cloud.baidu.com/doc/qianfan-api/s/wmwbl48n4'},
+  {id:'minimax',name:'MiniMax · 国际站',provider:'openai',host:'api.minimax.io',basePath:'/v1',
+    docs:'https://platform.minimax.io/docs/api-reference/text-openai-api'},
   {id:'openai',name:'OpenAI',provider:'openai',host:'api.openai.com',basePath:'/v1',
     docs:'https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/'},
   {id:'anthropic',name:'Anthropic',provider:'anthropic',host:'api.anthropic.com',basePath:'/v1',
@@ -32,6 +38,12 @@ export const presets:Preset[] = [
     docs:'https://docs.mistral.ai/api/endpoint/chat'},
   {id:'groq',name:'Groq',provider:'openai',host:'api.groq.com',basePath:'/openai/v1',
     docs:'https://console.groq.com/docs/openai'},
+  {id:'openrouter',name:'OpenRouter',provider:'openai',host:'openrouter.ai',basePath:'/api/v1',
+    docs:'https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion'},
+  {id:'together',name:'Together AI',provider:'openai',host:'api.together.ai',basePath:'/v1',
+    docs:'https://docs.together.ai/docs/administration/api-keys'},
+  {id:'fireworks',name:'Fireworks AI',provider:'openai',host:'api.fireworks.ai',basePath:'/inference/v1',
+    docs:'https://docs.fireworks.ai/getting-started/quickstart'},
 ]
 
 export function serviceFromPreset(preset:Preset, id:string, workspace:string):Service | undefined {
