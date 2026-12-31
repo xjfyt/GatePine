@@ -27,7 +27,7 @@ const up=createServer((req,res)=>res.end('received '+req.url))
 let app, browser, page
 const problems=[]
 const capture=async name=>{
-  if (!screenshots) return
+  if (!screenshots || await page.locator('textarea[aria-label=访问密钥]').count()) return
   await mkdir(screenshots,{recursive:true})
   await page.screenshot({path:join(screenshots,name+'.png'),animations:'disabled'})
 }
@@ -55,7 +55,7 @@ try {
  const navigate=id=>page.locator('nav a[href="#'+id+'"]').click()
  await page.goto(origin)
  await page.locator('input[name=username]').waitFor()
- await capture('login')
+ await capture('setup')
  await page.locator('input[name=username]').fill('operator')
  await page.locator('input[name=password]').fill(randomBytes(24).toString('hex'))
  await page.locator('form button[type=submit]').click()
@@ -85,23 +85,66 @@ try {
  for(let i=0;i<10;i++) await (await fetch(data+'/api/liveness')).text()
  await page.reload()
  await page.locator('nav').waitFor()
- for(const id of ['sites','services','routes','listeners','policies','certificates','users','audit','releases','logs','overview']){
+ for(const id of ['sites','services','routes','listeners','policies','certificates','users','keys','audit','releases','logs','overview']){
    await navigate(id)
    await page.waitForLoadState('networkidle')
    assert.ok(await page.locator('h1').count(),id)
    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),id+' overflow')
    await capture(id)
+   if(id==='users'){
+     await btn('角色权限').click()
+     await capture('roles')
+   }
+   if(id==='keys'){
+     await btn('新建密钥').first().click()
+     const dialog=page.locator('dialog[open]')
+     await dialog.getByLabel('密钥名称').fill('local-monitor')
+     assert.equal(await dialog.getByLabel('用途').inputValue(),'mcp')
+     assert.equal(await dialog.getByLabel('有效天数').inputValue(),'30')
+     assert.equal(await dialog.locator('input[type=checkbox]:checked').count(),1)
+     await capture('new-key')
+     // No screenshot, trace or assertions containing a secret while it is in the dialog.
+     const reveal=async()=>{
+       const key=await dialog.locator('textarea[aria-label=访问密钥]').inputValue()
+       assert.ok(key.startsWith('gp_t_'))
+       await dialog.locator('footer button').click()
+       await dialog.waitFor({state:'hidden'})
+       return key
+     }
+     const probe=async key=>(await fetch(origin+'/admin/v1/metrics',{headers:{Authorization:'Bearer '+key}})).status
+     await btn('创建密钥').click()
+     const initial=await reveal()
+     assert.equal(await probe(initial),200)
+     await page.reload()
+     await page.getByText('local-monitor',{exact:true}).first().waitFor()
+     await page.waitForLoadState('networkidle')
+     await capture('keys-active')
+     await btn('轮换').first().click()
+     await btn('确认轮换').click()
+     const renewed=await reveal()
+     assert.equal(await probe(initial),401)
+     assert.equal(await probe(renewed),200)
+     await btn('撤销').first().click()
+     await btn('确认撤销').click()
+     await dialog.waitFor({state:'hidden'})
+     assert.equal(await probe(renewed),401)
+   }
  }
  await page.setViewportSize({width:390,height:844})
  await capture('mobile')
- for(const id of ['sites','routes','users','overview']){
+ for(const id of ['sites','routes','users','keys','overview']){
    await btn('打开导航').click()
    await navigate(id)
    await page.waitForLoadState('networkidle')
    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),id+' mobile overflow')
  }
+ await page.setViewportSize({width:1440,height:940})
+ await page.evaluate(()=>sessionStorage.clear())
+ await page.reload()
+ await page.getByText('登录控制台',{exact:true}).waitFor()
+ await capture('login')
  assert.deepEqual(problems,[])
- console.log('PASS  embedded console, setup, site wizard, preview, publish, HTTP, all sections, mobile layout')
+ console.log('PASS  embedded console, setup, site wizard, preview, publish, HTTP, permissions, key creation/rotation/revocation, all sections, mobile layout')
 } catch(err) {
  if(page)await capture('failure')
  console.error(problems)
