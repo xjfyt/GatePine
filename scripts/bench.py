@@ -21,11 +21,112 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from smoke import Admin, LOCAL, TIMEOUT, check, random_password, running_server
+if __package__:
+    from .smoke import Admin, LOCAL, TIMEOUT, check, random_password, running_server
+else:
+    from smoke import Admin, LOCAL, TIMEOUT, check, random_password, running_server
 
 SITES = 100
 PATHS = 10
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULTS = dict(duration=10, cycles=1, baseline_idle=1, drain=0, idle=1, sample_every=1)
+HOUR = dict(duration=2700, baseline_idle=600, drain=300, idle=600, sample_every=10)
+PROFILES = {
+    "quick": dict(duration=2, cycles=9, baseline_idle=1, drain=.25, idle=.75, sample_every=.25),
+    "24h": dict(**HOUR, cycles=24),
+    "72h": dict(**HOUR, cycles=72),
+}
+
+
+class Monitor:
+    """No locks or exceptions inside signal handlers, including during child creation."""
+
+    def __init__(self, args):
+        self.args = args
+        self.signal = 0
+        self.started = self.last = time.monotonic()
+        self.wall = time.time()
+        self.samples = 0
+        self.cycle = 0
+        self.peak = self.max_gap = 0
+
+    def interrupt(self, sig, _):
+        self.signal = sig
+
+    def check(self):
+        if self.signal:
+            raise InterruptedError(signal.Signals(self.signal).name)
+
+    def wait(self, deadline, stop=None):
+        while True:
+            self.check()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            if stop is None:
+                time.sleep(min(left, 1))
+            elif stop.wait(min(left, 1)):
+                return
+
+    def sample(self, proc, phase):
+        self.check()
+        check(proc.poll() is None, f"gateway exited during {phase}")
+        rss = memory(proc.pid)
+        now, wall = time.monotonic(), time.time()
+        if self.samples:
+            # Some hosts suspend the monotonic clock while asleep.
+            self.max_gap = max(self.max_gap, now - self.last, wall - self.wall)
+        self.last, self.wall = now, wall
+        self.samples += 1
+        self.peak = max(self.peak, rss)
+        if self.args.profile:
+            print(json.dumps({"cycle": self.cycle, "phase": phase,
+                              "elapsedSeconds": round(now - self.started, 3), "rssMiB": rss}),
+                  file=sys.stderr, flush=True)
+            check(rss <= self.args.stop_rss_mib, f"sampled RSS {rss} MiB exceeds stop threshold")
+        return rss
+
+    def summary(self):
+        return {"samples": self.samples, "peakSampledRssMiB": self.peak,
+                "longestGapSeconds": round(self.max_gap, 3),
+                "elapsedSeconds": round(time.monotonic() - self.started, 3)}
+
+
+def assess(args, cycles, monitor):
+    """Compare disjoint post-warmup windows. Never promote a rehearsal to a long soak."""
+    long_run = args.profile in ("24h", "72h")
+    complete = len(cycles) == args.cycles
+    result = {"status": "incomplete", "flags": []}
+    if len(cycles) < 9:
+        return result
+    start = statistics.median(c["idleRssMiB"] for c in cycles[3:6])
+    end = statistics.median(c["idleRssMiB"] for c in cycles[-3:])
+    growth = round(end - start, 3)
+    result.update(firstWindowMiB=start, lastWindowMiB=end, growthMiB=growth)
+    flags = result["flags"]
+    if growth > args.max_growth_mib:
+        flags.append("idle_growth")
+    if any(c["idleRssMiB"] > args.max_idle_mib for c in cycles[3:]):
+        flags.append("idle_limit")
+    if any(args.publish_every and not c["hotPublishes"] for c in cycles):
+        flags.append("missing_publish")
+    if long_run:
+        # Median pairwise slope resists isolated outliers. At most 69 points.
+        points = cycles[3:]
+        slopes = [(b["idleRssMiB"] - a["idleRssMiB"]) * 3600 /
+                  (b["elapsedSeconds"] - a["elapsedSeconds"])
+                  for i, a in enumerate(points) for b in points[i + 1:]]
+        result["medianSlopeMiBPerHour"] = round(statistics.median(slopes), 4)
+        if monitor.max_gap > 60:
+            flags.append("sampling_gap")
+        if any(c["successPerSecond"] < .8 * args.rate for c in cycles):
+            flags.append("low_traffic")
+        expected = (math.ceil(args.duration / args.publish_every) - 1) if args.publish_every else 0
+        if any(c["hotPublishes"] < .9 * expected for c in cycles):
+            flags.append("low_publish_count")
+    if complete:
+        result["status"] = "review" if flags else ("within_limits" if long_run else "rehearsal")
+    return result
 
 
 class EchoServer(socketserver.ThreadingTCPServer):
@@ -81,18 +182,20 @@ def memory(pid):
 
 
 @contextlib.contextmanager
-def gateway(binary, folder):
+def gateway(binary, folder, monitor):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GATEPINE_")}
     env["RUST_LOG"] = "error"
     with socket.socket() as reserve:
         reserve.bind((LOCAL, 0))
         port = reserve.getsockname()[1]
     command = [str(binary), "--data-dir", folder, "--admin", f"{LOCAL}:{port}"]
-    proc = subprocess.Popen(command, cwd=folder, env=env, stdout=sys.stderr)
+    # Ctrl+C is handled by the runner, which drains workers before it stops the gateway.
+    proc = subprocess.Popen(command, cwd=folder, env=env, stdout=sys.stderr, start_new_session=True)
     try:
         guest = Admin(port)
         deadline = time.monotonic() + 20
         while True:
+            monitor.check()
             check(proc.poll() is None, "gateway exited during startup")
             try:
                 status = guest.call("/status")
@@ -104,7 +207,8 @@ def gateway(binary, folder):
         check(not status["initialized"], "expected a fresh gateway")
         admin = guest.session("benchmark", random_password(), "admin", bootstrap=True)
         # Ordinary browser sessions expire during a multi-day soak.
-        key = admin.call("/tokens", {"name": "local-bench", "role": "operator"})["token"]
+        key = admin.call("/tokens", {"name": "local-bench", "role": "operator",
+                                     "scopes": ["metrics:read", "config:read", "config:write"]})["token"]
         yield proc, Admin(port, key), status["version"]
     finally:
         if proc.poll() is None:
@@ -155,9 +259,11 @@ class Workload:
         check(body in (f"{p}:{tail}".encode("ascii") for p in choices),
               f"incorrect backend, path or query for site {site} /api{slot}")
 
-    def verify(self, ids):
+    def verify(self, ids, monitor=None):
         with contextlib.closing(http.client.HTTPConnection(LOCAL, self.port, timeout=TIMEOUT)) as conn:
             for n in ids:
+                if monitor is not None:
+                    monitor.check()
                 self.request(conn, n)
 
 
@@ -171,11 +277,14 @@ def percentile(hist, q):
     raise ValueError("no measured requests")
 
 
-def worker(work, index, ready, stop):
+def worker(work, index, ready, stop, args):
     hist = collections.Counter()
     n = index
+    period = args.concurrency / args.rate if args.rate else 0
     with contextlib.closing(http.client.HTTPConnection(LOCAL, work.port, timeout=TIMEOUT)) as conn:
         ready.wait()
+        if period:
+            stop.wait(index / args.rate)
         while not stop.is_set():
             start = time.perf_counter_ns()
             try:
@@ -187,24 +296,28 @@ def worker(work, index, ready, stop):
             # Keep sample storage independent of the number of completed requests.
             step = 10 if ns < 100_000_000 else 1_000
             hist[math.ceil(ns / (step * 1000)) * step] += 1
-            n += 1
+            n += args.concurrency if period else 1
+            # Pace by actual starts. Falling behind never queues catch-up bursts.
+            if period:
+                stop.wait(max(0, period - ns / 1e9))
     return hist
 
 
-def load(work, proc, args):
+def load(work, proc, args, monitor):
     stop = threading.Event()
     ready = threading.Barrier(args.concurrency + 1, timeout=20)
     before = work.published
-    peak = memory(proc.pid)
+    peak = monitor.sample(proc, "load")
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        jobs = [pool.submit(worker, work, i, ready, stop) for i in range(args.concurrency)]
-        ready.wait()
-        start = time.monotonic()
-        end = start + args.duration
-        publish_at = start + args.publish_every if args.publish_every else math.inf
-        sample_at = start + args.sample_every
         try:
+            jobs = [pool.submit(worker, work, i, ready, stop, args) for i in range(args.concurrency)]
+            ready.wait()
+            start = time.monotonic()
+            end = start + args.duration
+            publish_at = start + args.publish_every if args.publish_every else math.inf
+            sample_at = start + args.sample_every
             while not stop.is_set():
+                monitor.check()
                 now = time.monotonic()
                 if now >= end:
                     break
@@ -213,9 +326,12 @@ def load(work, proc, args):
                     work.publish()
                     publish_at = time.monotonic() + args.publish_every
                 if now >= sample_at:
-                    peak = max(peak, memory(proc.pid))
+                    peak = max(peak, monitor.sample(proc, "load"))
                     sample_at = time.monotonic() + args.sample_every
-                stop.wait(max(0, min(end, publish_at, sample_at) - time.monotonic()))
+                monitor.wait(min(end, publish_at, sample_at), stop)
+        except BaseException:
+            ready.abort()
+            raise
         finally:
             stop.set()
         histogram = collections.Counter()
@@ -229,66 +345,98 @@ def load(work, proc, args):
         "successPerSecond": round(count / elapsed, 2),
         "p50Ms": percentile(histogram, 0.50), "p95Ms": percentile(histogram, 0.95),
         "p99Ms": percentile(histogram, 0.99), "hotPublishes": work.published - before,
-        "peakSampledRssMiB": max(peak, memory(proc.pid)),
+        "peakSampledRssMiB": max(peak, monitor.sample(proc, "load")),
     }
 
 
-def idle(proc, seconds, interval):
+def idle(proc, seconds, interval, monitor, phase):
     deadline = time.monotonic() + seconds
-    samples = [memory(proc.pid)]
+    samples = [monitor.sample(proc, phase)]
     while time.monotonic() < deadline:
-        time.sleep(max(0, min(deadline - time.monotonic(), interval)))
-        check(proc.poll() is None, "gateway exited during idle")
-        samples.append(memory(proc.pid))
+        monitor.wait(min(deadline, time.monotonic() + interval))
+        samples.append(monitor.sample(proc, phase))
     return round(statistics.median(samples), 3)
 
 
-def run(args):
+def run(args, monitor, results):
     binary = args.binary.resolve(strict=True)
     with contextlib.ExitStack() as stack:
         folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="gatepine-bench-"))
         upstreams = [running_server(stack, EchoServer, Echo).server_address[1] for _ in range(2)]
         with socket.socket() as reserved:
             reserved.bind((LOCAL, 0))
-            proc, admin, version = stack.enter_context(gateway(binary, folder))
+            proc, admin, version = stack.enter_context(gateway(binary, folder, monitor))
             work = Workload(admin, reserved.getsockname()[1], upstreams)
+        monitor.check()
         work.publish()
-        work.verify(range(SITES * PATHS))
-        baseline = idle(proc, args.baseline_idle, args.sample_every)
-        results = []
+        work.verify(range(SITES * PATHS), monitor)
+        baseline = idle(proc, args.baseline_idle, args.sample_every, monitor, "baseline")
         for n in range(1, args.cycles + 1):
-            cycle = load(work, proc, args)
-            time.sleep(args.drain)
-            cycle["idleRssMiB"] = idle(proc, args.idle, args.sample_every)
+            monitor.cycle = n
+            cycle = load(work, proc, args, monitor)
+            if args.drain:
+                idle(proc, args.drain, args.sample_every, monitor, "drain")
+            cycle["idleRssMiB"] = idle(proc, args.idle, args.sample_every, monitor, "idle")
             cycle["cycle"] = n
+            cycle["elapsedSeconds"] = monitor.summary()["elapsedSeconds"]
             results.append(cycle)
             print(json.dumps(cycle), file=sys.stderr, flush=True)
         check(admin.call("/config")["revision"] == work.revision, "revision drift")
         metrics = admin.call("/metrics")
         check(metrics["errors"] == 0, "gateway recorded errors")
+        expected = SITES * PATHS + 2 * work.revision + sum(c["requests"] for c in results)
+        check(metrics["requests"] == expected, "gateway request count mismatch")
         return {
             "ok": True, "version": version, "platform": platform.system(),
             "arch": platform.machine(), "python": platform.python_version(),
             "sites": SITES, "routes": SITES * PATHS, "services": SITES,
-            "parameters": {k: v for k, v in vars(args).items() if k != "binary"},
-            "baselineRssMiB": baseline, "cycles": results, "revision": work.revision,
+            "baselineRssMiB": baseline, "revision": work.revision,
             "rssDeltaMiB": round(results[-1]["idleRssMiB"] - baseline, 3),
             "gatewayRequests": metrics["requests"], "gatewayErrors": metrics["errors"],
         }
 
 
-def cli():
+def parse(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary", type=Path, default=ROOT / "target/release/gatepine")
-    p.add_argument("--duration", "--seconds", type=float, default=10, help="seconds per load cycle")
-    p.add_argument("--cycles", type=int, default=1)
-    p.add_argument("--concurrency", type=int, default=8)
-    p.add_argument("--publish-every", type=float, default=2, help="seconds between swaps, 0 disables")
-    p.add_argument("--sample-every", type=float, default=1, help="RSS sampling interval in seconds")
-    p.add_argument("--baseline-idle", type=float, default=1, help="idle after initial route check")
-    p.add_argument("--drain", type=float, default=0, help="wait after closing test clients")
-    p.add_argument("--idle", type=float, default=1, help="idle window after drain, in seconds")
-    args = p.parse_args()
+    p.add_argument("--duration", "--seconds", type=float, help="seconds per load cycle")
+    p.add_argument("--cycles", type=int)
+    p.add_argument("--concurrency", type=int, help="workers (default 8, profiles 2)")
+    p.add_argument("--rate", type=int, help="aggregate load RPS ceiling (default unlimited, profiles 100)")
+    p.add_argument("--publish-every", type=float, help="seconds between swaps, 0 disables")
+    p.add_argument("--sample-every", type=float, help="RSS sampling interval in seconds")
+    p.add_argument("--baseline-idle", type=float, help="idle after initial route check")
+    p.add_argument("--drain", type=float, help="wait after closing test clients")
+    p.add_argument("--idle", type=float, help="idle window after drain, in seconds")
+    group = p.add_argument_group("soak profiles", "Fixed phase timings, RSS samples emitted to stderr.")
+    group.add_argument("--profile", choices=PROFILES, help="rehearsal (about 28 s) or multi-day run")
+    group.add_argument("--stop-rss-mib", type=float, help="stop at first sample above this (default 256)")
+    group.add_argument("--max-idle-mib", type=float, help="idle median limit after warmup (default 64)")
+    group.add_argument("--max-growth-mib", type=float, help="idle window growth limit (default 8)")
+    args = p.parse_args(argv)
+    for name, default in PROFILES.get(args.profile, DEFAULTS).items():
+        if getattr(args, name) is None:
+            setattr(args, name, default)
+        elif args.profile:
+            p.error(f"--{name.replace('_', '-')} cannot override fixed profile timings")
+    for name, default in (("stop_rss_mib", 256), ("max_idle_mib", 64), ("max_growth_mib", 8)):
+        if getattr(args, name) is None:
+            if args.profile:
+                setattr(args, name, default)
+        elif not args.profile or not 0 < getattr(args, name) <= 1_048_576:
+            p.error(f"--{name.replace('_', '-')} requires a profile and a positive MiB value <= 1048576")
+    if args.rate is None:
+        args.rate = 100 if args.profile else 0
+    if not (1 if args.profile else 0) <= args.rate <= 100_000:
+        p.error("rate must be 1..100000 (0 for unlimited outside soak profiles)")
+    if args.concurrency is None:
+        args.concurrency = 2 if args.profile else 8
+    if args.publish_every is None:
+        args.publish_every = 2 if not args.profile else (1 if args.profile == "quick" else 60)
+    if args.profile and args.publish_every >= args.duration:
+        p.error("--publish-every must be shorter than a load phase (0 disables)")
+    if args.profile in ("24h", "72h") and 0 < args.publish_every < 30:
+        p.error("multi-day profiles require at least 30 seconds between swaps (0 disables)")
     if not 1 <= args.concurrency <= 128 or not 1 <= args.cycles <= 1000:
         p.error("concurrency must be 1..128 and cycles must be 1..1000")
     for name in ("duration", "sample_every", "baseline_idle", "drain", "idle", "publish_every"):
@@ -297,13 +445,32 @@ def cli():
             p.error(f"invalid seconds for --{name.replace('_','-')}")
     if args.duration < 0.1 or args.sample_every < 0.1 or 0 < args.publish_every < 0.1:
         p.error("duration and nonzero intervals must be at least 0.1 seconds")
+    return args
+
+
+def cli():
+    args = parse()
+    monitor, results = Monitor(args), []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, monitor.interrupt)
     try:
-        result = run(args)
+        result = run(args, monitor, results)
+        monitor.check()
     except Exception as error:
-        print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False))
-        return 1
+        result = {"ok": False, "error": str(error)}
+    result["parameters"] = {k: v for k, v in vars(args).items() if k != "binary"}
+    result["cycles"] = results
+    result["sampling"] = monitor.summary()
+    if args.profile:
+        report = assess(args, results, monitor)
+        if not result["ok"]:
+            report["status"] = "incomplete"
+        result["assessment"] = report
+        result["ok"] &= report["status"] in ("within_limits", "rehearsal")
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    if monitor.signal:
+        return 128 + monitor.signal
+    return 0 if result["ok"] else 1
 
 
 if __name__ == "__main__":

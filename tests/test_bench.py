@@ -1,0 +1,155 @@
+"""Guard the soak runner's duration, pacing, RSS and interruption semantics."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from scripts import bench  # noqa: E402
+
+
+class Profiles(unittest.TestCase):
+    def test_custom_benchmark_stays_unpaced(self):
+        args = bench.parse([])
+        self.assertEqual((args.rate, args.duration, args.cycles, args.concurrency), (0, 10, 1, 8))
+        self.assertEqual(bench.parse(["--seconds", "1.25"]).duration, 1.25)
+
+    def test_multi_day_cycles(self):
+        for hours in (24, 72):
+            args = bench.parse(["--profile", f"{hours}h"])
+            self.assertEqual(args.cycles * (args.duration + args.drain + args.idle), hours * 3600)
+            self.assertEqual((args.sample_every, args.publish_every), (10, 60))
+            self.assertEqual((args.rate, args.concurrency), (100, 2))
+        self.assertEqual(bench.parse(["--profile", "quick", "--publish-every", "0"]).publish_every, 0)
+
+    def test_profiles_never_accept_ambiguous_timings_or_nonfinite_limits(self):
+        for argv in (
+            ["--profile", "24h", "--duration", "1"], ["--profile", "72h", "--cycles", "9"],
+            ["--profile", "quick", "--rate", "0"], ["--profile", "72h", "--stop-rss-mib", "inf"],
+            ["--profile", "quick", "--max-idle-mib", "nan"], ["--profile", "quick", "--publish-every", "3"],
+            ["--profile", "24h", "--publish-every", "0.2"],
+            ["--max-idle-mib", "128"], ["--rate", "-1"],
+        ):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                bench.parse(argv)
+
+    def test_monitor_stops_over_budget_and_reports_sample(self):
+        args = bench.parse(["--profile", "quick", "--stop-rss-mib", "100"])
+        monitor = bench.Monitor(args)
+        output = io.StringIO()
+        proc = Mock()
+        proc.poll.return_value = None
+        with patch.object(bench, "memory", return_value=101), contextlib.redirect_stderr(output):
+            with self.assertRaisesRegex(AssertionError, "stop threshold"):
+                monitor.sample(proc, "load")
+        self.assertEqual(json.loads(output.getvalue())["rssMiB"], 101)
+        self.assertEqual(monitor.summary()["peakSampledRssMiB"], 101)
+        monitor.interrupt(signal.SIGINT, None)
+        with self.assertRaises(InterruptedError):
+            monitor.wait(0)
+
+
+class Assessment(unittest.TestCase):
+    def setUp(self):
+        self.args = bench.parse(["--profile", "24h"])
+        self.monitor = bench.Monitor(self.args)
+        self.rows = [{"idleRssMiB": 20, "elapsedSeconds": 3600 * (i + 1),
+                      "hotPublishes": 44, "successPerSecond": 95} for i in range(24)]
+
+    def test_rehearsals_and_partial_runs_are_not_evidence_of_stability(self):
+        for n in (0, 8, 9, 23):
+            self.assertEqual(bench.assess(self.args, self.rows[:n], self.monitor)["status"], "incomplete")
+        quick = bench.parse(["--profile", "quick"])
+        result = bench.assess(quick, self.rows[:9], self.monitor)
+        self.assertEqual(result["status"], "rehearsal")
+        self.assertNotIn("medianSlopeMiBPerHour", result)
+
+    def test_slope_ignores_outliers_and_warmup(self):
+        for row in self.rows[:3]:
+            row["idleRssMiB"] = 100
+        self.rows[4]["idleRssMiB"] = 55
+        self.rows[-2]["idleRssMiB"] = 57
+        result = bench.assess(self.args, self.rows, self.monitor)
+        self.assertEqual(result["status"], "within_limits")
+        self.assertEqual((result["growthMiB"], result["medianSlopeMiBPerHour"]), (0, 0))
+
+    def test_sustained_growth_and_limits(self):
+        for i, row in enumerate(self.rows):
+            row["idleRssMiB"] += i * 2
+        result = bench.assess(self.args, self.rows, self.monitor)
+        self.assertEqual(result["status"], "review")
+        self.assertEqual((result["growthMiB"], result["medianSlopeMiBPerHour"]), (36, 2))
+        self.assertCountEqual(result["flags"], ["idle_growth", "idle_limit"])
+
+    def test_require_representative_traffic_and_sampling(self):
+        self.rows[0].update(hotPublishes=1, successPerSecond=4)
+        self.monitor.max_gap = 61
+        result = bench.assess(self.args, self.rows, self.monitor)
+        self.assertEqual(result["status"], "review")
+        self.assertCountEqual(result["flags"], ["sampling_gap", "low_traffic", "low_publish_count"])
+
+    def test_control_group_does_not_require_publishes(self):
+        for row in self.rows:
+            row["hotPublishes"] = 0
+        self.args.publish_every = 0
+        self.assertEqual(bench.assess(self.args, self.rows, self.monitor)["status"], "within_limits")
+
+
+@unittest.skipUnless(os.environ.get("GATEPINE_TEST_BINARY"), "requires an isolated local test binary")
+class LocalRun(unittest.TestCase):
+    def test_short_run_checks_request_and_revision_totals(self):
+        binary = Path(os.environ["GATEPINE_TEST_BINARY"]).resolve()
+        cmd = [sys.executable, "-B", str(ROOT / "scripts/bench.py"), "--binary", str(binary),
+               "--baseline-idle", "0", "--duration", "1.0", "--concurrency", "2", "--rate", "100",
+               "--publish-every", "0.25", "--idle", "0.1"]
+        report = subprocess.run(cmd, capture_output=True, timeout=45, text=True)
+        self.assertEqual(report.returncode, 0, report.stdout)
+        result = json.loads(report.stdout)
+        self.assertTrue(result["ok"])
+        first = result["cycles"][0]
+        self.assertGreater(first["hotPublishes"], 0)
+        self.assertEqual(result["revision"], first["hotPublishes"] + 1)
+        self.assertEqual(result["gatewayErrors"], 0)
+        self.assertEqual(result["gatewayRequests"], 1000 + first["requests"] + 2 * result["revision"])
+
+    def test_termination_during_load_reclaims_temporary_instance(self):
+        with tempfile.TemporaryDirectory(prefix="gatepine-check-cleanup-") as tmp:
+            binary = Path(os.environ["GATEPINE_TEST_BINARY"]).resolve()
+            cmd = [sys.executable, "-B", str(ROOT / "scripts/bench.py"), "--profile", "quick",
+                   "--binary", str(binary)]
+            with subprocess.Popen(cmd, env=dict(os.environ, TMPDIR=tmp), stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    samples = 0
+                    while select.select([proc.stderr], [], [], 30)[0]:
+                        line = proc.stderr.readline()
+                        self.assertTrue(line, "soak process exited before load")
+                        if json.loads(line).get("phase") == "load":
+                            samples += 1
+                            if samples >= 2:
+                                break
+                    else:
+                        self.fail("did not observe a load sample")
+                    self.assertTrue(list(Path(tmp).glob("gatepine-bench-*")))
+                finally:
+                    proc.terminate()
+                    out, _ = proc.communicate(timeout=40)
+            self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+            result = json.loads(out)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["assessment"]["status"], "incomplete")
+            self.assertEqual(result["error"], "SIGTERM")
+            self.assertFalse(list(Path(tmp).glob("gatepine-bench-*")))
+
+
+if __name__ == "__main__":
+    unittest.main()
