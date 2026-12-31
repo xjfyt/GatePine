@@ -1,0 +1,368 @@
+//! Prepare every fallible resource before committing a new configuration.
+//! A single publication worker owns the SQLite write and the in-memory swap.
+use crate::{
+    files,
+    history::History,
+    metrics::Metrics,
+    model::*,
+    policy::{self, Policies},
+    pool::Pool,
+    proxy, routing, stream,
+    tls::{self, TlsIndex},
+    web,
+};
+use anyhow::{Context, Result, ensure};
+use arc_swap::ArcSwap;
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    sync::{Mutex, Semaphore},
+};
+use tokio_util::sync::CancellationToken;
+
+pub struct Snapshot {
+    pub ready: bool,
+    pub index: crate::index::Index,
+    pub revision: u64,
+    pub config: Arc<Config>,
+    pub tls: TlsIndex,
+}
+pub struct Runtime {
+    pub metrics: Arc<Metrics>,
+    pub pool: Arc<Pool>,
+    pub policies: Arc<Policies>,
+    pub client: proxy::Client,
+    pub sites: PathBuf,
+    pub certs: PathBuf,
+    pub history: Arc<History>,
+    pub cancel: CancellationToken,
+    snapshot: ArcSwap<Snapshot>,
+    bound: Mutex<HashMap<String, Binding>>,
+    limit: usize,
+    pub(crate) capacity: Arc<Semaphore>,
+}
+struct Binding {
+    listener: Listener,
+    stop: CancellationToken,
+}
+enum Socket {
+    Tcp(TcpListener),
+    Udp(UdpSocket),
+}
+struct Prepared {
+    config: Arc<Config>,
+    tls: TlsIndex,
+    sockets: Vec<(Listener, Socket)>,
+}
+pub struct Report {
+    pub changes: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn unchanged(a: &Listener, b: &Listener) -> bool {
+    a.bind == b.bind && a.port == b.port && a.protocol == b.protocol
+}
+fn validate(cfg: &Config, sites: &Path, certs: &Path) -> Result<TlsIndex> {
+    routing::validate(cfg)?;
+    policy::validate(cfg)?;
+    ensure!(
+        cfg.listeners.len() <= 512 && cfg.routes.len() <= 32768 && cfg.services.len() <= 4096,
+        "超出单实例配置上限"
+    );
+    for route in &cfg.routes {
+        if route.action == "static" {
+            files::check(sites, &route.mount)?;
+        }
+    }
+    tls::build(cfg, certs)
+}
+fn diff(old: &Config, new: &Config) -> Report {
+    let mut changes = Vec::new();
+    let mut warnings = Vec::new();
+    macro_rules! compare {
+        ($kind:ident,$label:expr) => {{
+            let before: HashMap<_, _> = old.$kind.iter().map(|x| (&x.id, x)).collect();
+            let after: HashMap<_, _> = new.$kind.iter().map(|x| (&x.id, x)).collect();
+            for x in &old.$kind {
+                if !after.contains_key(&x.id) {
+                    changes.push(format!("移除{} · {}", $label, x.id));
+                }
+            }
+            for x in &new.$kind {
+                match before.get(&x.id) {
+                    Some(prev) if *prev == x => (),
+                    Some(_) => changes.push(format!("更新{} · {}", $label, x.id)),
+                    None => changes.push(format!("新增{} · {}", $label, x.id)),
+                }
+            }
+        }};
+    }
+    compare!(listeners, "监听");
+    compare!(services, "服务");
+    compare!(routes, "路由");
+    compare!(certificates, "证书");
+    compare!(policies, "策略");
+    for l in &new.listeners {
+        if !old.listeners.iter().any(|prev| unchanged(prev, l)) {
+            warnings.push(format!(
+                "{} 预绑定通过。宿主端口映射及外部可达性需要单独核实。",
+                l.id
+            ));
+        }
+    }
+    Report { changes, warnings }
+}
+impl Runtime {
+    pub fn new(data: &Path, history: Arc<History>, max_connections: usize) -> Result<Arc<Self>> {
+        ensure!((1..=1_000_000).contains(&max_connections), "无效的连接上限");
+        let pool = Arc::new(Pool::new());
+        let client = proxy::Client::with_resolver(pool.resolver())?;
+        let empty = Config::default();
+        let certs = data.join("certs");
+        let tls = tls::build(&empty, &certs)?;
+        Ok(Arc::new(Self {
+            sites: data.join("sites"),
+            certs,
+            history,
+            client,
+            pool,
+            policies: Arc::new(Policies::new()),
+            metrics: Arc::new(Metrics::new()),
+            snapshot: ArcSwap::from_pointee(Snapshot {
+                ready: false,
+                index: Default::default(),
+                revision: 0,
+                config: Arc::new(empty),
+                tls,
+            }),
+            bound: Mutex::new(HashMap::new()),
+            limit: max_connections,
+            capacity: Arc::new(Semaphore::new(max_connections)),
+            cancel: CancellationToken::new(),
+        }))
+    }
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.snapshot.load_full()
+    }
+    pub fn config(&self) -> Arc<Config> {
+        self.snapshot.load().config.clone()
+    }
+    async fn prepare(
+        &self,
+        config: Arc<Config>,
+        active: &HashMap<String, Binding>,
+    ) -> Result<Prepared> {
+        let (cfg, sites, certs) = (config.clone(), self.sites.clone(), self.certs.clone());
+        let tls = tokio::task::spawn_blocking(move || validate(&cfg, &sites, &certs)).await??;
+        let mut sockets = Vec::new();
+        for listener in &config.listeners {
+            if active
+                .get(&listener.id)
+                .is_some_and(|b| unchanged(listener, &b.listener))
+            {
+                continue;
+            }
+            let addr = SocketAddr::new(listener.bind.parse()?, listener.port);
+            let ctx = || {
+                format!(
+                    "监听 {} 无法预绑定 {addr}，请检查端口占用。原位改协议或重命名需分步发布",
+                    listener.id
+                )
+            };
+            let socket = if listener.protocol == "udp" {
+                Socket::Udp(UdpSocket::bind(addr).await.with_context(ctx)?)
+            } else {
+                Socket::Tcp(TcpListener::bind(addr).await.with_context(ctx)?)
+            };
+            sockets.push((listener.clone(), socket));
+        }
+        Ok(Prepared {
+            config,
+            tls,
+            sockets,
+        })
+    }
+    pub async fn restore(self: &Arc<Self>) -> Result<()> {
+        let mut active = self.bound.lock().await;
+        let (revision, config) = self.history.current()?;
+        let config = Arc::new(config);
+        let prepared = match self.prepare(config.clone(), &active).await {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::error!(error=%err,"恢复失败，仅开放管理端口。请修复配置后重新发布");
+                self.snapshot.store(Arc::new(Snapshot {
+                    revision,
+                    config,
+                    tls: tls::build(&Config::default(), &self.certs)?,
+                    ready: false,
+                    index: Default::default(),
+                }));
+                return Ok(());
+            }
+        };
+        self.activate(revision, prepared, &mut active);
+        Ok(())
+    }
+    pub async fn preview(&self, base: u64, cfg: Config) -> Result<Report> {
+        let active = self.bound.lock().await;
+        let old = self.snapshot();
+        ensure!(base == old.revision, "版本已更新，请刷新后重试");
+        let new = self.prepare(Arc::new(cfg), &active).await?;
+        Ok(diff(&old.config, &new.config))
+    }
+    pub async fn publish(
+        self: &Arc<Self>,
+        base: u64,
+        cfg: Config,
+        actor: String,
+        reason: String,
+    ) -> Result<(u64, Arc<Config>)> {
+        ensure!(
+            !reason.trim().is_empty() && reason.chars().count() <= 300,
+            "请填写 1 至 300 字的变更原因"
+        );
+        let rt = self.clone();
+        // A disconnected client must not cancel activation after SQLite commit.
+        tokio::spawn(async move {
+            let mut active = rt.bound.lock().await;
+            ensure!(!rt.cancel.is_cancelled(), "进程正在关闭");
+            ensure!(
+                rt.snapshot.load().revision == base,
+                "版本已更新，请刷新后重试"
+            );
+            let cfg = Arc::new(cfg);
+            let prepared = rt.prepare(cfg.clone(), &active).await?;
+            let (store, c) = (rt.history.clone(), cfg.clone());
+            let revision =
+                tokio::task::spawn_blocking(move || store.commit(base, &c, &actor, &reason))
+                    .await??;
+            rt.activate(revision, prepared, &mut active);
+            tracing::info!(revision, "configuration published");
+            Ok((revision, cfg))
+        })
+        .await?
+    }
+    fn activate(
+        self: &Arc<Self>,
+        revision: u64,
+        p: Prepared,
+        active: &mut HashMap<String, Binding>,
+    ) {
+        let Prepared {
+            config,
+            tls,
+            sockets,
+        } = p;
+        self.pool.reconcile(&config);
+        self.snapshot.store(Arc::new(Snapshot {
+            ready: true,
+            index: crate::index::Index::new(&config),
+            revision,
+            config: config.clone(),
+            tls,
+        }));
+        active.retain(|id, b| {
+            if let Some(next) = config
+                .listeners
+                .iter()
+                .find(|l| l.id == *id && unchanged(l, &b.listener))
+            {
+                b.listener = next.clone();
+                true
+            } else {
+                b.stop.cancel();
+                false
+            }
+        });
+        for (listener, socket) in sockets {
+            let stop = self.cancel.child_token();
+            active.insert(
+                listener.id.clone(),
+                Binding {
+                    listener: listener.clone(),
+                    stop: stop.clone(),
+                },
+            );
+            match socket {
+                Socket::Udp(s) => {
+                    tokio::spawn(stream::udp(self.clone(), listener.id, s, stop));
+                }
+                Socket::Tcp(s) => {
+                    tokio::spawn(self.clone().accept(listener, s, stop));
+                }
+            }
+        }
+    }
+    async fn accept(self: Arc<Self>, l: Listener, s: TcpListener, stop: CancellationToken) {
+        let local = Arc::new(Semaphore::new(1_000_000));
+        loop {
+            let res = tokio::select! {biased; _=stop.cancelled()=>return,r=s.accept()=>r};
+            let (socket, peer) = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(error=%e,"accept failed");
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    continue;
+                }
+            };
+            let Some(current) = self
+                .config()
+                .listeners
+                .iter()
+                .find(|it| it.id == l.id && unchanged(it, &l))
+                .cloned()
+            else {
+                continue;
+            };
+            let in_use = 1_000_000 - local.available_permits();
+            let global = self.capacity.clone().try_acquire_owned();
+            if global.is_err() || (current.max_connections > 0 && in_use >= current.max_connections)
+            {
+                self.metrics
+                    .record("<limit>", "CONNECT", 503, Duration::ZERO, "", 0, 0);
+                continue;
+            }
+            let Ok(permit) = local.clone().try_acquire_owned() else {
+                continue;
+            };
+            let rt = self.clone();
+            let stop = stop.clone();
+            let _ = socket.set_nodelay(true);
+            tokio::spawn(async move {
+                let Ok(global) = global else {
+                    return;
+                };
+                if matches!(current.protocol.as_str(), "tcp" | "tls") {
+                    let _permits = (global, permit);
+                    stream::tcp(rt, current, socket, peer).await;
+                } else {
+                    web::connection(
+                        rt,
+                        current,
+                        crate::lease::Socket::new(socket, global, permit),
+                        peer,
+                        stop,
+                    )
+                    .await;
+                }
+            });
+        }
+    }
+    pub async fn drain(&self) {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.capacity.acquire_many(self.limit as u32),
+        )
+        .await;
+    }
+    pub async fn shutdown(&self) {
+        let _lock = self.bound.lock().await;
+        self.cancel.cancel();
+    }
+}
