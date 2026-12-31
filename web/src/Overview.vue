@@ -5,6 +5,8 @@ import {
   Network, Route, Server, ServerOff,
 } from 'lucide-vue-next'
 import Traffic from './Traffic.vue'
+import RolloutTraffic from './components/overview/RolloutTraffic.vue'
+import type { LogScope } from './components/overview/logFilter'
 import AccessLog from './components/overview/AccessLog.vue'
 import Summary from './components/overview/Summary.vue'
 import Responses from './components/overview/Responses.vue'
@@ -39,14 +41,14 @@ const unhealthy = computed(() => props.metrics?.health.filter(endpoint => !endpo
 const health = computed(() => [
   ...unhealthy.value, ...(props.metrics?.health.filter(endpoint => endpoint.healthy) ?? []),
 ])
-// Pass the chosen status family only for this navigation. A later visit via
+// Pass dashboard drill-down only for this navigation. A later visit via
 // the sidebar starts with all records, including after a browser back action.
-const logStatus = ref('all')
-function openLogs(family: string) {
-  logStatus.value = family
+const logScope = ref<LogScope>({})
+function openLogs(scope:string | LogScope) {
+  logScope.value = typeof scope === 'string' ? {status:scope} : scope
   props.ctx.navigate('logs')
 }
-watch(() => props.ctx.page, page => { if (page !== 'logs') logStatus.value = 'all' })
+watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} })
 </script>
 
 <template>
@@ -57,7 +59,7 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logStatus.value = 'al
       <button class="btn small" :disabled="pending" @click="emit('refresh')">重试</button>
     </div>
     <div v-if="!metrics && !error" class="panel blank" role="status"><LoaderCircle class="gp-spin" :size="18" />正在读取运行指标</div>
-    <AccessLog v-if="metrics && ctx.page === 'logs'" :metrics="metrics" :published="published" :initial-status="logStatus" />
+    <AccessLog v-if="metrics && ctx.page === 'logs'" :metrics="metrics" :published="published" :initial="logScope" :revision="ctx.revision" />
     <div v-else-if="metrics" class="dashboard">
       <Summary v-model="kind" :metrics="metrics" :series="series" :interactive="!firstRoute" />
       <div v-if="firstRoute" class="split">
@@ -74,9 +76,10 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logStatus.value = 'al
           <Process :metrics="metrics" />
         </div>
       </template>
+      <RolloutTraffic v-if="!firstRoute" :published="published" :revision="ctx.revision" :logs="metrics.logs" @logs="openLogs" />
       <LlmPanel v-if="metrics.llm && metrics.llm.requests > 0" :llm="metrics.llm" :services="published.services" />
       <div v-if="!firstRoute || health.length" class="split">
-        <Ranking :metrics="metrics" :ctx="ctx" :published="published" />
+        <Ranking :metrics="metrics" :ctx="ctx" :published="published" @logs="openLogs" />
         <section class="panel endpoints">
           <header>
             <h2 title="按网关调度器的摘除状态统计，未摘除不代表探测成功。">上游节点</h2>

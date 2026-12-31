@@ -2,10 +2,12 @@
 import { computed, ref, watch } from 'vue'
 import { ArrowRight, ChevronDown, ChevronLeft, ChevronRight, ChartNoAxesColumn } from 'lucide-vue-next'
 import type { Config, Context, GatewayMetrics } from '../../types'
+import type { LogScope } from './logFilter'
 import { bytes, compact, count, percent, precise } from './display'
 import { dimensions, label, measures, ranked, type Dimension, type Measure } from './ranking'
 
 const props = defineProps<{ metrics: GatewayMetrics; published: Config; ctx: Context }>()
+const emit = defineEmits<{ logs:[scope:LogScope] }>()
 const category = ref<Dimension | null>(null)
 const tabs = computed(() => (Object.keys(dimensions) as Dimension[]).filter(k => props.metrics[k]))
 const dimension = computed(() => {
@@ -77,7 +79,9 @@ const empty = computed(() => {
           </td>
           <td v-for="key in columns" :key="key" :data-label="measures[key]" :title="display(key, row[key], true)"
               :class="{ selected: order === key, danger: (key === 'errors' || key === 'errorRate') && row.errors }">
-            <span>{{ display(key, row[key]) }}</span>
+            <button v-if="key === 'errors' && row.errors && row.id !== '<other>'" class="drill" :aria-label="'查看 ' + [row.method,row.id].filter(Boolean).join(' ') + ' 的最近错误日志'"
+                    title="按当前维度筛选最近 100 条日志" @click="emit('logs',dimension === 'services' ? {status:'error',service:row.id} : {status:'error',route:row.id,method:row.method})">{{ display(key,row[key]) }}</button>
+            <span v-else>{{ display(key, row[key]) }}</span>
             <div v-if="order === key" class="track"><i :style="{ width: 100 * (row[key] ?? 0) / peak + '%' }" /></div>
           </td>
         </tr>
@@ -129,6 +133,8 @@ tr:nth-child(-n+3) .identity span { color:var(--blue); background:var(--soft) }
 small { font-size:11.5px; margin-top:1px; font-weight:400; color:var(--muted) }
 .track { height:3px; width:100%; background:#edf2fa; margin-top:4px; border-radius:6px; direction:rtl }
 .track i { display:block; height:100%; border-radius:6px; background:linear-gradient(90deg,#78b3ff,#3475f3) }
+.drill { font-weight:600; text-decoration:underline dotted; text-underline-offset:3px }
+.drill:hover { text-decoration-style:solid }
 .danger .track i { background:#df6578 }
 footer { padding:8px 14px 8px 20px; gap:12px; min-height:48px; border-top:1px solid var(--subline); font-size:12px; color:var(--muted); margin-top:auto; flex-wrap:wrap }
 footer > button { color:var(--blue); font-weight:550; gap:4px; margin-right:auto }
