@@ -4,6 +4,7 @@
 > - `scripts/renew.py` — 离线检查、外部 Certbot 编排和带版本条件的发布
 > - `src/tls.rs` — 证书导入、状态、域名与握手选择
 > - `src/tls/renewal.rs` — 按证书 ID 读取和校验任务报告
+> - `scripts/clients/pebble.py`、`scripts/clients/pebble_guest.py` — 本机容器中的 HTTP-01 端到端演练
 > - `tests/test_renew.py` — 定时检查、模拟管理接口与本地 TLS 回归
 > - `deploy/systemd/gatepine-renew@.service` — Linux 单域名 HTTP-01 进程模板
 > - `scripts/clients/watch_rotation.py`、`tests/test_renew_acme.py` — 定时检查、密钥替换、内网签发选项和信任边界
@@ -231,3 +232,31 @@ python3 -I -B scripts/clients/watch_rotation.py --binary target/release/gatepine
 第一轮启动时证书仍与入口一致，应记录 `unchanged`。脚本轮换管理密钥、检查旧密钥已失效，并备妥有效期更长的同域名证书。快速模式主动重启检查器，按小时模式等待同一检查进程到达下一周期。第二轮应记录 `deployed`，业务 TLS 叶证书与新文件一致。最后按原临时目录重启网关和检查器，确认 `not_due`、下次检查时间和已验证时间，配置保持在版本 2。运行失败时先保留无凭据的错误阶段与退出码，核对本机端口与临时目录权限。
 
 Linux x86_64 上已用 systemd 259 的一次性隔离服务运行快速模式。使用动态非特权账户、独立回环网络、只读程序目录、独立临时目录、1 CPU 与 512 MiB 上限。核对管理密钥换发、进程信号退出与重启。该方式覆盖检查器和网关的实际运行，仍需按第七节核对部署机的服务账户、目录映射与启动顺序。
+
+## 十一、离线复核 HTTP-01 签发和入口回滚
+
+需要联测 ACME 协议时，使用 [Let’s Encrypt 的测试服务 Pebble](https://github.com/letsencrypt/pebble)、Certbot 和本机已构建的 GatePine。Pebble 只作测试签发机构。演练固定域名 `portal.example.test`，不向公有 CA 请求证书，不接收实际站点或密钥。测试程序不会拉取镜像。准备本机 Docker Unix 套接字、同架构 Linux ELF 网关和下列已缓存可信镜像。支持 tmpfs 的 Docker local 卷驱动用于临时文件。
+
+| 用途 | 缺省值 | 说明 |
+|---|---|---|
+| 运行网关 | `rust:trixie` | 提供兼容的动态库和 Shell。可通过 `--runtime` 指定本机版本 |
+| 续期脚本 | `certbot/certbot:v5.8.0` | 需要 Python、OpenSSL 和 Certbot。可通过 `--certbot` 指定 |
+| 模拟签发 | `ghcr.io/letsencrypt/pebble@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef` | 已验证 v2.10.3。仅从镜像读取 `/app`。可用 `--pebble` 指定匹配的本地镜像 |
+
+```bash
+python3 -B -m unittest discover -s scripts/clients -p test_pebble.py
+python3 -B scripts/clients/pebble.py --binary target/release/gatepine
+```
+
+运行工具和网关以 UID 10001 在同一隔离回环网络内运行，不映射宿主端口。网关只读挂载挑战目录。测试证书、引导身份、轮换密钥和配置都仅用于临时实例。成功返回 `{"ok":true,"revision":7,"phases":10}`。遇到非零退出时按 `CHECK` 指示的阶段排查，不记录签发输出。中断后可用 `docker ps -a --filter label=org.gatepine.gp14` 和 `docker volume ls --filter label=org.gatepine.gp14` 检查残留，核对实例标签再清理。
+
+| 阶段 | 预期结果 |
+|---|---|
+| 挑战失败、首次签发 | 错误挂载不应生成配置。校正挑战路由后签发，版本 3 的真实 TLS 叶证书匹配 |
+| 入口已一致、未到期 | 重复检查及未进入续期窗口都不发布 |
+| 信任不匹配、挑战失败 | 暂停替换，原证书仍可用 |
+| 并发改动 | 签发期间独立更新路由备注为版本 4，旧基线预览应失败 |
+| 入口探测失败、再次替换 | 故意使用未监听的验证端口，版本 5 自动回滚为 6，证书及备注恢复。修正后版本 7 握手应看到新证书 |
+| 撤销密钥 | 拒绝再次读取配置，不改变入口 |
+
+2027-01-01 在隔离 Linux x86_64 主机上验证了上述十个阶段和七项宿主脚本单测。该结果覆盖合成域名与独立测试 CA。真实站点仍需单独核对公网可达性、私有签发策略、DNS 插件、速率限制和证书服务条款。
