@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { ArrowUpRight, Gauge, Globe2, Info, Layers3, Pencil, Plug, Plus, Search, ShieldCheck, SlidersHorizontal, Trash2, UsersRound } from 'lucide-vue-next'
 import Pager from './Pager.vue'
 import SearchBar from './Search.vue'
@@ -35,7 +35,8 @@ const fields = [
 ]
 const section = ref('access')
 const shownRoutes = ref(50)
-const dialog = ref<'edit'|'remove'|'batch'>()
+const PluginStatus = defineAsyncComponent(() => import('./PluginStatus.vue'))
+const dialog = ref<'edit'|'remove'|'batch'|'plugins'>()
 const sourceId = ref('')
 const error = ref('')
 const bound = ref<string[]>([])
@@ -251,6 +252,7 @@ const { page, visible } = usePage(keyword, group)
           <option value="">全部策略</option><option value="used">已绑定</option><option value="unused">未绑定</option>
         </select>
       </template>
+      <button type="button" class="op-btn policy-plugins" @click="dialog='plugins'"><Plug :size="15" />插件状态</button>
       <button v-if="!readOnly && catalog.length" type="button" class="op-btn policy-batch" @click="dialog='batch'"><Layers3 :size="15" />批量绑定与解绑</button>
       <button v-if="!readOnly" type="button" class="op-btn primary" @click="open()"><Plus :size="16" />新建策略</button>
     </SearchBar>
@@ -300,6 +302,7 @@ const { page, visible } = usePage(keyword, group)
     <Pager v-model="page" :count="rows.length" />
   </div>
 
+  <PluginStatus v-if="dialog === 'plugins'" :ctx="ctx" @close="dialog=undefined"/>
   <BindingDialog v-if="dialog === 'batch' && !readOnly" :ctx="ctx" @close="dialog=undefined"/>
   <Dialog v-if="dialog === 'edit'" wide :icon="ShieldCheck" :title="readOnly ? '策略详情' : sourceId ? '编辑策略' : '新建策略'"
     :subtitle="readOnly ? '当前策略绑定了 ' + bound.length + ' 条路由。' : '保存到草案后，变更将在发布时应用到所有绑定路由。'"
@@ -450,10 +453,12 @@ const { page, visible } = usePage(keyword, group)
 }
 @container ops (max-width:510px) {
   .ops-tools:has(.policy-batch)>select.policy-scope {flex:1 0 100%;width:100%}
-  .op-btn.policy-batch {padding-inline:10px}
+  .ops-tools:has(.policy-batch)>.op-btn {padding-inline:9px;flex:auto}
 }
-@container ops (max-width:295px) {
-  .ops-tools:has(.policy-batch)>.op-btn {flex:1 0 100%}
+@container ops (max-width:375px) {
+  .ops-tools:has(.policy-plugins)>select.policy-scope {flex:1 0 100%;width:100%}
+  .ops-tools:has(.policy-plugins)>.op-btn {flex:auto}
+  .ops-tools:has(.policy-batch)>.primary {flex-basis:100%}
 }
 @media(max-width:680px) {
   .policy-tabs { grid-template-columns:repeat(3,minmax(0,1fr)) }

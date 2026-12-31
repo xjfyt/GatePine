@@ -94,4 +94,5 @@ jobs:
           node scripts/bindings-console-smoke.mjs target/debug/gatepine
           node scripts/hourly-console-smoke.mjs target/debug/gatepine
           node scripts/affinity-console-smoke.mjs target/debug/gatepine
+          node scripts/plugin-console-smoke.mjs target/debug/gatepine
           node scripts/request-console-smoke.mjs target/debug/gatepine
