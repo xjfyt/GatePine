@@ -113,7 +113,7 @@ pub(super) fn replace(
         bind(db, issuer, subject, owner)?;
         audit(db, actor, "oidc.bind", owner)?;
     }
-    db.execute("DELETE FROM credentials WHERE owner=?1", [owner])?;
+    revoke_all(db, owner)?;
     Ok(())
 }
 

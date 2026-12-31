@@ -33,7 +33,10 @@ export function createClient(expired: () => void) {
     } catch {
       throw new ApiError(0, method === 'GET' ? '管理接口连接失败，请检查网关状态。' : '未收到响应，请先确认操作结果再重试。')
     }
-    if (session !== token) throw new ApiError(401, '登录会话已更换')
+    function ensureCurrent() {
+      if (session !== token) throw new ApiError(401, '登录会话已更换')
+    }
+    ensureCurrent()
     if (response.status === 401 && session) {
       identify()
       expired()
@@ -41,10 +44,14 @@ export function createClient(expired: () => void) {
     }
     if (!response.ok) {
       const detail = await response.json().catch(() => null)
+      ensureCurrent()
       throw new ApiError(response.status, detail?.error || detail?.message || '管理接口返回错误 ' + response.status)
     }
     if (response.status === 204) return
-    return response.json()
+    const result = await response.json()
+    // The session may expire while a large configuration is still arriving.
+    ensureCurrent()
+    return result
   }
   return { api, identify, hasSession: () => Boolean(token) }
 }

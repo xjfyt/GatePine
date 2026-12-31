@@ -159,6 +159,10 @@ impl Auth {
                 label TEXT, role TEXT NOT NULL CHECK(role IN ('admin','operator','viewer')),
                 created TEXT NOT NULL, expires INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS draft_owners (
+                owner TEXT PRIMARY KEY REFERENCES users(name) ON DELETE CASCADE,
+                id TEXT NOT NULL UNIQUE
+            );
             CREATE INDEX IF NOT EXISTS credential_owner ON credentials(owner);
             CREATE TABLE IF NOT EXISTS auth_audit (
                 seq INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL,
@@ -198,6 +202,15 @@ impl Auth {
     }
 
     pub async fn authenticate(&self, headers: &HeaderMap) -> Result<Identity, Response> {
+        self.with_identity(headers, |_, identity| Ok(identity))
+            .await
+    }
+
+    async fn with_identity<T: Send + 'static>(
+        &self,
+        headers: &HeaderMap,
+        action: impl FnOnce(&Connection, Identity) -> AuthResult<T> + Send + 'static,
+    ) -> Result<T, Response> {
         let digest = bearer(headers).map_err(IntoResponse::into_response)?;
         let weak = Arc::downgrade(&self.db);
         self.run(move |db| {
@@ -205,7 +218,7 @@ impl Auth {
             if identity.scopes.is_some() {
                 db.record(digest, weak);
             }
-            Ok(identity)
+            action(db, identity)
         })
         .await
         .map_err(IntoResponse::into_response)
@@ -231,6 +244,34 @@ impl Auth {
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
+}
+
+fn revoke_all(db: &Connection, owner: &str) -> AuthResult<()> {
+    db.execute("DELETE FROM credentials WHERE owner=?1", [owner])?;
+    db.execute("DELETE FROM draft_owners WHERE owner=?1", [owner])?;
+    Ok(())
+}
+
+// Created lazily, including for users from older databases. The marker carries
+// no authority. It lets the tab recognize a different instance or recreated
+// account even if both the username and configuration revision are unchanged.
+fn draft_owner(db: &Connection, owner: &str) -> AuthResult<String> {
+    if let Some(id) = db
+        .query_row(
+            "SELECT id FROM draft_owners WHERE owner=?1",
+            [owner],
+            |row| row.get(0),
+        )
+        .optional()?
+    {
+        return Ok(id);
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    db.execute(
+        "INSERT INTO draft_owners (owner,id) VALUES (?1,?2)",
+        [owner, &id],
+    )?;
+    Ok(id)
 }
 
 type DigestKey = [u8; 32];
@@ -329,10 +370,14 @@ fn audit(db: &Connection, actor: &str, action: &str, detail: &str) -> AuthResult
 }
 
 async fn me(State(auth): Shared, headers: HeaderMap) -> Result<Json<Value>, Response> {
-    let identity = auth.authenticate(&headers).await?;
-    Ok(Json(
-        json!({"username": identity.username, "role": identity.role}),
-    ))
+    auth.with_identity(&headers, |db, identity| {
+        let mut info = json!({"username": identity.username, "role": identity.role});
+        if identity.scopes.is_none() {
+            info["draftOwnerId"] = json!(draft_owner(db, &identity.username)?);
+        }
+        Ok(Json(info))
+    })
+    .await
 }
 
 async fn logout(State(auth): Shared, headers: HeaderMap) -> Output {

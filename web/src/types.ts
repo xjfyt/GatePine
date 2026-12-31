@@ -19,6 +19,7 @@ export interface Config {aiTargets?:AiTarget[];listeners:Listener[];services:Ser
 export type Role = 'admin'|'operator'|'viewer'
 export interface Context {
  page:string;config:Config;revision:number;username:string;role:Role;dirty:boolean;
+ draftOwnerId?:string;sync:(current:Revision)=>void;
  api:<T=any>(path:string,method?:string,body?:unknown)=>Promise<T>;
  toast:(message:string,type?:'success'|'error'|'info')=>void;
  reload:()=>Promise<void>;navigate:(page:string)=>void;

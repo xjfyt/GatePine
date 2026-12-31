@@ -175,6 +175,38 @@ async fn account_and_session_lifecycle() {
 }
 
 #[tokio::test]
+async fn draft_owner_is_stable_for_sessions_but_not_for_recreated_accounts() {
+    let app = Client::new("127.0.0.1:5000", None);
+    let admin = app.setup().await;
+    let account = json!({"role":"operator","password":"example-read-test"});
+    let credentials = json!({"username":"editor","password":"example-read-test"});
+    let mut owners = vec![];
+    for action in ["create", "relogin", "reset", "recreate"] {
+        if action == "recreate" {
+            app.call("DELETE", "/users/editor", &admin, Value::Null, 200)
+                .await;
+        }
+        if action != "relogin" {
+            app.call("PUT", "/users/editor", &admin, account.clone(), 200)
+                .await;
+        }
+        let session = app
+            .call("POST", "/login", "", credentials.clone(), 200)
+            .await;
+        let token = session["token"].as_str().unwrap();
+        let info = app.call("GET", "/me", token, Value::Null, 200).await;
+        let owner = info["draftOwnerId"].as_str().unwrap();
+        assert_eq!(owner.len(), 32);
+        assert!(owner.bytes().all(|b| b.is_ascii_hexdigit()));
+        owners.push(owner.to_owned());
+        app.call("POST", "/logout", token, Value::Null, 200).await;
+    }
+    assert_eq!(owners[0], owners[1]);
+    assert_ne!(owners[1], owners[2]);
+    assert_ne!(owners[2], owners[3]);
+}
+
+#[tokio::test]
 async fn service_credential_is_shown_once_and_revocable() {
     let app = Client::new("127.0.0.1:5000", None);
     let owner = app.setup().await;
@@ -184,10 +216,9 @@ async fn service_credential_is_shown_once_and_revocable() {
     let tokens = app.call("GET", "/tokens", &owner, Value::Null, 200).await;
     let id = tokens[0]["id"].as_str().unwrap();
     assert!(!tokens.to_string().contains(token));
-    assert_eq!(
-        app.call("GET", "/me", token, Value::Null, 200).await["username"],
-        format!("token:{id}")
-    );
+    let info = app.call("GET", "/me", token, Value::Null, 200).await;
+    assert_eq!(info["username"], format!("token:{id}"));
+    assert!(info.get("draftOwnerId").is_none());
     app.call("GET", "/users", token, Value::Null, 403).await;
     app.call("DELETE", &format!("/tokens/{id}"), &owner, Value::Null, 200)
         .await;

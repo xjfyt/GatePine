@@ -7,7 +7,9 @@ import {
   BrainCircuit, ChevronDown, PanelLeftClose, PanelLeftOpen, SearchX, ArrowUp, ArrowDown,
 } from 'lucide-vue-next'
 import { createClient } from './client'
-import type { Config, Context, GatewayMetrics, Identity, Revision, Session, Status } from './types'
+import type { Config, Context, GatewayMetrics, Revision, Session, Status } from './types'
+import { ownsDraft, pauseDraft, reconcileDraft, type DraftIdentity, type PausedDraft } from './components/ops/DraftRecovery'
+import DraftConflict from './components/ops/DraftConflict.vue'
 import Login from './Login.vue'
 import Publish from './Publish.vue'
 import Overview from './Overview.vue'
@@ -70,16 +72,18 @@ const metricError = ref('')
 const fetching = ref(false)
 const publishDialog = ref<InstanceType<typeof Publish>>()
 const message = ref<{text:string;type:'info'|'success'|'error'}>()
-const client = createClient(() => reset('会话已过期，请重新登录。'))
+const paused = shallowRef<PausedDraft>()
+const client = createClient(expire)
 let toastTimer: number
 let interval: number
 let sessionEpoch = 0
+let loggingOut = false
 
 function empty():Config { return {services:[],listeners:[],routes:[],policies:[],certificates:[]} }
 const ctx = reactive<Context>({
   page:'overview', role:'viewer', username:'', revision:0, config:empty(),
   get dirty():boolean {return dirty.value},
-  api:client.api, navigate, reload,
+  api:client.api, navigate, reload, sync,
   toast(text,type='info'){
     message.value = {text,type}
     clearTimeout(toastTimer)
@@ -182,8 +186,18 @@ function applied(current:Revision) {
   ctx.toast('配置已发布，当前版本 v'+current.revision,'success')
   void refresh()
 }
+function expire() {
+  if (loggingOut) { reset(); return }
+  if (signedIn.value && ctx.dirty) {
+    paused.value = pauseDraft(location.origin, ctx, {revision:ctx.revision,config:published.value}, ctx.config)
+  }
+  reset(paused.value
+    ? '会话已过期。请在当前页面使用原账号重新登录以恢复草案，刷新或跳转会丢失草案。'
+    : '会话已过期，请重新登录。')
+}
 function reset(problem='') {
   sessionEpoch++
+  loggingOut=false
   fetching.value=false
   client.identify()
   signedIn.value = false
@@ -194,25 +208,50 @@ function reset(problem='') {
   metricError.value = ''
   seen.value = ''
   ctx.username = ''
+  ctx.draftOwnerId = undefined
   ctx.role = 'viewer'
   sync({config:empty(),revision:0})
 }
 async function logout(){
-  if (ctx.dirty && !window.confirm('退出后会丢失当前草案，确定退出吗？')) return
+  if (loggingOut) return
+  if ((ctx.dirty || paused.value) && !window.confirm('退出后会丢失当前草案，确定退出吗？')) return
+  // A simultaneous 401 must not revive a deliberately discarded draft, nor
+  // may a delayed logout response clear a newer login.
+  loggingOut=true
+  paused.value=undefined
+  const epoch=sessionEpoch
   try {
     await ctx.api('/logout','POST')
-    reset()
-  } catch { reset('已退出本地会话，无法确认服务器会话是否已注销。') }
+    if (epoch===sessionEpoch) reset()
+  } catch {
+    if (epoch===sessionEpoch) reset('已退出本地会话，无法确认服务器会话是否已注销。')
+  }
 }
-async function ready(id:Identity) {
+async function ready() {
+  const id = await ctx.api<DraftIdentity>('/me')
+  if (paused.value && !ownsDraft(paused.value, location.origin, id)) paused.value = undefined
   await reload()
   ctx.username=id.username
   ctx.role=id.role
+  ctx.draftOwnerId=id.draftOwnerId
+  if (paused.value) {
+    const action = reconcileDraft(paused.value, { revision:ctx.revision, config:published.value })
+    if (action === 'restore') {
+      ctx.config = JSON.parse(paused.value.content)
+      ctx.toast('已恢复未发布的草案。请核对改动后再发布。', 'success')
+    } else if (action === 'published') {
+      ctx.toast('当前配置已包含草案中的改动。', 'success')
+    }
+    if (action !== 'conflict') paused.value = undefined
+  }
   signedIn.value=true
   loadPage()
   void refresh()
 }
 async function authenticated(data:Session) {
+  if (paused.value && (paused.value.username !== data.username || paused.value.role !== data.role)) {
+    paused.value = undefined
+  }
   client.identify(data)
   loading.value = true
   if (status.value && !status.value.initialized) {
@@ -221,7 +260,7 @@ async function authenticated(data:Session) {
     const updated = await ctx.api<Status>('/status').catch(()=>null)
     if (updated) status.value=updated
   }
-  try { await ready(data) }
+  try { await ready() }
   catch(e){ reset((e as Error).message) }
   finally{loading.value = false}
 }
@@ -242,7 +281,7 @@ async function start(){
       if (!session.token) throw new Error()
       await authenticated(session)
     } else if (!status.value.initialized) client.identify()
-    else if (client.hasSession()) await ready(await ctx.api<Identity>('/me'))
+    else if (client.hasSession()) await ready()
   } catch (e) {
     reset(callback ? '单点登录验证失败，请返回登录页重新发起。' : (e as Error).message)
   } finally {
@@ -272,7 +311,7 @@ watch(refreshSeconds,seconds=>{
   sessionStorage.setItem('gatepine.refresh',String(seconds))
 })
 function beforeLeave(e:BeforeUnloadEvent){
-  if (signedIn.value && ctx.dirty) {
+  if (paused.value || (signedIn.value && ctx.dirty)) {
     e.preventDefault()
     e.returnValue=true
   }
@@ -412,6 +451,7 @@ onUnmounted(()=>{
       </footer>
     </dialog>
     <Publish ref="publishDialog" :ctx="ctx" @published="applied"/>
+    <DraftConflict v-if="paused" :draft="paused" :live="ctx.revision" @discard="paused=undefined"/>
     <Transition>
       <div v-if="message" role="status" class="gp-toast" :class="message.type">
         <CircleCheck v-if="message.type==='success'" :size="18"/><CircleAlert v-else-if="message.type==='error'" :size="18"/><Info v-else :size="18"/>

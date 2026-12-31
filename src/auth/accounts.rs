@@ -98,7 +98,7 @@ pub(super) async fn save(
                 audit(&tx, &actor.username, action, &name)?;
             }
             if hash.is_some() || role != user.role || disabled != was_disabled {
-                tx.execute("DELETE FROM credentials WHERE owner=?1", [&name])?;
+                revoke_all(&tx, &name)?;
             }
         } else {
             if hash.is_none() && user.oidc_subject.as_deref().is_none_or(str::is_empty) {
