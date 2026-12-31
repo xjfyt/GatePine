@@ -90,14 +90,15 @@ fn cost(x: u64) -> u64 {
     // The odd midpoint of each pair of inputs gives 0 < U = h / 2^64 < 1.
     let h = x | 1;
     let shift = h.leading_zeros();
-    let mut z = u128::from(h << shift);
+    let mut z = h << shift;
     let mut fraction = 0u64;
     for _ in 0..32 {
-        // z represents a value in [1, 2) with 63 fractional bits, so its
-        // square always fits u128. Normalizing emits one binary log bit.
-        let square = (z * z) >> 63;
-        let bit = (square >> 64) as u64;
-        z = square >> bit;
+        // z is in [2^63, 2^64). Only the square needs the full 128 bits.
+        // Its top bit selects a shift of 63 or 64, restoring the same range.
+        let square = u128::from(z) * u128::from(z);
+        let high = (square >> 64) as u64;
+        let bit = high >> 63;
+        z = std::hint::select_unpredictable(bit == 0, (square >> 63) as u64, high);
         fraction = (fraction << 1) | bit;
     }
     ((1 + u64::from(shift)) << 32) - fraction

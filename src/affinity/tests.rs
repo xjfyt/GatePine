@@ -90,6 +90,41 @@ fn identity_is_canonical_and_field_boundaries_are_unambiguous() {
 }
 
 #[test]
+fn fixed_point_cost_matches_the_v1_wide_recurrence() {
+    // Keep the original v1 recurrence independent of the production shifts.
+    fn reference(x: u64) -> u64 {
+        let h = x | 1;
+        let shift = h.leading_zeros();
+        let mut z = u128::from(h << shift);
+        let mut fraction = 0u64;
+        for _ in 0..32 {
+            let square = (z * z) >> 63;
+            let bit = (square >> 64) as u64;
+            z = square >> bit;
+            fraction = (fraction << 1) | bit;
+        }
+        ((1 + u64::from(shift)) << 32) - fraction
+    }
+    let check = |x| assert_eq!(cost(x), reference(x), "input {x:#018x}");
+
+    // Each possible leading-zero count, including both sides of the first
+    // normalization decision and the adjacent odd midpoints after x | 1.
+    let threshold = (1u128 << 127).isqrt() as u64;
+    for shift in 0..64 {
+        for normalized in [1u64 << 63, threshold, u64::MAX] {
+            let h = normalized >> shift;
+            for x in h.saturating_sub(2)..=h.saturating_add(2) {
+                check(x);
+            }
+        }
+    }
+    // Spread a deterministic sample across the full word for the later bits.
+    for n in 0..=u16::MAX {
+        check(u64::from(n).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    }
+}
+
+#[test]
 fn fixed_point_bounds_weight_and_tie_breaking_are_exact() {
     assert_eq!(cost(0), 64u64 << 32);
     assert_eq!(cost(1), cost(0));
