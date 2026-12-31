@@ -1,14 +1,15 @@
 .net-area {
-  --net-stroke: var(--line, #e1e8e5);
-  --net-muted: var(--muted, #6a7874);
-  --net-accent: var(--green, #096847);
-  --net-tone: var(--soft, #eef5f0);
-  color: var(--text, #18292a);
+  --net-stroke: var(--line, #dfe5ef);
+  --net-muted: var(--muted, #62718b);
+  --net-accent: var(--blue, #2359ce);
+  --net-tone: var(--soft, #edf3ff);
+  color: var(--text, #16233b);
   font-size: 14px;
   min-width: 0;
 }
 .net-area p,.net-area h1,.net-area h2,.net-area h3 { margin:0 }
 .net-area button { cursor:pointer }
+.net-area :is(input,select,textarea,button) { scroll-margin-block:80px }
 .net-area button:disabled { opacity:.45;cursor:not-allowed }
 .net-area .net-icon {
   display:inline-flex;
@@ -18,40 +19,40 @@
   height:30px;
   padding:0;
   border:0;
-  color:#596c66;
+  color:var(--net-muted);
   background:transparent;
   border-radius:7px;
   transition:background .16s,color .16s;
 }
-.net-area .net-icon:not(:disabled):hover { color:var(--net-accent);background:#e5f0ea }
-.net-area .net-red:hover { color:#ad3b27!important;background:#fdf1ee!important }
-.net-area .net-remove { background:#b13b2c;border-color:#b13b2c;color:white }
-.net-area .net-remove:hover { color:white;background:#942d20 }
+.net-area .net-icon:not(:disabled):hover { color:var(--net-accent);background:var(--net-tone) }
+.net-area .net-red:hover { color:var(--danger, #c03c47)!important;background:#fff0f1!important }
+.net-area .net-remove { background:var(--danger, #c03c47);border-color:var(--danger, #c03c47);color:white }
+.net-area .net-remove:hover { color:white;background:#a82c37 }
 .net-area button:focus-visible { outline:2px solid var(--net-accent);outline-offset:2px }
 .net-area :is(input:not([type=checkbox]),select,textarea) {
   width:100%;
   min-width:0;
   padding:8px 10px;
   color:inherit;
-  border:1px solid #d8e1dc;
+  border:1px solid #d5ddea;
   border-radius:8px;
   line-height:1.4;
-  min-height:36px;
+  min-height:38px;
   background:white;
   font-size:13px;
   font-weight:400;
-  box-shadow:0 1px 2px #0c342809;
+  box-shadow:0 1px 2px #112e6007;
   transition:border-color .15s,box-shadow .15s;
 }
-.net-area :is(input,textarea)::placeholder { color:#8d9994 }
-.net-area input[readonly] { background:#f5f7f6; color:var(--net-muted) }
+.net-area :is(input,textarea)::placeholder { color:#8593aa }
+.net-area input[readonly] { background:var(--bg, #f6f8fc); color:var(--net-muted) }
 .net-area :is(input:not([type=checkbox]),select,textarea):focus {
   outline:none;
-  border-color:#458b79;
-  box-shadow:0 0 0 3px #2d786816;
+  border-color:#4e7de0;
+  box-shadow:0 0 0 3px #2359ce18;
 }
 .net-dialog {
-  width:min(634px,calc(100vw - 32px));
+  width:min(668px,calc(100vw - 32px));
   max-width:none;
   max-height:calc(100dvh - 48px);
   padding:0;
@@ -59,12 +60,12 @@
   overscroll-behavior:contain;
   margin:auto;
   border:1px solid var(--net-stroke);
-  border-radius:16px;
+  border-radius:15px;
   background:#fff;
   color:inherit;
-  box-shadow:0 28px 82px -16px #0f2c2344;
+  box-shadow:0 28px 82px -16px #0f285540;
 }
-.net-dialog::backdrop { background:#0f241e58;backdrop-filter:blur(4px) }
+.net-dialog::backdrop { background:#0b1e425c;backdrop-filter:blur(4px) }
 .net-dialog-head {
   display:flex;
   align-items:center;
@@ -77,13 +78,24 @@
   top:0;
   z-index:1;
 }
-.net-dialog-head h2 { font-size:18px;overflow-wrap:anywhere;line-height:1.4;font-weight:640 }
+.net-dialog-head h2 { display:flex;align-items:center;gap:10px;font-size:18px;overflow-wrap:anywhere;line-height:1.4;font-weight:640 }
 .net-dialog-head .net-icon { flex:none }
+.net-dialog-head .net-heading-icon {
+  flex:none;
+  display:grid;
+  place-items:center;
+  width:32px;
+  height:32px;
+  border-radius:9px;
+  color:var(--net-accent);
+  background:var(--net-tone);
+}
+.net-dialog-head .net-heading-icon.alert { color:var(--danger);background:#fff0f2 }
 .net-form {
   display:flex;
   flex-direction:column;
   gap:16px;
-  padding:22px;
+  padding:22px 22px 0;
   overflow-wrap:anywhere;
   line-height:1.5;
 }
@@ -94,7 +106,7 @@
   align-items:stretch;
   min-width:0;
   gap:6px;
-  font-weight:520;
+  font-weight:560;
   font-size:13px;
 }
 .net-form .net-check { flex-direction:row;align-items:center;gap:7px;cursor:pointer }
@@ -108,8 +120,9 @@
   flex:none;
   accent-color:var(--net-accent);
 }
+.net-grid > .net-check { align-self:end;min-height:38px }
 .net-note { font-size:13px;color:var(--net-muted);line-height:1.65 }
-.net-error { background:#fff4ef;color:#a53928;font-size:13px;border-radius:8px;padding:10px 12px }
+.net-error { background:#fff2f4;color:#ad2b3d;font-size:13px;border-radius:8px;padding:10px 12px }
 .net-foot {
   display:flex;
   flex-wrap:wrap;
@@ -117,14 +130,17 @@
   gap:10px;
   border-top:1px solid var(--net-stroke);
   padding:16px 22px;
-  margin:6px -22px -22px;
-  background:#fcfdfc;
+  margin:6px -22px 0;
+  position:sticky;
+  bottom:0;
+  z-index:1;
+  background:#fafbfe;
 }
 .net-snapshot,.net-refs { display:grid;gap:10px }
 .net-snapshot {
-  background:#eef6f2;
+  background:var(--net-tone);
   border-radius:10px;
-  color:#225748;
+  color:var(--navy, #153a84);
   font-size:13px;
   display:flex;
   flex-wrap:wrap;
@@ -146,6 +162,14 @@
   .net-dialog { width:calc(100vw - 20px);max-height:calc(100dvh - 20px) }
   .net-grid { grid-template-columns:minmax(0,1fr) }
   .net-dialog-head,.net-foot { padding:12px 16px }
-  .net-form { padding:16px }
-  .net-foot { margin:2px -16px -16px }
+  .net-form { padding:16px 16px 0 }
+  .net-grid > .net-check { min-height:24px }
+  .net-area .net-dialog :is(input:not([type=checkbox]),select,textarea) { font-size:16px;min-height:42px }
+  .net-dialog-head { gap:8px }
+  .net-dialog-head h2 { font-size:16px }
+  .net-dialog .net-icon { min-width:36px;min-height:36px }
+  .net-foot { margin:2px -16px 0 }
+}
+@media(max-height:500px) {
+  .net-foot,.net-dialog-head { position:static }
 }

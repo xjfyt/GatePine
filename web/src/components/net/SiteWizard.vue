@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { ArrowRight, ArrowRightLeft, CircleCheck, Files, Layers3 } from 'lucide-vue-next'
 import type { Config, Listener, Route, Service } from '../../types'
 import { address, checkListener, checkService, validSite } from './resources'
 
@@ -7,9 +8,9 @@ const props = defineProps<{ config: Config }>()
 const emit = defineEmits<{ save: [value: Config], cancel: [] }>()
 
 const kinds = [
-  { id: 'proxy', title: '反向代理', detail: '转发给后端' },
-  { id: 'static', title: '静态网站', detail: '托管本地文件' },
-  { id: 'mixed', title: '混合站点', detail: '静态前端 + API' },
+  { id: 'proxy', icon: ArrowRightLeft, title: '反向代理', detail: '转发给后端' },
+  { id: 'static', icon: Files, title: '静态网站', detail: '托管本地文件' },
+  { id: 'mixed', icon: Layers3, title: '混合站点', detail: '静态前端 + API' },
 ]
 const kind = ref('proxy')
 const files = computed(() => kind.value !== 'proxy')
@@ -141,7 +142,9 @@ function save() {
     <div class="site-kinds" role="group" aria-label="网站类型">
       <button v-for="k in kinds" :key="k.id" type="button" :aria-pressed="kind === k.id"
               @click="kind = k.id">
-        {{ k.title }}<small>{{ k.detail }}</small>
+        <component :is="k.icon" :size="18" aria-hidden="true"/>
+        <span>{{ k.title }}<small>{{ k.detail }}</small></span>
+        <CircleCheck v-if="kind === k.id" class="site-selected" :size="15" aria-hidden="true"/>
       </button>
     </div>
     <div class="net-grid">
@@ -205,10 +208,12 @@ function save() {
       <b>{{ listenerId ? '复用监听' : '新增监听' }}{{ proxy ? (serviceId ? ' · 复用服务' : ' · 新增服务') : '' }} · 新增 {{ additions.length }} 条路由</b>
       <div v-if="entrance">
         <code>{{ entrance.id }}</code>
+        <ArrowRight :size="13" aria-hidden="true"/>
         <span>{{ entrance.protocol }}://{{ host }}:{{ entrance.port }}</span>
       </div>
       <div v-for="r in additions" :key="r.id">
         <code>{{ r.pathPrefix }}</code>
+        <ArrowRight :size="13" aria-hidden="true"/>
         <span>{{ r.action === 'static' ? 'sites/' + r.mount : r.serviceId }}{{ r.stripPrefix ? ' · 去前缀' : '' }}{{ r.spa ? ' · SPA' : '' }}</span>
       </div>
     </div>
@@ -228,7 +233,11 @@ function save() {
   gap: 9px;
 }
 .site-kinds button {
-  display: block;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  position: relative;
+  gap: 10px;
   padding: 12px;
   background: transparent;
   color: inherit;
@@ -237,25 +246,34 @@ function save() {
   line-height: 1.5;
   text-align: left;
   border-radius: 10px;
-  border: 1px solid var(--line, #dfe6e3);
-  transition: background .15s, border-color .15s;
+  border: 1px solid var(--net-stroke);
+  transition: box-shadow .15s;
 }
-.site-kinds button:hover { border-color: #76998c }
+.site-kinds button:hover { border-color:#9eb9f0;box-shadow:0 2px 5px #2359ce0d }
 .site-kinds button[aria-pressed="true"] {
-  color: var(--green, #156151);
-  background: var(--soft, #edf7f2);
+  color: var(--net-accent);
+  background: var(--net-tone);
   border-color: currentColor;
 }
+.site-selected { position:absolute;top:10px;right:10px }
 .site-kinds small { display: block; font-size: 12px; font-weight: 450; opacity: .8; margin-top: 2px; }
 .site-socket { grid-template-columns: 1fr 1.8fr 1fr; }
 .site-summary {
-  background: var(--soft, #f1f6f3);
-  padding: 14px;
+  background: var(--hover, #f6f9ff);
+  padding: 13px 15px;
+  border:1px solid #dce7fd;
   border-radius: 10px;
-  color: var(--green, #195b4d);
+  color: var(--navy, #153a84);
   font-size: 13px;
 }
-.site-summary div { display: flex; justify-content: space-between; gap: 12px; padding-top: 8px; overflow-wrap: anywhere; }
+.site-summary div { display:grid; grid-template-columns:minmax(0,1fr) 14px minmax(0,1.65fr);align-items:center;gap:8px;padding-top:8px;overflow-wrap:anywhere }
+.site-summary b { color:var(--net-accent) }
+.site-summary svg { color:#829cca }
+.site-summary code { font-size:12px }
+@media(max-width:620px) {
+  .site-kinds button { flex-direction:column;justify-content:center;gap:5px;text-align:center;padding:10px 4px }
+  .site-selected { display:none }
+}
 .site-summary span { text-align: right; }
 @media (max-width: 480px) {
   .site-kinds button { font-size: 13px; padding: 9px 3px; text-align: center; }

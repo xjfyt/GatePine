@@ -69,6 +69,6 @@ function save() {
 </template>
 
 <style scoped>
-.net-certs{display:flex;flex-wrap:wrap;gap:12px;padding:14px;border-radius:10px;background:var(--soft,#f5f8f6)}
+.net-certs{display:flex;flex-wrap:wrap;gap:12px;padding:14px;border-radius:10px;background:var(--soft,#edf3ff)}
 .net-certs b{font-weight:600;width:100%}
 </style>

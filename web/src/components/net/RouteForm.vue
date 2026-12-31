@@ -189,11 +189,12 @@ function submit() {
 </template>
 
 <style scoped>
-summary{cursor:pointer;font-weight:550;font-size:13px}
+details{border:1px solid var(--net-stroke);border-radius:9px;background:var(--hover,#f6f9ff);padding:11px 14px}
+summary{cursor:pointer;font-weight:550;font-size:13px;color:var(--navy,#153a84)}
 .conditions{margin-top:12px}
 textarea{font:13px/1.6 ui-monospace,monospace;resize:vertical}
-.choice{display:flex;gap:4px;background:var(--soft,#eff3f1);padding:4px;border-radius:10px}
-.choice button{flex:1;cursor:pointer;background:transparent;border:0;border-radius:7px;padding:8px 0;color:inherit;font:inherit;font-size:13px}
-.choice button[aria-pressed=true]{background:white;color:#145543;box-shadow:0 1px 4px #25433420;font-weight:600}
+.choice{display:flex;gap:4px;background:var(--soft,#edf3ff);padding:4px;border-radius:10px}
+.choice button{flex:1;cursor:pointer;background:transparent;border:0;border-radius:7px;padding:8px 0;color:var(--net-muted);font:inherit;font-size:13px}
+.choice button[aria-pressed=true]{background:white;color:var(--blue, #2359ce);box-shadow:0 1px 4px #153a8420;font-weight:600}
 .policies{display:flex;align-items:center;flex-wrap:wrap;gap:8px 15px;font-size:13px}
 </style>

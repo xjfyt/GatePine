@@ -126,8 +126,8 @@ async function simulate() {
 
 <style scoped>
 textarea{font:13px/1.6 ui-monospace,monospace;resize:vertical}
-.sim-result{background:var(--soft,#eff6f1);border-radius:12px;padding:16px;font-size:13px;line-height:1.7;overflow-wrap:anywhere}
-.sim-result strong{font-size:14px;color:var(--primary,#156248)}
+.sim-result{background:var(--soft,#edf3ff);border-radius:12px;padding:16px;font-size:13px;line-height:1.7;overflow-wrap:anywhere}
+.sim-result strong{font-size:14px;color:var(--navy,#153a84)}
 .sim-result dl{display:grid;grid-template-columns:66px minmax(0,1fr);margin:10px 0 0}
 .sim-result dt{opacity:.76}
 .sim-result dd{margin:0;font-family:ui-monospace,monospace}

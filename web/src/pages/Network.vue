@@ -61,6 +61,13 @@ const selected = ref<Row>()
 const route = ref<Route>()
 const service = computed(() => config.value.services.find(s => s.id === selected.value?.id))
 const listener = computed(() => config.value.listeners.find(l => l.id === selected.value?.id))
+const panelIcon = computed(() => {
+  const type = panel.value
+  if (!type || type === 'details') return meta.value.icon
+  if (type === 'simulate') return CirclePlay
+  if (type === 'remove') return Trash2
+  return section[type].icon
+})
 const panelTitle = computed(() => {
   if (!panel.value) return ''
   if (panel.value === 'details') return selected.value?.name
@@ -177,7 +184,7 @@ function remove() {
 <template>
   <div v-if="meta" class="net-area">
     <div class="net-title">
-      <p><span class="net-total">{{ rows.length }} 个{{ meta.singular }}</span>{{ meta.description }}</p>
+      <p><span class="net-total">{{ rows.length }} {{ page==='routes' ? '条' : '个' }}{{ meta.singular }}</span>{{ meta.description }}</p>
       <div class="net-buttons">
         <button v-if="page === 'routes' || page === 'sites'" type="button" class="btn"
           :disabled="!config.listeners.length" @click="open('simulate')">
@@ -195,6 +202,7 @@ function remove() {
           <Search :size="16"/>
           <input v-model="search" type="search" :placeholder="'搜索'+meta.singular+'、地址或关联资源'" :aria-label="'搜索'+meta.singular">
         </div>
+        <span v-if="protocol || search" class="net-matches" aria-live="polite">{{ filtered.length }} 项匹配</span>
         <select v-model="protocol" aria-label="筛选协议">
           <option value="">全部协议</option>
           <option v-for="p in protoList" :key="p" :value="p">{{ p.toUpperCase() }}</option>
@@ -221,24 +229,29 @@ function remove() {
       <div v-else class="net-table">
         <table>
           <thead><tr>
-            <th v-for="column in meta.columns" :key="column">{{ column }}</th>
-            <th>操作</th>
+            <th scope="col" v-for="column in meta.columns" :key="column">{{ column }}</th>
+            <th scope="col">操作</th>
           </tr></thead>
           <tbody>
             <tr v-for="row in visible" :key="row.id">
               <td>
-                <button class="net-link" :title="row.name" @click="open('details',row)">{{ row.name }}</button>
-                <small>{{ row.firstHint }}</small>
+                <div class="net-id">
+                  <span class="net-id-symbol"><component :is="meta.icon" :size="16" aria-hidden="true"/></span>
+                  <div>
+                    <button class="net-link" :title="row.name" @click="open('details',row)">{{ row.name }}</button>
+                    <small>{{ row.firstHint }}</small>
+                  </div>
+                </div>
               </td>
               <td>
                 <span class="net-protocol" :class="'net-'+row.protocol">{{ row.protocol.toUpperCase() }}</span>
                 <small :title="row.secondHint">{{ row.secondHint }}</small>
               </td>
-              <td>
+              <td :data-label="meta.columns[2]">
                 <span class="net-val" :title="row.label">{{ row.label }}</span>
                 <small :title="row.sublabel">{{ row.sublabel }}</small>
               </td>
-              <td>
+              <td :data-label="meta.columns[3]">
                 <span class="net-val" :title="row.end">{{ row.end }}</span>
                 <small :title="row.endHint">{{ row.endHint }}</small>
               </td>
@@ -266,7 +279,12 @@ function remove() {
 
     <dialog ref="dialog" class="net-dialog" aria-labelledby="net-dialog-heading" @cancel.prevent="close">
       <div class="net-dialog-head">
-        <h2 id="net-dialog-heading">{{ panelTitle }}</h2>
+        <h2 id="net-dialog-heading">
+          <span class="net-heading-icon" :class="{alert:panel==='remove'}">
+            <component :is="panelIcon" :size="17" aria-hidden="true"/>
+          </span>
+          {{ panelTitle }}
+        </h2>
         <button type="button" class="net-icon" aria-label="关闭" @click="close"><X :size="18"/></button>
       </div>
       <SiteWizard v-if="panel==='sites'" :config="config" @save="save" @cancel="close"/>
@@ -338,10 +356,12 @@ function remove() {
   gap:16px;
   margin-bottom:16px;
 }
-.net-title p { font-size:14px;line-height:1.65;color:var(--net-muted);margin-top:0 }
+.net-title p { font-size:13px;line-height:1.65;color:var(--net-muted);margin-top:0 }
 .net-total {
   background:var(--net-tone);
-  border-radius:7px;
+  border-radius:6px;
+  font-weight:560;
+  white-space:nowrap;
   min-width:24px;
   margin-right:10px;
   padding:3px 7px;
@@ -353,8 +373,8 @@ function remove() {
 .net-buttons { flex-wrap:wrap }
 .net-panel {
   border:1px solid var(--net-stroke);
-  border-radius:14px;
-  box-shadow:0 2px 4px #18312904;
+  border-radius:12px;
+  box-shadow:var(--shadow);
   overflow:hidden;
   background:white;
 }
@@ -365,7 +385,7 @@ function remove() {
   text-align:center;
   padding:76px 20px 90px;
   min-height:338px;
-  background:radial-gradient(ellipse 240px 100px at 50% 31%,#eaf7ef77,transparent);
+  background:radial-gradient(ellipse 240px 100px at 50% 31%,#e4efff80,transparent);
 }
 .net-motif {
   position:relative;
@@ -373,37 +393,39 @@ function remove() {
   place-items:center;
   width:56px;
   height:56px;
-  border:1px solid #d8e6df;
+  border:1px solid #d9e4fb;
   border-radius:17px;
   color:var(--net-accent);
-  box-shadow:0 5px 15px #1b543f0d;
-  background:linear-gradient(165deg,#fff,#f1f8f4);
+  box-shadow:0 5px 15px #2359ce11;
+  background:linear-gradient(165deg,#fff,#edf3ff);
 }
 .net-motif::before,.net-motif::after {
   content:"";
   width:62px;
-  border-bottom:1px dashed #c9d9d2;
+  border-bottom:1px dashed #cbd8f0;
   position:absolute;
   left:-74px;
 }
 .net-motif::after { left:66px }
 .net-empty h3 { font-weight:610;font-size:17px;margin-top:18px }
 .net-empty p { color:var(--net-muted);font-size:13px;line-height:1.75;max-width:370px;margin:6px auto 20px }
-.net-tools { padding:16px;border-bottom:1px solid var(--net-stroke);justify-content:space-between }
+.net-tools { padding:16px;border-bottom:1px solid var(--subline,#ebeff6) }
+.net-matches { font-size:12px;color:var(--net-muted) }
 .net-tools select { width:auto;min-width:102px }
-.net-search { position:relative;flex:1;max-width:340px }
+.net-search { position:relative;flex:1;min-width:0;max-width:350px;margin-right:auto }
 .net-search svg { position:absolute;top:50%;transform:translateY(-50%);left:11px;color:var(--net-muted) }
 .net-search input[type=search] { padding-left:34px }
 .net-table { overflow-x:auto }
 .net-table table { width:100%;min-width:715px;table-layout:fixed;border-collapse:collapse }
 .net-table :is(th,td) { height:auto;padding:15px 17px;vertical-align:middle;text-align:left;line-height:1.5;font-size:13px }
-.net-table th { background:#f8faf9;font-size:12px;font-weight:520;color:var(--net-muted);padding-block:11px }
-.net-table th:nth-child(2) { width:17% }
+.net-table th { background:#f8fafe;font-size:12px;font-weight:520;color:var(--net-muted);padding-block:11px }
+.net-table th:first-child { width:25% }
+.net-table th:nth-child(2) { width:16% }
 .net-table th:nth-child(3) { width:26% }
 .net-table th:last-child { text-align:right;width:160px }
-.net-table td { border-top:1px solid var(--net-stroke) }
+.net-table td { border-top:1px solid var(--subline,#ebeff6) }
 .net-table tr:last-child td { border-bottom:0 }
-.net-table tbody tr:hover { background:#f9fcfa }
+.net-table tbody tr:hover { background:var(--hover,#f6f9ff) }
 .net-table :is(small,.net-val,.net-link) {
   display:block;
   max-width:100%;
@@ -413,26 +435,61 @@ function remove() {
 }
 .net-table small { margin-top:4px;font-size:12px;color:var(--net-muted) }
 .net-table small:empty { display:none }
-.net-link { color:inherit;font-size:14px;font-weight:600;border:0;padding:0;background:none }
+.net-link { color:var(--text);font-size:14px;font-weight:600;border:0;padding:0;background:none }
+.net-id { display:flex;align-items:center;gap:11px }
+.net-id > div { min-width:0 }
+.net-id-symbol { display:grid;place-items:center;width:31px;height:31px;flex:none;border-radius:9px;background:var(--net-tone);color:var(--net-accent) }
 .net-link:hover { color:var(--net-accent);text-decoration:underline;text-underline-offset:3px }
 .net-protocol {
   display:inline-block;
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
   font-size:11px;
   font-weight:650;
   letter-spacing:.02em;
-  color:#576761;
-  background:#eff3f1;
+  color:#305da8;
+  background:#edf3ff;
   border-radius:5px;
   padding:3px 7px;
 }
-.net-https,.net-tls { color:#17644b;background:#e5f4eb }
-.net-tcp,.net-h2c { color:#415e91;background:#eaf0fa }
-.net-udp { color:#7a5797;background:#f5effb }
+.net-https,.net-tls { color:#244cb1;background:#e8eeff }
+.net-tcp,.net-h2c { color:#45527a;background:#edf1fa }
+.net-udp { color:#654cae;background:#f2effe }
 .net-actions { gap:2px;justify-content:flex-end }
 .net-pages { justify-content:flex-end;padding:9px 16px;font-size:13px;border-top:1px solid var(--net-stroke) }
 .net-pages span { margin-right:auto;color:var(--net-muted) }
-@media(max-width:560px) {
-  .net-tools { padding:12px }
+@media(max-width:1130px) {
+  .net-table :is(th,td) { padding-inline:12px }
+  .net-table th:last-child { width:150px }
+  .net-id-symbol { display:none }
+}
+@media(max-width:760px) {
+  .net-title { gap:12px }
+  .net-tools { padding:12px;flex-wrap:wrap }
   .net-tools select { min-width:88px }
+  .net-matches { order:3;width:100% }
+  .net-table table,.net-table tbody { display:block;min-width:0 }
+  .net-table thead { position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%) }
+  .net-table tbody tr {
+    display:grid;
+    grid-template-columns:minmax(0,1fr) minmax(92px,0.6fr);
+    gap:12px;
+    align-items:start;
+    padding:15px;
+  }
+  .net-table tr td { min-width:0;padding:0;border:0 }
+  .net-table td:nth-child(2) { text-align:right }
+  .net-table td[data-label] { grid-column:1/-1;display:grid;grid-template-columns:70px minmax(0,1fr);column-gap:8px }
+  .net-table td[data-label]::before { content:attr(data-label);grid-column:1;grid-row:1/3;align-self:start;color:var(--net-muted);font-size:12px;line-height:1.7 }
+  .net-table td[data-label] > * { grid-column:2 }
+  .net-table td:last-child { grid-column:1/-1 }
+  .net-id-symbol { display:grid }
+  .net-actions { gap:8px }
+  .net-actions .net-icon { width:36px;height:36px;background:var(--hover,#f6f9ff) }
+  .net-empty { min-height:290px;padding:56px 18px }
+}
+@media(max-width:410px) {
+  .net-tools select { min-width:84px;padding-inline:6px }
+  .net-search input[type=search] { padding-right:5px }
+  .net-table td:nth-child(1) .net-id-symbol { display:none }
 }
 </style>

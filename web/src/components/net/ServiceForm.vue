@@ -107,13 +107,13 @@ function save() {
 </template>
 
 <style scoped>
-.net-nodes{border:1px solid var(--line,#dfe7e3);border-radius:11px;padding:14px;display:grid;gap:12px}
+.net-nodes{border:1px solid var(--line,#dfe5ef);border-radius:11px;padding:14px;display:grid;gap:12px}
 .net-node-heading{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .net-node-heading strong{font-size:14px}
 .net-node{display:grid;grid-template-columns:2fr 1fr .95fr auto auto;align-items:end;gap:9px}
 .net-node .net-check,.net-node .net-icon{min-height:36px}
 @media(max-width:640px){
-  .net-node{grid-template-columns:1fr 1fr auto;border-top:1px solid var(--line,#dfe7e3);padding-top:10px}
+  .net-node{grid-template-columns:1fr 1fr auto;border-top:1px solid var(--line,#dfe5ef);padding-top:10px}
   .net-node label:first-child{grid-column:1/-1}
   .net-node label:nth-child(4){grid-column:1/3}
 }
