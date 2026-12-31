@@ -1,0 +1,238 @@
+//! Administrative HTTP surface. Authentication precedes request body extraction.
+use crate::{
+    auth::{self, Auth, Identity},
+    model::Config,
+    routing,
+    runtime::Runtime,
+    tls,
+};
+use axum::{
+    Extension, Json, Router,
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+type Shared = State<Arc<Runtime>>;
+type Output = Result<Json<Value>, Error>;
+struct Error(StatusCode, String);
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error":self.1}))).into_response()
+    }
+}
+impl From<anyhow::Error> for Error {
+    fn from(e: anyhow::Error) -> Self {
+        let status = if e.is::<crate::history::Conflict>() || e.to_string().contains("版本已更新")
+        {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::UNPROCESSABLE_ENTITY
+        };
+        Self(status, format!("{e:#}"))
+    }
+}
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, Error> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| Error(StatusCode::INTERNAL_SERVER_ERROR, "后台任务中断".to_owned()))?
+        .map_err(Into::into)
+}
+fn denied() -> Error {
+    Error(StatusCode::FORBIDDEN, "没有此操作权限".into())
+}
+fn writable(id: &Identity) -> Result<(), Error> {
+    if id.role == "viewer" {
+        Err(denied())
+    } else {
+        Ok(())
+    }
+}
+async fn protected(State(auth): State<Arc<Auth>>, mut req: Request, next: Next) -> Response {
+    let identity = match auth.authenticate(req.headers()).await {
+        Ok(identity) => identity,
+        Err(res) => return res,
+    };
+    req.extensions_mut().insert(Arc::new(identity));
+    next.run(req).await
+}
+async fn config(State(rt): Shared) -> Json<Value> {
+    let s = rt.snapshot();
+    Json(json!({"revision":s.revision,"config":s.config.as_ref(),"ready":s.ready}))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Change {
+    base_revision: u64,
+    config: Config,
+    #[serde(default)]
+    reason: String,
+}
+async fn preview(State(rt): Shared, Json(input): Json<Change>) -> Output {
+    let result = rt
+        .preview(input.base_revision, input.config.clone())
+        .await?;
+    Ok(Json(
+        json!({"changes":result.changes,"warnings":result.warnings,"config":input.config}),
+    ))
+}
+async fn simulate(Json(input): Json<Value>) -> Output {
+    blocking(move || routing::simulate(input)).await.map(Json)
+}
+async fn publish(
+    State(rt): Shared,
+    Extension(id): Extension<Arc<Identity>>,
+    Json(input): Json<Change>,
+) -> Output {
+    writable(&id)?;
+    let (revision, cfg) = rt
+        .publish(
+            input.base_revision,
+            input.config,
+            id.username.clone(),
+            input.reason,
+        )
+        .await?;
+    Ok(Json(
+        json!({"revision":revision,"config":cfg.as_ref(),"ready":true}),
+    ))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Restore {
+    base_revision: u64,
+    revision: u64,
+    reason: String,
+}
+async fn rollback(
+    State(rt): Shared,
+    Extension(id): Extension<Arc<Identity>>,
+    Json(input): Json<Restore>,
+) -> Output {
+    writable(&id)?;
+    let store = rt.history.clone();
+    let cfg = blocking(move || store.load(input.revision)).await?;
+    let reason = format!("恢复版本 {} · {}", input.revision, input.reason);
+    let (revision, cfg) = rt
+        .publish(input.base_revision, cfg, id.username.clone(), reason)
+        .await?;
+    Ok(Json(
+        json!({"revision":revision,"config":cfg.as_ref(),"ready":true}),
+    ))
+}
+async fn revisions(State(rt): Shared) -> Output {
+    blocking(move || rt.history.list()).await.map(Json)
+}
+async fn revision(State(rt): Shared, Path(number): Path<u64>) -> Output {
+    let cfg = blocking(move || rt.history.load(number)).await?;
+    Ok(Json(json!({"revision":number,"config":cfg})))
+}
+async fn audit(State(rt): Shared, Extension(auth): Extension<Arc<Auth>>) -> Output {
+    let mut events = blocking(move || {
+        let mut entries = rt.history.audit()?;
+        entries.extend(auth.recent_audit()?);
+        Ok(entries)
+    })
+    .await?;
+    events.sort_by(|a, b| b["createdAt"].as_str().cmp(&a["createdAt"].as_str()));
+    events.truncate(300);
+    Ok(Json(Value::Array(events)))
+}
+async fn metrics(State(rt): Shared) -> Json<Value> {
+    let mut view = rt.metrics.snapshot();
+    view["health"] = rt.pool.health(&rt.config());
+    view["ready"] = json!(rt.snapshot().ready);
+    Json(view)
+}
+async fn prometheus(State(rt): Shared) -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        rt.metrics.prometheus(),
+    )
+}
+async fn certificates(State(rt): Shared) -> Output {
+    blocking(move || tls::info(&rt.certs, &rt.config()))
+        .await
+        .map(Json)
+}
+async fn import(
+    State(rt): Shared,
+    Extension(id): Extension<Arc<Identity>>,
+    Json(body): Json<Value>,
+) -> Output {
+    if id.role != "admin" {
+        return Err(denied());
+    }
+    let cert = blocking(move || {
+        let cert = tls::import(&rt.certs, body)?;
+        rt.history
+            .event(&id.username, "certificate.import", &cert.id)?;
+        Ok(cert)
+    })
+    .await?;
+    Ok(Json(json!(cert)))
+}
+pub fn router(rt: Arc<Runtime>, auth: Arc<Auth>) -> Router {
+    let routes = Router::new()
+        .route("/config", get(config))
+        .route("/simulate", post(simulate))
+        .route("/preview", post(preview))
+        .route("/publish", post(publish))
+        .route("/revisions", get(revisions))
+        .route("/revisions/{revision}", get(revision))
+        .route("/rollback", post(rollback))
+        .route("/metrics", get(metrics))
+        .route("/metrics/prometheus", get(prometheus))
+        .route("/audit", get(audit))
+        .route("/certificates", get(certificates))
+        .route("/certificates/import", post(import))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(Extension(auth.clone()))
+        .layer(middleware::from_fn_with_state(auth.clone(), protected))
+        .with_state(rt.clone())
+        .merge(auth::router(auth))
+        .fallback(|| async { Error(StatusCode::NOT_FOUND, "未知管理接口".into()) });
+    Router::new()
+        .nest("/admin/v1", routes)
+        .route(
+            "/healthz",
+            get(move || async move {
+                if rt.snapshot().ready {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        )
+        .fallback(get(crate::console::render))
+        .layer(middleware::map_response(security_headers))
+}
+async fn security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'"));
+    headers.insert(
+        "x-request-id",
+        HeaderValue::from_str(&uuid::Uuid::new_v4().to_string()).unwrap(),
+    );
+    response
+}
