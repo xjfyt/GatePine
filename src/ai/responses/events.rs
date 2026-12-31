@@ -1,0 +1,151 @@
+//! Responses has named SSE events and a terminal response object, unlike
+//! Chat's [DONE] marker. Reuse the same bounded line and data parser.
+use super::{Output, TIMEOUT};
+use crate::ai::adapters::sse::Parser;
+use anyhow::{Result, bail, ensure};
+use axum::body::{Body, BodyDataStream, Bytes};
+use futures_util::{StreamExt, stream};
+use serde_json::{Value, json};
+use tokio::time::timeout;
+
+struct Decoder {
+    body: BodyDataStream,
+    pending: Bytes,
+    parser: Parser,
+    output: Output,
+    sequence: u64,
+    usage: crate::llm::StreamUsage,
+}
+
+fn index(value: &Value, name: &str) -> Result<u64> {
+    match value.get(name) {
+        None => Ok(0),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n <= u32::MAX as u64)
+            .ok_or_else(|| anyhow::anyhow!("invalid event index")),
+    }
+}
+
+impl Decoder {
+    fn event(&mut self) -> Result<(Bytes, bool)> {
+        let bytes = &self.parser.data;
+        ensure!(crate::ai::json_within_budget(bytes, 16_384));
+        let value: Value = serde_json::from_slice(bytes)?;
+        self.parser.data.clear();
+        ensure!(value["error"].is_null());
+        let Some(kind) = value["type"].as_str() else {
+            bail!("missing event type")
+        };
+        let mut out = json!({"type":kind,"sequence_number":self.sequence});
+        self.sequence += 1;
+        let mut done = false;
+        match kind {
+            "response.created"
+            | "response.in_progress"
+            | "response.completed"
+            | "response.incomplete" => {
+                let status = match kind {
+                    "response.completed" => "completed",
+                    "response.incomplete" => "incomplete",
+                    _ => "in_progress",
+                };
+                done = status != "in_progress";
+                out["response"] = self.output.project(&value["response"], status)?;
+            }
+            "response.output_item.added" | "response.output_item.done" => {
+                let i = index(&value, "output_index")?;
+                let status = if kind.ends_with(".added") {
+                    "in_progress"
+                } else {
+                    "completed"
+                };
+                out["output_index"] = i.into();
+                out["item"] = self.output.item(&value["item"], i, status)?;
+            }
+            "response.content_part.added"
+            | "response.content_part.done"
+            | "response.output_text.delta"
+            | "response.output_text.done"
+            | "response.refusal.delta"
+            | "response.refusal.done" => {
+                let i = index(&value, "output_index")?;
+                out["output_index"] = i.into();
+                out["content_index"] = index(&value, "content_index")?.into();
+                out["item_id"] = self.output.item_id(i).into();
+                if kind.starts_with("response.content_part.") {
+                    out["part"] = Output::part(&value["part"])?;
+                } else {
+                    let field = if kind.ends_with(".delta") {
+                        "delta"
+                    } else if kind.ends_with("text.done") {
+                        "text"
+                    } else {
+                        "refusal"
+                    };
+                    ensure!(value[field].is_string());
+                    out[field] = value[field].clone();
+                    if kind.starts_with("response.output_text.") {
+                        out["logprobs"] = json!([]);
+                    }
+                }
+            }
+            _ => bail!("unsupported response event"),
+        }
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"event: ");
+        frame.extend_from_slice(kind.as_bytes());
+        frame.extend_from_slice(b"\ndata: ");
+        serde_json::to_writer(&mut frame, &out)?;
+        frame.extend_from_slice(b"\n\n");
+        if done {
+            let usage = &out["response"]["usage"];
+            if let (Some(input), Some(output)) = (
+                usage["input_tokens"].as_u64(),
+                usage["output_tokens"].as_u64(),
+            ) {
+                self.usage.finish(crate::llm::ReportedUsage(input, output));
+            }
+        }
+        Ok((frame.into(), done))
+    }
+
+    async fn next(&mut self) -> Result<(Bytes, bool)> {
+        loop {
+            if self.pending.is_empty() {
+                let Some(frame) = self.body.next().await else {
+                    bail!("incomplete response stream")
+                };
+                self.pending = frame?;
+                tokio::task::consume_budget().await;
+            }
+            for (i, &byte) in self.pending.iter().enumerate() {
+                if self.parser.push(byte)? {
+                    self.pending = self.pending.slice(i + 1..);
+                    return self.event();
+                }
+            }
+            self.pending = Bytes::new();
+        }
+    }
+}
+
+pub(super) fn translate(body: Body, output: Output, usage: crate::llm::StreamUsage) -> Body {
+    let decoder = Decoder {
+        body: body.into_data_stream(),
+        pending: Bytes::new(),
+        parser: Parser::default(),
+        output,
+        sequence: 0,
+        usage,
+    };
+    Body::from_stream(stream::try_unfold(Some(decoder), |state| async move {
+        let Some(mut decoder) = state else {
+            return Ok(None);
+        };
+        match timeout(TIMEOUT, decoder.next()).await {
+            Ok(Ok((bytes, done))) => Ok(Some((bytes, (!done).then_some(decoder)))),
+            _ => Err(std::io::Error::other("AI stream interrupted")),
+        }
+    }))
+}

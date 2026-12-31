@@ -94,6 +94,16 @@ pub fn validate(cfg: &Config) -> Result<()> {
             "AI 目标 {id} 协议不受支持"
         );
         ensure!(
+            matches!(t.task.as_str(), "" | "chat")
+                || (matches!(t.task.as_str(), "embeddings" | "responses")
+                    && t.provider == "openai"),
+            "AI 目标 {id} 的任务无效，embeddings 和 responses 仅支持 openai 协议"
+        );
+        ensure!(
+            t.tpm <= 1_000_000_000,
+            "AI 目标 {id} 每分钟 Token 数不能超过十亿"
+        );
+        ensure!(
             name(&t.alias)
                 && name(&t.model)
                 && !(t.provider == "gemini" && t.model.contains(['/', ':'])),

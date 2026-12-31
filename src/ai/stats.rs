@@ -1,6 +1,7 @@
 //! Per-deployment limits and numeric counters. The publisher owns the set of
 //! keys, so unrecognised client model names never allocate accounting state.
 use crate::model::{AiTarget, Config};
+use http::{HeaderMap, header};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -12,6 +13,26 @@ use tokio::sync::OwnedSemaphorePermit;
 const WINDOW: Duration = Duration::from_secs(60);
 const COOLDOWN: Duration = Duration::from_secs(10);
 const DEFAULT_CONCURRENCY: u16 = 32;
+
+fn retry_delay(headers: &HeaderMap) -> Duration {
+    let mut values = headers.get_all(header::RETRY_AFTER).iter();
+    let Some(raw) = values.next().map(|v| v.as_bytes().trim_ascii()) else {
+        return COOLDOWN;
+    };
+    // Only unambiguous delta seconds. Date strings and duplicates use the
+    // local default. Saturate during parsing so even enormous integers clamp.
+    if values.next().is_some() || raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
+        return COOLDOWN;
+    }
+    let seconds = raw
+        .iter()
+        .fold(0_u64, |n, b| (n * 10 + u64::from(*b - b'0')).min(300));
+    Duration::from_secs(seconds.max(1))
+}
+
+fn ceil_seconds(duration: Duration) -> u64 {
+    duration.as_secs() + u64::from(duration.subsec_nanos() != 0)
+}
 
 #[derive(Default)]
 pub struct Registry {
@@ -39,6 +60,8 @@ impl Entry {
 struct State {
     window_start: Option<Instant>,
     admitted: u32,
+    window_tokens: u64,
+    quota_limited: u64,
     cooldown_until: Option<Instant>,
     active: u16,
     requests: u64,
@@ -50,44 +73,74 @@ struct State {
 }
 
 impl State {
-    fn admit(&mut self, spec: &AiTarget, now: Instant) -> bool {
+    fn remaining(&self, now: Instant) -> Duration {
+        self.window_start
+            .map(|start| WINDOW.saturating_sub(now.saturating_duration_since(start)))
+            .unwrap_or_default()
+    }
+
+    fn available(&mut self, spec: &AiTarget, now: Instant) -> bool {
         let concurrency = match spec.max_concurrency {
             0 => DEFAULT_CONCURRENCY,
             n => n,
         };
-        let fresh = self
-            .window_start
-            .is_none_or(|start| now.saturating_duration_since(start) >= WINDOW);
-        if self.active >= concurrency
-            || self.cooldown_until.is_some_and(|end| end > now)
-            || (!fresh && spec.rpm != 0 && self.admitted >= spec.rpm)
-        {
+        let quota = !self.remaining(now).is_zero()
+            && ((spec.rpm != 0 && self.admitted >= spec.rpm)
+                || (spec.tpm != 0 && self.window_tokens >= u64::from(spec.tpm)));
+        if quota || self.active >= concurrency || self.cooldown_until.is_some_and(|end| end > now) {
             self.limited = self.limited.saturating_add(1);
+            self.quota_limited = self.quota_limited.saturating_add(u64::from(quota));
             return false;
         }
-        if fresh {
+        true
+    }
+
+    fn admit(&mut self, spec: &AiTarget, now: Instant) -> bool {
+        if !self.available(spec, now) {
+            return false;
+        }
+        if self.remaining(now).is_zero() {
             self.window_start = Some(now);
             self.admitted = 0;
+            self.window_tokens = 0;
         }
-        // Count even with RPM disabled, so enabling it mid-window cannot
-        // inadvertently grant a fresh burst.
+        // Count usage even with RPM/TPM disabled. Turning on either limit
+        // mid-window must not grant a fresh burst.
         self.admitted = self.admitted.saturating_add(1);
         self.active += 1;
         self.requests = self.requests.saturating_add(1);
         true
     }
 
-    fn complete(&mut self, status: u16, usage: Option<(u64, u64)>, now: Instant) {
+    fn backoff(&mut self, until: Instant) {
+        self.cooldown_until = Some(self.cooldown_until.map_or(until, |old| old.max(until)));
+    }
+
+    fn complete(
+        &mut self,
+        status: u16,
+        usage: Option<(u64, u64)>,
+        admitted_at: Instant,
+        now: Instant,
+    ) {
         self.active -= 1;
-        if matches!(status, 429 | 503) {
-            self.cooldown_until = Some(now + COOLDOWN);
-        }
         if !(200..300).contains(&status) {
             self.errors = self.errors.saturating_add(1);
         } else if let Some((input, output)) = usage {
             self.input_tokens = self.input_tokens.saturating_add(input);
             self.output_tokens = self.output_tokens.saturating_add(output);
             self.usage_samples = self.usage_samples.saturating_add(1);
+            // TPM is a soft stop for new admissions. We never estimate usage
+            // or interrupt concurrent streams when a report crosses the cap.
+            // A long stream must not consume its successor window's budget.
+            if self.window_start.is_some_and(|start| admitted_at >= start)
+                && !self.remaining(now).is_zero()
+            {
+                self.window_tokens = self
+                    .window_tokens
+                    .saturating_add(input)
+                    .saturating_add(output);
+            }
         }
     }
 
@@ -96,10 +149,15 @@ impl State {
             .cooldown_until
             .map(|end| end.saturating_duration_since(now))
             .unwrap_or_default();
+        let window = self.remaining(now);
         json!({
             "id": id, "requests": self.requests, "errors": self.errors,
             "active": self.active, "limited": self.limited,
-            "cooldownSeconds": remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0),
+            "cooldownSeconds": ceil_seconds(remaining),
+            "windowTokens": if window.is_zero() {0} else {self.window_tokens},
+            "windowRequests": if window.is_zero() {0} else {self.admitted},
+            "windowRemainingSeconds": ceil_seconds(window),
+            "quotaLimited": self.quota_limited,
             "inputTokens": self.input_tokens, "outputTokens": self.output_tokens,
             "usageSamples": self.usage_samples,
         })
@@ -127,13 +185,29 @@ impl Registry {
         *entries = next;
     }
 
+    // This is a quick rejection only, never a reservation. A candidate
+    // passing this test must still acquire a lease after request validation.
+    pub(super) fn can_try(&self, target: &AiTarget) -> bool {
+        let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = entries.get(&target.id).filter(|e| e.same_backend(target)) else {
+            return false;
+        };
+        entry
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .available(&entry.spec, Instant::now())
+    }
+
     pub fn try_acquire(&self, target: &AiTarget) -> Option<Lease> {
         let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
         let entry = entries.get(&target.id).filter(|e| e.same_backend(target))?;
         let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         // Use the live limits even if this request looked up the route before
         // a concurrent publication lowered the deployment's quota.
-        state.admit(&entry.spec, Instant::now()).then(|| Lease {
+        let admitted_at = Instant::now();
+        state.admit(&entry.spec, admitted_at).then(|| Lease {
+            admitted_at,
             state: Some(entry.state.clone()),
             _permit: None,
         })
@@ -172,11 +246,24 @@ impl Registry {
 /// A removed deployment's late reply can only touch its own detached state.
 #[must_use]
 pub struct Lease {
+    admitted_at: Instant,
     state: Option<Arc<Mutex<State>>>,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Lease {
+    // Cooldown starts at the provider's response head, before any attempt
+    // to select a fallback. Local 503s must not penalize a healthy provider.
+    pub(super) fn backoff(&mut self, headers: &HeaderMap) {
+        let until = Instant::now() + retry_delay(headers);
+        if let Some(state) = &self.state {
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .backoff(until);
+        }
+    }
+
     pub fn with_permit(mut self, permit: OwnedSemaphorePermit) -> Self {
         self._permit = Some(permit);
         self
@@ -188,10 +275,12 @@ impl Lease {
 
     fn release(&mut self, status: u16, usage: Option<(u64, u64)>) {
         if let Some(state) = self.state.take() {
-            state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .complete(status, usage, Instant::now());
+            state.lock().unwrap_or_else(|e| e.into_inner()).complete(
+                status,
+                usage,
+                self.admitted_at,
+                Instant::now(),
+            );
         }
     }
 }
@@ -231,7 +320,7 @@ mod tests {
             assert!(state.admit(&target, now));
         }
         assert!(!state.admit(&target, now));
-        state.complete(200, None, now);
+        state.complete(200, None, now, now);
         assert!(state.admit(&target, now));
         assert_eq!(state.active, 32);
         assert_eq!(state.requests, 33);
@@ -243,7 +332,7 @@ mod tests {
         let mut target = AiTarget::default();
         let start = Instant::now();
         assert!(state.admit(&target, start));
-        state.complete(502, None, start);
+        state.complete(502, None, start, start);
         target.rpm = 1;
         assert!(!state.admit(&target, start + WINDOW - Duration::from_nanos(1)));
         assert!(state.admit(&target, start + WINDOW));
@@ -260,8 +349,9 @@ mod tests {
             let t = Instant::now();
             assert!(state.admit(&spec, t));
             assert!(state.admit(&spec, t));
-            state.complete(status, Some((100, 200)), t);
-            state.complete(200, None, t);
+            state.backoff(t + COOLDOWN);
+            state.complete(status, Some((100, 200)), t, t);
+            state.complete(200, None, t, t);
             let just_before = t + COOLDOWN - Duration::from_millis(1);
             assert!(!state.admit(&spec, just_before));
             assert_eq!(state.row("x", just_before)["cooldownSeconds"], 1);
@@ -338,7 +428,9 @@ mod tests {
         let mut backup = first.clone();
         backup.id = "chat-eu".into();
         cfg.ai_targets.insert(0, backup.clone());
-        registry.try_acquire(&first).unwrap().finish(429, None);
+        let mut lease = registry.try_acquire(&first).unwrap();
+        lease.backoff(&HeaderMap::new());
+        lease.finish(429, None);
         registry.reconcile(&cfg);
         assert!(registry.try_acquire(&first).is_none());
         registry.try_acquire(&backup).unwrap().finish(200, None);
@@ -374,5 +466,119 @@ mod tests {
         assert!(registry.snapshot(&empty).is_none());
         assert!(registry.try_acquire(&cfg.ai_targets[0]).is_none());
         assert!(registry.entries.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn window_reports_expiry_and_late_streams_only_charge_their_admission_window() {
+        let now = Instant::now();
+        let mut s = State::default();
+        let spec = AiTarget {
+            tpm: 10,
+            ..Default::default()
+        };
+        assert_eq!(s.row("x", now)["windowRemainingSeconds"], 0);
+        for _ in 0..3 {
+            assert!(s.admit(&spec, now));
+        }
+        s.complete(200, Some((7, 4)), now, now);
+        assert!(!s.admit(&spec, now));
+        let before = s.row("x", now + WINDOW - Duration::from_nanos(1));
+        assert_eq!(before["windowRemainingSeconds"], 1);
+        assert_eq!(before["windowTokens"], 11);
+        assert_eq!(before["windowRequests"], 3);
+        assert_eq!(before["quotaLimited"], 1);
+        let boundary = now + WINDOW;
+        s.complete(200, Some((2, 1)), now, boundary);
+        let expired = s.row("x", boundary);
+        for field in ["windowTokens", "windowRequests", "windowRemainingSeconds"] {
+            assert_eq!(expired[field], 0);
+        }
+        assert!(s.admit(&spec, boundary));
+        s.complete(200, Some((80, 90)), now, boundary);
+        let row = s.row("x", boundary);
+        assert_eq!(row["inputTokens"], 89);
+        assert_eq!(row["outputTokens"], 95);
+        assert_eq!(row["windowTokens"], 0);
+        assert_eq!(row["windowRequests"], 1);
+        assert_eq!(row["windowRemainingSeconds"], 60);
+        assert_eq!(row["active"], 1);
+        s.complete(200, Some((4, 6)), boundary, boundary);
+        assert!(!s.admit(&spec, boundary));
+        assert_eq!(s.quota_limited, 2);
+    }
+
+    #[test]
+    fn live_soft_token_limit_preserves_reported_usage_on_reload() {
+        let (registry, mut cfg) = setup();
+        let old = cfg.ai_targets[0].clone();
+        assert!(registry.can_try(&old));
+        let inflight = registry.try_acquire(&old).unwrap();
+        registry
+            .try_acquire(&old)
+            .unwrap()
+            .finish(200, Some((40, 1)));
+        cfg.ai_targets[0].tpm = 50;
+        cfg.ai_targets[0].task = "chat".into();
+        registry.reconcile(&cfg);
+        assert!(registry.can_try(&old));
+        inflight.finish(200, Some((8, 1)));
+        // The final check must handle quota exhaustion during encoding.
+        assert!(registry.try_acquire(&old).is_none());
+        assert!(!registry.can_try(&cfg.ai_targets[0]));
+        let report = registry.snapshot(&cfg).unwrap();
+        let row = &report["targets"][0];
+        assert_eq!(row["requests"], 2);
+        assert_eq!(row["windowTokens"], 50);
+        assert_eq!(row["active"], 0);
+        assert_eq!(row["quotaLimited"], 2);
+        cfg.ai_targets[0].tpm = 51;
+        registry.reconcile(&cfg);
+        registry.try_acquire(&old).unwrap().finish(200, None);
+        registry
+            .try_acquire(&old)
+            .unwrap()
+            .finish(500, Some((80, 80)));
+        registry
+            .try_acquire(&old)
+            .unwrap()
+            .finish(200, Some((u64::MAX, 3)));
+        let report = registry.snapshot(&cfg).unwrap();
+        let row = &report["targets"][0];
+        assert_eq!(row["windowRequests"], 5);
+        assert_eq!(row["windowTokens"], u64::MAX);
+        assert_eq!(row["usageSamples"], 3);
+        assert_eq!(row["errors"], 1);
+    }
+
+    #[test]
+    fn retry_after_clamps_seconds_and_never_shrinks_existing_delay() {
+        let mut h = HeaderMap::new();
+        assert_eq!(retry_delay(&h), COOLDOWN);
+        for (raw, expected) in [
+            ("0", 1),
+            (" 009 ", 9),
+            ("299", 299),
+            ("301", 300),
+            ("184467440737095516160", 300),
+            ("-1", 10),
+            ("", 10),
+            ("1.5", 10),
+            ("1,5", 10),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", 10),
+        ] {
+            h.insert(header::RETRY_AFTER, raw.parse().unwrap());
+            assert_eq!(retry_delay(&h), Duration::from_secs(expected));
+        }
+        h.insert(header::RETRY_AFTER, "2".parse().unwrap());
+        h.append(header::RETRY_AFTER, "3".parse().unwrap());
+        assert_eq!(retry_delay(&h), COOLDOWN);
+        let mut s = State::default();
+        let now = Instant::now();
+        s.backoff(now + Duration::from_secs(50));
+        s.backoff(now + COOLDOWN);
+        assert_eq!(s.row("x", now)["cooldownSeconds"], 50);
+        assert!(!s.admit(&AiTarget::default(), now));
+        assert_eq!(s.quota_limited, 0);
+        assert_eq!(s.limited, 1);
     }
 }

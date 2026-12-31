@@ -158,15 +158,15 @@ async fn catalog_and_selection_obey_route_and_service_acl() {
     assert_eq!(catalog["data"].as_array().unwrap().len(), 1);
     assert_eq!(catalog["data"][0]["id"], "demo");
     assert_eq!(
-        match_model(&snap, route, peer, "demo", false).unwrap(),
+        match_model(&snap, route, peer, "demo", Task::Chat).unwrap(),
         [&snap.config.ai_targets[0]]
     );
     assert_eq!(
-        match_model(&snap, route, peer, "private-only", false).unwrap_err(),
+        match_model(&snap, route, peer, "private-only", Task::Chat).unwrap_err(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        match_model(&snap, route, peer, "unrelated", false).unwrap_err(),
+        match_model(&snap, route, peer, "unrelated", Task::Chat).unwrap_err(),
         StatusCode::NOT_FOUND
     );
 }
@@ -176,11 +176,23 @@ fn count_only_structural_separators_and_validate_request_shape() {
     let sample = serde_json::to_vec(&json!({"text":"a, \"[b]{c}\\","ids":[1,2]})).unwrap();
     assert!(json_within_budget(&sample, 4));
     assert!(!json_within_budget(&sample, 3));
-    assert!(request_shape(&json!({"model":"m","messages":[]}), false).is_none());
-    assert!(request_shape(&json!({"model":"m","messages":[{}],"stream":"true"}), false).is_none());
-    assert!(request_shape(&json!({"model":"m","input":"a","stream":true}), true).is_none());
+    assert!(request_shape(&json!({"model":"m","messages":[]}), Task::Chat).is_none());
+    assert!(
+        request_shape(
+            &json!({"model":"m","messages":[{}],"stream":"true"}),
+            Task::Chat
+        )
+        .is_none()
+    );
+    assert!(
+        request_shape(
+            &json!({"model":"m","input":"a","stream":true}),
+            Task::Embeddings
+        )
+        .is_none()
+    );
     assert_eq!(
-        request_shape(&json!({"model":"m","messages":[{}]}), false),
+        request_shape(&json!({"model":"m","messages":[{}]}), Task::Chat),
         Some(("m", false))
     );
 }
@@ -225,4 +237,102 @@ fn instance_limit_is_a_bounded_positive_integer() {
     for invalid in ["", "0", "-1", "1025", "32.0", "10 ", "one"] {
         assert!(parse_capacity(invalid).is_err());
     }
+}
+
+#[test]
+fn task_opt_in_preserves_existing_protocols_and_isolates_responses() {
+    let mut cfg = config();
+    for (provider, task, expected) in [
+        ("openai", "", [true, true, false]),
+        ("openai", "chat", [true, false, false]),
+        ("openai", "embeddings", [false, true, false]),
+        ("openai", "responses", [false, false, true]),
+        ("anthropic", "", [true, false, false]),
+        ("gemini", "chat", [true, false, false]),
+    ] {
+        let t = &mut cfg.ai_targets[0];
+        t.provider = provider.into();
+        t.task = task.into();
+        t.model = "demo".into();
+        t.tpm = 1_000_000_000;
+        assert_eq!(
+            [Task::Chat, Task::Embeddings, Task::Responses].map(|k| k.accepts(t)),
+            expected
+        );
+        validate(&cfg).unwrap();
+    }
+    let t = &mut cfg.ai_targets[0];
+    t.tpm += 1;
+    assert!(validate(&cfg).is_err());
+    cfg.ai_targets[0].tpm = 0;
+    for (provider, task) in [
+        ("openai", "any"),
+        ("gemini", "responses"),
+        ("anthropic", "embeddings"),
+        ("anthropic", "responses"),
+    ] {
+        cfg.ai_targets[0].provider = provider.into();
+        cfg.ai_targets[0].task = task.into();
+        assert!(validate(&cfg).is_err());
+    }
+}
+
+#[test]
+fn task_selection_does_not_fall_back_to_unauthorized_targets() {
+    let mut cfg = config();
+    cfg.services.push(crate::model::Service {
+        id: "restricted".into(),
+        deny_ips: vec!["127.0.0.0/8".into()],
+        ..cfg.services[0].clone()
+    });
+    for (name, service) in [("chat", "origin"), ("responses", "restricted")] {
+        cfg.ai_targets.push(AiTarget {
+            id: name.into(),
+            service_id: service.into(),
+            task: name.into(),
+            ..cfg.ai_targets[0].clone()
+        });
+    }
+    let snap = Snapshot {
+        revision: 1,
+        ready: true,
+        index: crate::index::Index::new(&cfg),
+        tls: crate::tls::build(&cfg, std::path::Path::new(".")).unwrap(),
+        config: Arc::new(cfg),
+    };
+    let route = &snap.config.routes[0];
+    let local = "127.0.0.1:33777".parse().unwrap();
+    let other = "10.0.0.1:33777".parse().unwrap();
+    assert_eq!(
+        match_model(&snap, route, local, "demo", Task::Responses).unwrap_err(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        match_model(&snap, route, other, "demo", Task::Responses).unwrap(),
+        [&snap.config.ai_targets[2]]
+    );
+    assert_eq!(
+        match_model(&snap, route, local, "demo", Task::Embeddings).unwrap(),
+        [&snap.config.ai_targets[0]]
+    );
+}
+
+#[test]
+fn responses_shape_requires_nonempty_input_and_boolean_stream() {
+    for input in [json!(""), json!([]), json!(null), json!(false)] {
+        assert!(request_shape(&json!({"model":"m","input":input}), Task::Responses).is_none());
+    }
+    for input in [json!("hello"), json!([{"role":"user","content":"hello"}])] {
+        let v = json!({"model":"m","input":input,"stream":true});
+        assert_eq!(request_shape(&v, Task::Responses), Some(("m", true)));
+        assert!(request_shape(&v, Task::Embeddings).is_none());
+        assert!(request_shape(&v, Task::Chat).is_none());
+    }
+    assert!(
+        request_shape(
+            &json!({"model":"m","input":"ok","stream":1}),
+            Task::Responses
+        )
+        .is_none()
+    );
 }

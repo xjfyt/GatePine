@@ -29,6 +29,10 @@ pub struct AiTarget {
     pub weight: u16,
     pub max_concurrency: u16,
     pub rpm: u32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub task: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tpm: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]

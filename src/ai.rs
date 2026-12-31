@@ -2,6 +2,7 @@
 //! deployment, service and client ACL throughout a request and its fallbacks.
 mod adapters;
 mod request;
+mod responses;
 pub mod stats;
 #[cfg(test)]
 mod tests;
@@ -149,12 +150,55 @@ fn take<'a>(
     Some(choices.swap_remove(i))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Task {
+    Chat,
+    Embeddings,
+    Responses,
+}
+
+impl Task {
+    fn accepts(self, target: &AiTarget) -> bool {
+        let task = target.task.as_str();
+        match self {
+            Self::Chat => matches!(task, "" | "chat"),
+            Self::Embeddings => target.provider == "openai" && matches!(task, "" | "embeddings"),
+            // A pre-existing deployment must not gain a new endpoint on upgrade.
+            Self::Responses => target.provider == "openai" && task == "responses",
+        }
+    }
+
+    fn encode(
+        self,
+        target: &AiTarget,
+        input: &Value,
+        stream: bool,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        match self {
+            Self::Responses => responses::encode(target, input),
+            _ => adapters::encode(target, input, self == Self::Embeddings, stream),
+        }
+    }
+
+    async fn decode(
+        self,
+        target: &AiTarget,
+        response: Response,
+        stream: bool,
+    ) -> anyhow::Result<Response> {
+        match self {
+            Self::Responses => responses::decode(target, response, stream).await,
+            _ => adapters::decode(target, response, self == Self::Embeddings, stream).await,
+        }
+    }
+}
+
 fn match_model<'a>(
     snap: &'a Snapshot,
     route: &Route,
     peer: SocketAddr,
     alias: &str,
-    embeddings: bool,
+    task: Task,
 ) -> Result<Vec<&'a AiTarget>, StatusCode> {
     let mut choices = Vec::new();
     let mut status = StatusCode::NOT_FOUND;
@@ -168,7 +212,7 @@ fn match_model<'a>(
             if status == StatusCode::NOT_FOUND {
                 status = StatusCode::FORBIDDEN;
             }
-        } else if embeddings && t.provider != "openai" {
+        } else if !task.accepts(t) {
             status = StatusCode::BAD_REQUEST;
         } else {
             choices.push(t);
@@ -181,22 +225,23 @@ fn match_model<'a>(
     }
 }
 
-fn request_shape(input: &Value, embeddings: bool) -> Option<(&str, bool)> {
+fn request_shape(input: &Value, task: Task) -> Option<(&str, bool)> {
     let model = input.get("model")?.as_str()?;
     let stream = match input.get("stream") {
         Some(v) => v.as_bool()?,
         None => false,
     };
-    let valid_shape = if embeddings {
-        !stream
-            && input
-                .get("input")
-                .is_some_and(|v| v.is_string() || v.is_array())
-    } else {
-        input
+    let valid_shape = match task {
+        Task::Chat => input
             .get("messages")?
             .as_array()
-            .is_some_and(|a| !a.is_empty())
+            .is_some_and(|a| !a.is_empty()),
+        Task::Embeddings | Task::Responses => {
+            let value = input.get("input")?;
+            (task != Task::Embeddings || !stream)
+                && (value.as_str().is_some_and(|s| !s.is_empty())
+                    || value.as_array().is_some_and(|a| !a.is_empty()))
+        }
     };
     (valid_shape && !model.is_empty()).then_some((model, stream))
 }
@@ -213,11 +258,12 @@ pub async fn forward(
     if req.uri().query().is_some() {
         return reject(StatusCode::BAD_REQUEST, "unsupported_query");
     }
-    let embeddings = match (req.method(), req.uri().path()) {
+    let task = match (req.method(), req.uri().path()) {
         (&Method::GET, "/v1/models") => return models(snap, route, peer),
-        (&Method::POST, "/v1/chat/completions") => false,
-        (&Method::POST, "/v1/embeddings") => true,
-        (_, "/v1/models" | "/v1/chat/completions" | "/v1/embeddings") => {
+        (&Method::POST, "/v1/chat/completions") => Task::Chat,
+        (&Method::POST, "/v1/embeddings") => Task::Embeddings,
+        (&Method::POST, "/v1/responses") => Task::Responses,
+        (_, "/v1/models" | "/v1/chat/completions" | "/v1/embeddings" | "/v1/responses") => {
             return reject(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
         }
         _ => return reject(StatusCode::NOT_FOUND, "unknown_endpoint"),
@@ -231,16 +277,17 @@ pub async fn forward(
         Ok(body) => body,
         Err(status) => return reject(status, "invalid_body"),
     };
-    let Some((alias, stream)) = request_shape(&input, embeddings) else {
+    let Some((alias, stream)) = request_shape(&input, task) else {
         return reject(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    let mut choices = match match_model(snap, route, peer, alias, embeddings) {
+    let mut choices = match match_model(snap, route, peer, alias, task) {
         Ok(list) => list,
         Err(status) => return reject(status, "model_unavailable"),
     };
     let mut attempts = 0;
     let mut last: Option<(StatusCode, String, String, stats::Lease)> = None;
     let mut unavailable = false;
+    let mut unsupported = false;
     while let Some(t) = take(&mut choices, |n| rand::thread_rng().gen_range(0..n)) {
         let Some(service) = snap.index.service(&snap.config, &t.service_id) else {
             return reject(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable");
@@ -250,19 +297,23 @@ pub async fn forward(
             unavailable = true;
             continue;
         };
-        let Some(lease) = rt.ai.try_acquire(t) else {
+        // Never serialize a full body for each saturated deployment. The
+        // second check commits the admission atomically after conversion.
+        if !rt.ai.can_try(t) {
+            continue;
+        }
+        let Ok((path, bytes)) = task.encode(t, &input, stream) else {
+            // Shape checks depend on protocol, not on deployment credentials
+            // or model names. Bound rejection work to one encode per protocol.
+            choices.retain(|candidate| candidate.provider != t.provider);
+            unsupported = true;
             continue;
         };
-        let Ok((path, bytes)) = adapters::encode(t, &input, embeddings, stream) else {
-            lease.finish(400, None);
-            if last.is_some() {
-                break;
-            }
-            return reject(StatusCode::BAD_REQUEST, "unsupported_request");
-        };
         let Some(next) = request::build(path, bytes, headers) else {
-            lease.finish(502, None);
             return reject(StatusCode::BAD_GATEWAY, "invalid_provider_request");
+        };
+        let Some(mut lease) = rt.ai.try_acquire(t) else {
+            continue;
         };
         if let Some((status, _, _, previous)) = last.take() {
             previous.finish(status.as_u16(), None);
@@ -273,20 +324,21 @@ pub async fn forward(
         let status = response.status();
         // Never replay a POST on a timeout, transport error, decode failure,
         // or after accepting a provider's stream.
-        if matches!(
+        let retryable = matches!(
             status,
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
         ) && !endpoint.is_empty()
-            && !shutdown.is_cancelled()
-            && attempts < MAX_ATTEMPTS
-            && !choices.is_empty()
-        {
+            && !shutdown.is_cancelled();
+        if retryable {
+            lease.backoff(response.headers());
+        }
+        if retryable && attempts < MAX_ATTEMPTS && !choices.is_empty() {
             last = Some((status, endpoint, service.id.clone(), lease));
             continue;
         }
         drop(input);
         let result = if status.is_success() {
-            adapters::decode(t, response, embeddings, stream)
+            task.decode(t, response, stream)
                 .await
                 .unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "invalid_provider_response"))
         } else {
@@ -312,7 +364,9 @@ pub async fn forward(
             Some(lease.with_permit(permit)),
         );
     }
-    if unavailable {
+    if unsupported {
+        reject(StatusCode::BAD_REQUEST, "unsupported_request")
+    } else if unavailable {
         reject(StatusCode::SERVICE_UNAVAILABLE, "provider_unavailable")
     } else {
         reject(StatusCode::TOO_MANY_REQUESTS, "target_unavailable")
