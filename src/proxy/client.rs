@@ -19,7 +19,7 @@ use hyper_util::{
 };
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::BufReader,
     path::Path,
     sync::{Arc, Mutex, Once, Weak},
@@ -29,8 +29,15 @@ use std::{
 use tower::Service as Connect;
 
 const MAX_POOLS: usize = 256;
+const IDLE_RESERVE: usize = 256;
 type Connector = HttpsConnector<HttpConnector<Resolver>>;
-type Registry = HashMap<Key, (Instant, Arc<Upstream>)>;
+
+#[derive(Default)]
+struct Registry {
+    entries: HashMap<Key, (Instant, Arc<Upstream>)>,
+    created: u64,
+    evicted: u64,
+}
 
 #[derive(Clone)]
 struct Dial {
@@ -193,7 +200,7 @@ impl Client {
             // shares the default reserve across all workers and upstreams.
             burst: configured
                 .is_none()
-                .then(|| Arc::new(tokio::sync::Semaphore::new(256))),
+                .then(|| Arc::new(tokio::sync::Semaphore::new(IDLE_RESERVE))),
             resolver,
             tls: Arc::new(tls),
             tls_h1: Arc::new(tls_h1),
@@ -201,6 +208,32 @@ impl Client {
             sweeper: Once::new(),
         })
     }
+    /// Count currently registered pool keys, not live sockets. The only
+    /// per-key information copied out of the registry is a bounded list
+    /// of runtime IDs. Neither addresses nor incoming Host values escape.
+    pub fn pool_stats(&self) -> serde_json::Value {
+        let (reactors, created, evicted) = {
+            let registry = self.pools.lock().unwrap_or_else(|err| err.into_inner());
+            let ids: Vec<_> = registry.entries.keys().map(|key| key.reactor).collect();
+            (ids, registry.created, registry.evicted)
+        };
+        let registered = reactors.len();
+        let reactors = reactors.into_iter().collect::<HashSet<_>>().len();
+        let (capacity, used) = self.burst.as_ref().map_or((0, 0), |budget| {
+            (IDLE_RESERVE, IDLE_RESERVE - budget.available_permits())
+        });
+        serde_json::json!({
+            "capacity": MAX_POOLS,
+            "registered": registered,
+            "reactors": reactors,
+            "created": created,
+            "evicted": evicted,
+            "idleLimit": self.idle_limit,
+            "reserveCapacity": capacity,
+            "reserveInUse": used,
+        })
+    }
+
     /// The health scheduler owns the timeout. Never collect an arbitrary health body.
     pub async fn probe(&self, service: &Service, endpoint: &Endpoint) -> bool {
         let path = if service.health_path.is_empty() {
@@ -237,6 +270,7 @@ impl Client {
                     let http: Vec<_> = registry
                         .lock()
                         .unwrap_or_else(|err| err.into_inner())
+                        .entries
                         .values()
                         .filter_map(|(_, upstream)| match upstream.as_ref() {
                             Upstream::Http(pool) => Some(pool.clone()),
@@ -312,7 +346,7 @@ impl Client {
         }
         let mut pools = self.pools.lock().unwrap_or_else(|err| err.into_inner());
         let now = Instant::now();
-        if let Some((used, client)) = pools.get_mut(&key) {
+        if let Some((used, client)) = pools.entries.get_mut(&key) {
             *used = now;
             let client = client.clone();
             drop(pools);
@@ -320,12 +354,16 @@ impl Client {
             return Ok(client);
         }
         let pool = Arc::new(self.build(&key)?);
-        if pools.len() >= MAX_POOLS
-            && let Some(oldest) = pools.values().map(|entry| entry.0).min()
+        let size = pools.entries.len();
+        if size >= MAX_POOLS
+            && let Some(oldest) = pools.entries.values().map(|entry| entry.0).min()
         {
-            pools.retain(|_, (seen, _)| *seen != oldest);
+            pools.entries.retain(|_, (seen, _)| *seen != oldest);
+            let removed = size - pools.entries.len();
+            pools.evicted = pools.evicted.saturating_add(removed as u64);
         }
-        pools.insert(key.clone(), (now, pool.clone()));
+        pools.entries.insert(key.clone(), (now, pool.clone()));
+        pools.created = pools.created.saturating_add(1);
         drop(pools);
         self.remember(key, &pool, now);
         Ok(pool)
@@ -428,6 +466,74 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pool_stats_track_keys_and_evictions_not_requests_or_open_sockets() {
+        let client = Client::new().unwrap();
+        let service = Service {
+            protocol: "http".into(),
+            ..Default::default()
+        };
+        let insert = |port| {
+            let node = Endpoint {
+                host: "origin.test".into(),
+                port,
+                ..Default::default()
+            };
+            client.upstream(&service, &node, None, false).unwrap()
+        };
+        assert_eq!(client.pool_stats()["reactors"], 0);
+        for port in 1..=MAX_POOLS as u16 {
+            insert(port);
+        }
+        // Cover the shared registry and thread-local hit paths.
+        insert(1);
+        insert(1);
+        let full = client.pool_stats();
+        assert_eq!(full["registered"], MAX_POOLS);
+        assert_eq!(full["created"], MAX_POOLS);
+        assert_eq!(full["evicted"], 0);
+        assert_eq!(full["reactors"], 1);
+        assert!(!full.to_string().contains("origin.test"));
+        insert(MAX_POOLS as u16 + 1);
+        let after = client.pool_stats();
+        assert_eq!(after["capacity"], MAX_POOLS);
+        assert_eq!(after["created"], MAX_POOLS + 1);
+        let removed = after["evicted"].as_u64().unwrap();
+        assert!(removed >= 1);
+        assert_eq!(after["registered"], MAX_POOLS as u64 + 1 - removed);
+    }
+
+    #[test]
+    fn pool_stats_group_reactors_and_report_shared_idle_reserve() {
+        let mut client = Client::new().unwrap();
+        client.burst = Some(Arc::new(tokio::sync::Semaphore::new(IDLE_RESERVE)));
+        let slot = client.burst.as_ref().unwrap().try_acquire().unwrap();
+        let service = Service {
+            protocol: "http".into(),
+            ..Default::default()
+        };
+        let node = Endpoint {
+            host: "origin.test".into(),
+            port: 80,
+            ..Default::default()
+        };
+        let (_guard, workers) = crate::workers::Workers::start(2).unwrap();
+        for _ in 0..4 {
+            let _runtime = workers.next().enter();
+            client.upstream(&service, &node, None, false).unwrap();
+        }
+        let stats = client.pool_stats();
+        assert_eq!(stats["reactors"], 2);
+        assert_eq!(stats["registered"], 2);
+        assert_eq!(stats["created"], 2);
+        assert_eq!(stats["reserveCapacity"], IDLE_RESERVE);
+        assert_eq!(stats["reserveInUse"], 1);
+        drop(slot);
+        assert_eq!(client.pool_stats()["reserveInUse"], 0);
+        client.burst = None;
+        assert_eq!(client.pool_stats()["reserveCapacity"], 0);
+    }
 
     #[tokio::test]
     async fn alternating_backends_cache_only_bounded_weak_hints_and_physical_labels() {

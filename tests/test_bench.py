@@ -22,6 +22,39 @@ class Profiles(unittest.TestCase):
         args = bench.parse([])
         self.assertEqual((args.rate, args.duration, args.cycles, args.concurrency), (0, 10, 1, 8))
         self.assertEqual(bench.parse(["--seconds", "1.25"]).duration, 1.25)
+        self.assertIsNone(args.origins)
+        self.assertIsNone(args.pool_idle)
+
+    def test_capacity_options_are_bounded(self):
+        for count in (2, 64, bench.SITES):
+            args = bench.parse(["--origins", str(count), "--pool-idle", "1"])
+            self.assertEqual((args.origins, args.pool_idle), (count, 1))
+        for flag, value in (("--origins", 1), ("--origins", bench.SITES + 1),
+                            ("--pool-idle", 0), ("--pool-idle", 257)):
+            with self.subTest(flag=flag, value=value), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                bench.parse([flag, str(value)])
+
+    def test_targets_cover_all_ports_and_only_allow_this_sites_swap(self):
+        targets = list(range(41001, 41065))
+        config = bench.fixture(41000, targets)
+        ports = [s["endpoints"][0]["port"] for s in config["services"]]
+        self.assertEqual(ports, targets + targets[:36])
+        client = Mock()
+        reply = client.getresponse.return_value
+        reply.status = 200
+        work = bench.Workload(None, 41000, targets)
+        reply.read.return_value = b"41002:/ping?q=65"
+        self.assertEqual(work.request(client, 65), 41002)
+        reply.read.return_value = b"41063:/ping?q=65"
+        with self.assertRaisesRegex(AssertionError, "incorrect backend"):
+            work.request(client, 65)
+        work.changing = True
+        self.assertEqual(work.request(client, 65), 41063)
+        for body in (b"41003:/ping?q=65", b"41002:/ping?q=66"):
+            reply.read.return_value = body
+            with self.assertRaisesRegex(AssertionError, "incorrect backend"):
+                work.request(client, 65)
 
     def test_multi_day_cycles(self):
         for hours in (24, 72):
@@ -138,8 +171,70 @@ class Assessment(unittest.TestCase):
         self.assertEqual(bench.assess(self.args, self.rows, self.monitor)["status"], "within_limits")
 
 
+class OriginFixture(unittest.TestCase):
+    def test_pool_snapshots_distinguish_absent_from_inconsistent_counts(self):
+        admin = Mock()
+        admin.call.return_value = {}
+        self.assertIsNone(bench.pool_stats(admin))
+        stats = dict(capacity=256, registered=256, reactors=8, created=500, evicted=244,
+                     idleLimit=32, reserveCapacity=256, reserveInUse=8)
+        admin.call.return_value = {"upstreamPools": stats}
+        self.assertEqual(bench.pool_stats(admin), stats)
+        for key, value in (("reactors", 257), ("created", 501), ("reserveInUse", 257),
+                           ("capacity", 255), ("idleLimit", -1), ("evicted", True)):
+            admin.call.return_value = {"upstreamPools": {**stats, key: value}}
+            with self.subTest(key=key), self.assertRaises(AssertionError):
+                bench.pool_stats(admin)
+
+    def test_count_accepted_connections_not_requests(self):
+        pool = bench.Origins()
+        with pool.start(2) as ports:
+            self.assertNotEqual(*ports)
+            for port in ports:
+                with contextlib.closing(bench.http.client.HTTPConnection(bench.LOCAL, port, timeout=5)) as conn:
+                    for n in range(3):
+                        conn.request("GET", f"/ping?q={n}")
+                        reply = conn.getresponse()
+                        self.assertEqual(reply.read(), f"{port}:/ping?q={n}".encode("ascii"))
+            self.assertEqual(pool.connections, 2)
+
+    def test_partial_startup_failure_shuts_down_bound_sockets(self):
+        start = bench.asyncio.start_server
+        opened = []
+
+        async def bind_once(*args, **kwargs):
+            if opened:
+                raise OSError("fixture bind failure")
+            opened.append(await start(*args, **kwargs))
+            return opened[-1]
+
+        with patch.object(bench.asyncio, "start_server", bind_once), self.assertRaisesRegex(OSError, "bind failure"):
+            with bench.Origins().start(2):
+                self.fail("startup should fail")
+        self.assertFalse(opened[0].is_serving())
+
+
 @unittest.skipUnless(os.environ.get("GATEPINE_TEST_BINARY"), "requires an isolated local test binary")
 class LocalRun(unittest.TestCase):
+    def test_independent_origins_verify_actual_replies_per_client(self):
+        binary = Path(os.environ["GATEPINE_TEST_BINARY"]).resolve()
+        cmd = [sys.executable, "-B", str(ROOT / "scripts/bench.py"), "--binary", str(binary),
+               "--baseline-idle", "0", "--duration", "1", "--concurrency", "4", "--rate", "100",
+               "--origins", "4", "--pool-idle", "1", "--publish-every", "0.4", "--idle", "0.1"]
+        report = subprocess.run(cmd, capture_output=True, timeout=45, text=True,
+                                env=dict(os.environ, TOKIO_WORKER_THREADS="2", GATEPINE_POOL_IDLE="0"))
+        self.assertEqual(report.returncode, 0, report.stdout)
+        result = json.loads(report.stdout)
+        first = result["cycles"][0]
+        self.assertEqual((result["origins"], result["configuredWorkers"]), (4, 2))
+        self.assertEqual((first["minOriginsPerClient"], first["originsHit"]), (4, 4))
+        self.assertGreaterEqual(first["originConnectionsAdded"], 0)
+        for sample in (result["baselineUpstreamPools"], first["upstreamPools"], first["idleUpstreamPools"]):
+            self.assertEqual((sample["idleLimit"], sample["reserveCapacity"], sample["reserveInUse"]), (1, 0, 0))
+            self.assertEqual((sample["reactors"], sample["registered"], sample["evicted"]), (2, 8, 0))
+        self.assertGreater(first["hotPublishes"], 0)
+        self.assertEqual(result["gatewayRequests"], 1000 + first["requests"] + 4 * result["revision"])
+
     def test_short_run_checks_request_and_revision_totals(self):
         binary = Path(os.environ["GATEPINE_TEST_BINARY"]).resolve()
         cmd = [sys.executable, "-B", str(ROOT / "scripts/bench.py"), "--binary", str(binary),

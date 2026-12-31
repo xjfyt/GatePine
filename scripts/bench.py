@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bounded, local-only colocation benchmark for the GatePine binary (Python 3.9+)."""
 import argparse
+import asyncio
 import collections
 import contextlib
 import http.client
@@ -19,7 +20,7 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
 if __package__:
     from .smoke import Admin, LOCAL, TIMEOUT, check, random_password, running_server
@@ -168,6 +169,57 @@ class Echo(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+class Origins:
+    """Multiplex loopback GET responders without a thread per pooled connection."""
+
+    def __init__(self):
+        self.connections = 0
+
+    async def echo(self, reader, writer):
+        self.connections += 1
+        port = writer.get_extra_info("sockname")[1]
+        try:
+            while True:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                request = headers.partition(b"\r\n")[0].split()
+                if len(request) != 3 or request[0] != b"GET":
+                    return
+                data = b"%d:%s" % (port, request[1])
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(data), data))
+                await writer.drain()
+        except (ConnectionError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            pass
+        finally:
+            writer.close()
+
+    async def serve(self, count, ready):
+        async with contextlib.AsyncExitStack() as stack:
+            ports = []
+            for _ in range(count):
+                server = await asyncio.start_server(self.echo, LOCAL, 0, backlog=128)
+                await stack.enter_async_context(server)
+                ports.append(server.sockets[0].getsockname()[1])
+            stop = asyncio.Event()
+            ready.set_result((ports, asyncio.get_running_loop(), stop))
+            await stop.wait()
+
+    @contextlib.contextmanager
+    def start(self, count):
+        ready = Future()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            server = pool.submit(asyncio.run, self.serve(count, ready))
+            # Surface startup failures even if the event loop itself cannot open.
+            done, _ = wait((ready, server), return_when=FIRST_COMPLETED)
+            if server in done:
+                server.result()
+            ports, loop, stop = ready.result()
+            try:
+                yield ports
+            finally:
+                loop.call_soon_threadsafe(stop.set)
+                server.result()
+
+
 def fixture(port, backends):
     config = {
         "listeners": [{"id": "web", "protocol": "http", "bind": LOCAL, "port": port}],
@@ -177,7 +229,7 @@ def fixture(port, backends):
         service = f"s{site}"
         config["services"].append({
             "id": service, "protocol": "http",
-            "endpoints": [{"host": LOCAL, "port": backends[site % 2], "weight": 1}],
+            "endpoints": [{"host": LOCAL, "port": backends[site % len(backends)], "weight": 1}],
         })
         for slot in range(PATHS):
             config["routes"].append({
@@ -203,6 +255,8 @@ def memory(pid):
 def gateway(binary, folder, monitor):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GATEPINE_")}
     env["RUST_LOG"] = "error"
+    if monitor.args.pool_idle is not None:
+        env["GATEPINE_POOL_IDLE"] = str(monitor.args.pool_idle)
     with socket.socket() as reserve:
         reserve.bind((LOCAL, 0))
         port = reserve.getsockname()[1]
@@ -240,9 +294,10 @@ def gateway(binary, folder, monitor):
 
 
 class Workload:
-    def __init__(self, admin, port, backends):
+    def __init__(self, admin, port, backends, origins=None):
         self.admin, self.port = admin, port
         self.targets = backends
+        self.origins = origins
         self.revision = 0
         self.changing = False
         self.published = 0
@@ -253,15 +308,15 @@ class Workload:
         targets = self.targets[::-1]
         result = self.admin.call("/publish", {
             "config": fixture(self.port, targets),
-            "reason": "Local benchmark: switch upstream pair",
+            "reason": "Local benchmark: reverse upstream order",
             "baseRevision": self.revision,
         })
         check(result["revision"] == self.revision + 1, "unexpected publication revision")
         self.targets = targets
         self.revision = result["revision"]
         self.changing = False
-        # Probe both halves separately after the CAS reports success.
-        self.verify((0, 1))
+        # Probe one site per target after the CAS reports success.
+        self.verify(range(len(targets)))
         self.published += 1
 
     def request(self, client, n):
@@ -273,9 +328,15 @@ class Workload:
         response = client.getresponse()
         body = response.read()
         check(response.status == 200, f"gateway returned HTTP {response.status}")
-        choices = old if changing or self.changing or old is not self.targets else (old[site % 2],)
-        check(body in (f"{p}:{tail}".encode("ascii") for p in choices),
+        index = site % len(old)
+        if body == f"{old[index]}:{tail}".encode("ascii"):
+            return old[index]
+        # A publication can only reverse the order, even across multiple swaps.
+        other = old[-1 - index]
+        check((changing or self.changing or old is not self.targets)
+              and body == f"{other}:{tail}".encode("ascii"),
               f"incorrect backend, path or query for site {site} /api{slot}")
+        return other
 
     def verify(self, ids, monitor=None):
         with contextlib.closing(http.client.HTTPConnection(LOCAL, self.port, timeout=TIMEOUT)) as conn:
@@ -297,8 +358,12 @@ def percentile(hist, q):
 
 def worker(work, index, ready, stop, args):
     hist = collections.Counter()
+    observed = set()
     n = index
     period = args.concurrency / args.rate if args.rate else 0
+    # A stride sharing factors with SITES leaves each paced client on a subset
+    # of the destinations. In capacity mode rotate every single connection.
+    step_sites = args.concurrency if period and not args.origins else 1
     with contextlib.closing(http.client.HTTPConnection(LOCAL, work.port, timeout=TIMEOUT)) as conn:
         ready.wait()
         if period:
@@ -306,7 +371,7 @@ def worker(work, index, ready, stop, args):
         while not stop.is_set():
             start = time.perf_counter_ns()
             try:
-                work.request(conn, n)
+                origin = work.request(conn, n)
             except Exception:
                 stop.set()
                 raise
@@ -314,17 +379,21 @@ def worker(work, index, ready, stop, args):
             # Keep sample storage independent of the number of completed requests.
             step = 10 if ns < 100_000_000 else 1_000
             hist[math.ceil(ns / (step * 1000)) * step] += 1
-            n += args.concurrency if period else 1
+            if args.origins:
+                observed.add(origin)
+            n += step_sites
             # Pace by actual starts. Falling behind never queues catch-up bursts.
             if period:
                 stop.wait(max(0, period - ns / 1e9))
-    return hist
+    return hist, observed
 
 
 def load(work, proc, args, monitor):
     stop = threading.Event()
     ready = threading.Barrier(args.concurrency + 1, timeout=20)
     before = work.published
+    if work.origins:
+        connections = work.origins.connections
     peak = monitor.sample(proc, "load")
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         try:
@@ -353,18 +422,25 @@ def load(work, proc, args, monitor):
         finally:
             stop.set()
         histogram = collections.Counter()
+        hits = []
         for job in jobs:
-            histogram.update(job.result())
+            hist, observed = job.result()
+            histogram.update(hist)
+            hits.append(observed)
     elapsed = time.monotonic() - start
     count = sum(histogram.values())
     check(count > 0, "no measured requests")
-    return {
+    cycle = {
         "durationSeconds": round(elapsed, 4), "requests": count,
         "successPerSecond": round(count / elapsed, 2),
         "p50Ms": percentile(histogram, 0.50), "p95Ms": percentile(histogram, 0.95),
         "p99Ms": percentile(histogram, 0.99), "hotPublishes": work.published - before,
         "peakSampledRssMiB": max(peak, monitor.sample(proc, "load")),
     }
+    if work.origins:
+        cycle.update(originsHit=len(set().union(*hits)), minOriginsPerClient=min(map(len, hits)),
+                     originConnectionsAdded=work.origins.connections - connections)
+    return cycle
 
 
 def idle(proc, seconds, interval, monitor, phase):
@@ -376,25 +452,52 @@ def idle(proc, seconds, interval, monitor, phase):
     return round(statistics.median(samples), 3)
 
 
+def pool_stats(admin):
+    """Sample the bounded registry only between phases, outside timed requests."""
+    stats = admin.call("/metrics").get("upstreamPools")
+    if stats is None:
+        # An older comparison binary has no registry telemetry.
+        return None
+    fields = ("capacity", "registered", "reactors", "created", "evicted",
+              "idleLimit", "reserveCapacity", "reserveInUse")
+    check(isinstance(stats, dict) and all(type(stats.get(k)) is int and stats[k] >= 0 for k in fields),
+          "invalid upstream pool statistics")
+    check(stats["created"] - stats["evicted"] == stats["registered"]
+          and stats["reactors"] <= stats["registered"] <= stats["capacity"]
+          and stats["reserveInUse"] <= stats["reserveCapacity"], "unexpected upstream pool counts")
+    return {key: stats[key] for key in fields}
+
+
 def run(args, monitor, results):
     binary = args.binary.resolve(strict=True)
     with contextlib.ExitStack() as stack:
         folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="gatepine-bench-"))
-        upstreams = [running_server(stack, EchoServer, Echo).server_address[1] for _ in range(2)]
+        origins = Origins() if args.origins else None
+        if origins:
+            upstreams = stack.enter_context(origins.start(args.origins))
+        else:
+            upstreams = [running_server(stack, EchoServer, Echo).server_address[1] for _ in range(2)]
         with socket.socket() as reserved:
             reserved.bind((LOCAL, 0))
             proc, admin, version = stack.enter_context(gateway(binary, folder, monitor))
-            work = Workload(admin, reserved.getsockname()[1], upstreams)
+            work = Workload(admin, reserved.getsockname()[1], upstreams, origins)
         monitor.check()
         work.publish()
         work.verify(range(SITES * PATHS), monitor)
         baseline = idle(proc, args.baseline_idle, args.sample_every, monitor, "baseline")
+        extra = {}
+        if origins:
+            extra["baselineUpstreamPools"] = pool_stats(admin)
         for n in range(1, args.cycles + 1):
             monitor.cycle = n
             cycle = load(work, proc, args, monitor)
+            if origins:
+                cycle["upstreamPools"] = pool_stats(admin)
             if args.drain:
                 idle(proc, args.drain, args.sample_every, monitor, "drain")
             cycle["idleRssMiB"] = idle(proc, args.idle, args.sample_every, monitor, "idle")
+            if origins:
+                cycle["idleUpstreamPools"] = pool_stats(admin)
             if args.sample_fds:
                 cycle["idleEndOpenFds"] = monitor.last_fds
             cycle["revision"] = work.revision
@@ -405,15 +508,18 @@ def run(args, monitor, results):
         check(admin.call("/config")["revision"] == work.revision, "revision drift")
         metrics = admin.call("/metrics")
         check(metrics["errors"] == 0, "gateway recorded errors")
-        expected = SITES * PATHS + 2 * work.revision + sum(c["requests"] for c in results)
+        expected = SITES * PATHS + len(upstreams) * work.revision + sum(c["requests"] for c in results)
         check(metrics["requests"] == expected, "gateway request count mismatch")
+        workers = os.environ.get("TOKIO_WORKER_THREADS")
         return {
             "ok": True, "version": version, "platform": platform.system(),
             "arch": platform.machine(), "python": platform.python_version(),
             "sites": SITES, "routes": SITES * PATHS, "services": SITES,
+            "origins": len(upstreams), "configuredWorkers": int(workers) if workers else None,
             "baselineRssMiB": baseline, "revision": work.revision,
             "rssDeltaMiB": round(results[-1]["idleRssMiB"] - baseline, 3),
             "gatewayRequests": metrics["requests"], "gatewayErrors": metrics["errors"],
+            **extra,
         }
 
 
@@ -423,6 +529,9 @@ def parse(argv=None):
     p.add_argument("--duration", "--seconds", type=float, help="seconds per load cycle")
     p.add_argument("--cycles", type=int)
     p.add_argument("--sample-fds", action="store_true", help="also count open descriptors via Linux /proc")
+    p.add_argument("--origins", type=int, help="capacity mode with 2..100 distinct loopback targets, "
+                   "reporting observed coverage per client, not per gateway worker (default legacy pair)")
+    p.add_argument("--pool-idle", type=int, help="explicit GATEPINE_POOL_IDLE limit (1..256)")
     p.add_argument("--concurrency", type=int, help="workers (default 8, profiles 2)")
     p.add_argument("--rate", type=int, help="aggregate load RPS ceiling (default unlimited, profiles 100)")
     p.add_argument("--publish-every", type=float, help="seconds between swaps, 0 disables")
@@ -438,6 +547,10 @@ def parse(argv=None):
     args = p.parse_args(argv)
     if args.sample_fds and sys.platform != "linux":
         p.error("--sample-fds requires Linux /proc")
+    if args.origins is not None and not 2 <= args.origins <= SITES:
+        p.error(f"--origins must be 2..{SITES}")
+    if args.pool_idle is not None and not 1 <= args.pool_idle <= 256:
+        p.error("--pool-idle must be 1..256")
     for name, default in PROFILES.get(args.profile, DEFAULTS).items():
         if getattr(args, name) is None:
             setattr(args, name, default)
