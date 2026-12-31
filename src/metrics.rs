@@ -15,6 +15,7 @@ use std::{
 use chrono::{DateTime, SecondsFormat};
 use serde_json::{Value, json};
 
+pub(crate) mod buffers;
 mod dashboard;
 mod export;
 mod targets;
@@ -154,10 +155,20 @@ impl Histogram {
     }
 }
 
+/// Only generated IDs and fixed classifications enter the bounded event log.
+/// They are never exported as timeseries labels.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Trace {
+    pub revision: u64,
+    pub reason: &'static str,
+    pub request_id: Option<uuid::Uuid>,
+    pub canary: Option<bool>,
+}
+
 #[derive(Clone, Default)]
 struct Event {
     unix_us: u64,
-    revision: u64,
+    trace: Trace,
     service: String,
     route: String,
     method: String,
@@ -320,7 +331,15 @@ impl Metrics {
         service: &str,
     ) {
         self.record_target_at(
-            route, method, status, duration, upstream, bytes_in, bytes_out, service, 0,
+            route,
+            method,
+            status,
+            duration,
+            upstream,
+            bytes_in,
+            bytes_out,
+            service,
+            Trace::default(),
         );
     }
 
@@ -337,7 +356,7 @@ impl Metrics {
         bytes_in: u64,
         bytes_out: u64,
         service: &str,
-        revision: u64,
+        trace: Trace,
     ) {
         let delta = Traffic {
             requests: 1,
@@ -419,7 +438,7 @@ impl Metrics {
         }
         let event = &mut shard.logs[0];
         event.unix_us = now;
-        event.revision = revision;
+        event.trace = trace;
         event.status = status;
         event.duration = duration;
         if event.service != service {
@@ -505,11 +524,21 @@ impl Metrics {
             .make_contiguous()
             .sort_by_key(|event| Reverse(event.unix_us));
         result["logs"] = Value::Array(data.logs.into_iter().take(LOGS).map(|event| {
-            json!({
+            let mut row = json!({
                 "time": timestamp(event.unix_us), "route": event.route, "method": event.method,
-                "service": event.service, "revision": event.revision,
+                "service": event.service, "revision": event.trace.revision,
                 "status": event.status, "durationMs": event.duration.as_nanos() as f64 / 1_000_000.0, "upstream": event.upstream
-            })
+            });
+            if !event.trace.reason.is_empty() {
+                row["reason"] = json!(event.trace.reason);
+            }
+            if let Some(id) = event.trace.request_id {
+                row["requestId"] = json!(id.to_string());
+            }
+            if let Some(canary) = event.trace.canary {
+                row["canary"] = json!(canary);
+            }
+            row
         }).collect());
         result
     }

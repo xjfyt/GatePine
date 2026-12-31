@@ -51,6 +51,9 @@ fn replay(req: &Request) -> Option<Request> {
     *next.uri_mut() = req.uri().clone();
     *next.version_mut() = req.version();
     *next.headers_mut() = req.headers().clone();
+    if let Some(id) = req.extensions().get::<crate::web::RequestId>() {
+        next.extensions_mut().insert(*id);
+    }
     Some(next)
 }
 
@@ -85,6 +88,10 @@ async fn exchange(
     let upstream = client.upstream(service, endpoint, host.as_ref(), ws)?;
     if req.method() != Method::POST || req.extensions().get::<OriginOnly>().is_none() {
         headers::prepare(req.headers_mut(), host, peer, secure, ws)?;
+        // Apply after hop-by-hop filtering, including Connection nominations.
+        if let Some(id) = req.extensions().get::<crate::web::RequestId>().copied() {
+            req.headers_mut().insert("x-request-id", id.header());
+        }
     }
     let downstream = ws.then(|| hyper::upgrade::on(&mut req));
     *req.version_mut() = if service.protocol == "h2c" {
@@ -170,7 +177,7 @@ pub async fn forward(
     };
     let deadline = Instant::now() + Duration::from_millis(budget);
     let mut retries = service.retries.min(5);
-    let mut target = String::new();
+    let mut target = crate::metrics::buffers::label();
     loop {
         let Some(selection) = pool.select(service) else {
             crate::web::grpc::on_rejection(&mut req).await;

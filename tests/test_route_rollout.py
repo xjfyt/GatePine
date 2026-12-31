@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+import uuid
 from collections import Counter
 from pathlib import Path
 
@@ -30,6 +31,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
             "service": self.server.name, "path": self.path,
             "incoming": self.headers.get_all("X-Discard", []),
             "kept": self.headers.get("X-Keep"),
+            "ids": self.headers.get_all("X-Request-ID", []),
         }).encode()
         self.send_response(self.server.status)
         self.send_header("Content-Type", "application/json")
@@ -37,6 +39,7 @@ class Origin(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Origin-Only", "one")
         self.send_header("x-origin-only", "two")
         self.send_header("X-Keep", "yes")
+        self.send_header("X-Request-ID", "origin-supplied")
         self.end_headers()
         self.wfile.write(body)
 
@@ -121,6 +124,46 @@ class RouteRollout(unittest.TestCase):
         fetch(self.port, "/api/orders", 404)
         self.assertEqual(self.get("/api?x=1")[1]["path"], "/v2?x=1")
 
+    def test_generated_id_survives_header_rewrites_and_changes_on_keep_alive(self):
+        self.route.update(requestId=True)
+        self.policy.update(responseHeaders={"X-Request-ID": "policy-supplied"})
+        self.publish()
+        seen = set()
+        for _ in range(3):
+            self.conn.request("GET", "/api", headers={"Host": HOST,
+                              "X-Request-Id": "from-client", "Connection": "x-request-id"})
+            response = self.conn.getresponse()
+            self.assertEqual(response.status, 200)
+            ids = response.headers.get_all("X-Request-ID")
+            self.assertEqual(len(ids), 1)
+            self.assertEqual(uuid.UUID(ids[0]).version, 4)
+            self.assertEqual(json.loads(response.read())["ids"], ids)
+            seen.add(ids[0])
+        self.assertEqual(len(seen), 3)
+        rows = self.admin.call("/metrics")["logs"]
+        self.assertEqual({row["requestId"] for row in rows}, seen)
+        self.assertTrue(all(row["reason"] == "upstream" and "canary" not in row for row in rows))
+        self.route.update(requestId=False)
+        self.publish()
+        headers, body = self.get()
+        self.assertEqual(headers["X-Request-Id"], "policy-supplied")
+        self.assertEqual(body["ids"], [])
+        self.assertNotIn("requestId", self.admin.call("/metrics")["logs"][0])
+
+    def test_request_id_on_local_rejection_and_unmatched_request(self):
+        self.route.update(requestId=True)
+        self.config["services"][0]["denyIps"] = [LOCAL]
+        self.publish()
+        for path, status in (("/api", 403), ("/other", 404)):
+            self.conn.request("GET", path, headers={"Host": HOST})
+            res = self.conn.getresponse()
+            self.assertEqual(res.status, status)
+            res.read()
+            row = self.admin.call("/metrics")["logs"][0]
+            self.assertEqual(row["reason"], "forbidden" if status == 403 else "unmatched")
+            self.assertEqual(row.get("requestId"), res.headers.get("X-Request-ID"))
+            self.assertEqual("requestId" in row, status == 403)
+
     def test_full_cutover_simulation_and_rollback(self):
         self.assertEqual(self.get()[1]["service"], "stable")
         self.route.update(canaryServiceId="trial", canaryPercent=100, stripPrefix=True)
@@ -145,6 +188,7 @@ class RouteRollout(unittest.TestCase):
         counts = Counter(self.get()[1]["service"] for _ in range(80))
         self.assertEqual(set(counts), set(self.origins))
         metrics = self.admin.call("/metrics")
+        self.assertTrue(all(row["canary"] == (row["service"] == "trial") for row in metrics["logs"]))
         self.assertEqual({s["id"]: s["requests"] for s in metrics["services"]}, dict(counts))
         self.assertEqual({k: len(v.hits) for k, v in self.origins.items()}, dict(counts))
 

@@ -435,6 +435,11 @@ pub fn validate(config: &Config) -> Result<()> {
             host.push('*');
         }
         let web = matches!(*proto, "http" | "https");
+        ensure!(
+            web || !r.request_id,
+            "路由 {} 的 requestId 仅适用于 HTTP 或 HTTPS 监听",
+            r.id
+        );
         let key = (
             &r.listener_id,
             host,

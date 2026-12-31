@@ -3,7 +3,7 @@ pub(crate) mod grpc;
 use crate::{
     files,
     index::Index,
-    metrics::Active,
+    metrics::{Active, Trace},
     model::{Config, Listener, Route, Service},
     policy, proxy, routing,
     runtime::Runtime,
@@ -42,10 +42,25 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// The extension is created only on opted-in routes. Client headers cannot
+/// supply it. Reuse one UUID for every attempt and for the final response.
+#[derive(Clone, Copy)]
+pub(crate) struct RequestId(uuid::Uuid);
+
+impl RequestId {
+    pub(crate) fn generate() -> Self {
+        Self(uuid::Uuid::new_v4())
+    }
+    pub(crate) fn header(self) -> HeaderValue {
+        let mut buf = uuid::Uuid::encode_buffer();
+        HeaderValue::from_str(self.0.hyphenated().encode_lower(&mut buf)).expect("ASCII UUID")
+    }
+}
+
 struct Access {
     active: Active,
     start: Instant,
-    revision: u64,
+    trace: Trace,
     method: http::Method,
     route: String,
     service: String,
@@ -63,8 +78,9 @@ impl Drop for Access {
             .received
             .as_ref()
             .map_or(0, |r| r.load(Ordering::Relaxed));
-        if self.incomplete && self.status < 400 {
+        if self.incomplete {
             self.status = 499;
+            self.trace.reason = "cancelled";
         }
         let usage = self
             .llm
@@ -86,8 +102,13 @@ impl Drop for Access {
             received,
             self.sent,
             &self.service,
-            self.revision,
+            self.trace,
         );
+        crate::metrics::buffers::recycle([
+            std::mem::take(&mut self.route),
+            std::mem::take(&mut self.service),
+            std::mem::take(&mut self.upstream),
+        ]);
     }
 }
 // Wrap data frames without decoding or buffering them. gRPC trailers must pass unchanged.
@@ -134,10 +155,11 @@ impl HttpBody for Measured {
             }
             Poll::Ready(Some(Err(error))) => {
                 if let Some(log) = &mut self.access {
-                    log.status = if proxy::is_idle_timeout(error) {
-                        504
+                    log.incomplete = false;
+                    (log.status, log.trace.reason) = if proxy::is_idle_timeout(error) {
+                        (504, "idle_timeout")
                     } else {
-                        502
+                        (502, "stream_error")
                     };
                 }
             }
@@ -234,13 +256,13 @@ async fn process(conn: &Connection, req: Request) -> Response<Measured> {
     let mut log = Access {
         active: conn.rt.metrics.enter(),
         start: Instant::now(),
-        revision: 0,
+        trace: Trace::default(),
         method: req.method().clone(),
         route: String::new(),
         service: String::new(),
         llm: None,
         ai: None,
-        incomplete: false,
+        incomplete: true,
         upstream: String::new(),
         status: 499,
         received: None,
@@ -260,12 +282,19 @@ async fn process(conn: &Connection, req: Request) -> Response<Measured> {
     });
     let rpc = grpc::native(&req);
     let mut response = dispatch(conn, req, &mut log).await;
+    if let Some(id) = log.trace.request_id {
+        response
+            .headers_mut()
+            .insert("x-request-id", RequestId(id).header());
+    }
     log.status = response.status().as_u16();
-    if rpc && let Some(failure) = response.extensions().get::<proxy::Failure>().copied() {
-        grpc::failure(&mut response, failure.0);
+    if rpc && log.status >= 500 {
+        grpc::failure(&mut response, log.trace.reason);
     }
     response.map(|body| {
-        log.incomplete = log.ai.is_some() && !body.is_end_stream();
+        log.incomplete = log.method != http::Method::HEAD
+            && !matches!(log.status, 100..=199 | 204 | 304)
+            && !body.is_end_stream();
         Measured {
             body,
             access: Some(log),
@@ -338,6 +367,7 @@ fn proxy_service<'a>(
 async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Response {
     let rt = &conn.rt;
     let l = &conn.listener;
+    log.trace.reason = "invalid_request";
     let Some(authority) = authority(&req, &conn.host) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -353,22 +383,43 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
         return StatusCode::BAD_REQUEST.into_response();
     };
     let snap = rt.snapshot();
-    log.revision = snap.revision;
+    log.trace.revision = snap.revision;
     let cfg = &snap.config;
     let Some(route) = snap.index.find(cfg, &l.id, host, &path, &req) else {
+        log.trace.reason = "unmatched";
         return StatusCode::NOT_FOUND.into_response();
     };
-    log.route = route.id.clone();
+    log.route = crate::metrics::buffers::label();
+    log.route.clone_from(&route.id);
+    if route.request_id {
+        log.trace.request_id = Some(RequestId::generate().0);
+    }
+    // Resolve on this request's snapshot, even on a reused HTTP/2 transport.
     let peer = match snap.index.resolve_peer(&l.id, conn.peer, req.headers()) {
         Ok(peer) => peer,
-        Err(status) => return status.into_response(),
+        Err(status) => {
+            log.trace.reason = "invalid_source";
+            return status.into_response();
+        }
     };
     let service = if route.action == "proxy" {
-        match proxy_service(&snap.index, cfg, route, peer.ip(), &mut log.service, || {
+        log.service = crate::metrics::buffers::label();
+        let selected = proxy_service(&snap.index, cfg, route, peer.ip(), &mut log.service, || {
             rand::thread_rng().gen_range(0..100)
-        }) {
+        });
+        if !route.canary_service_id.is_empty() {
+            log.trace.canary = Some(log.service == route.canary_service_id);
+        }
+        match selected {
             Ok(service) => Some(service),
-            Err(status) => return status.into_response(),
+            Err(status) => {
+                log.trace.reason = if status == StatusCode::FORBIDDEN {
+                    "forbidden"
+                } else {
+                    "internal"
+                };
+                return status.into_response();
+            }
         }
     } else {
         None
@@ -394,6 +445,10 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
         };
         Some(uri)
     };
+    if let Some(id) = log.trace.request_id {
+        req.extensions_mut().insert(RequestId(id));
+    }
+    log.trace.reason = "internal";
     let Some(chain) = snap.index.policies.chain(cfg, route) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -403,7 +458,14 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
         .then(|| policy::origin(req.headers()))
         .flatten();
     let mut response = match rt.policies.apply(chain, route, peer, &mut req) {
-        Err(res) => res,
+        Err(res) => {
+            log.trace.reason = match res.status() {
+                StatusCode::NO_CONTENT => "preflight",
+                StatusCode::PAYLOAD_TOO_LARGE => "body_limit",
+                _ => "policy",
+            };
+            res
+        }
         Ok(()) => {
             if !req.headers().contains_key(HOST)
                 && let Ok(h) = HeaderValue::from_str(authority.as_str())
@@ -413,6 +475,13 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
             if let Some(uri) = rewritten {
                 *req.uri_mut() = uri;
             }
+            log.trace.reason = match route.action.as_str() {
+                "proxy" => "upstream",
+                "ai" => "ai",
+                "static" => "static",
+                "redirect" => "redirect",
+                _ => "internal",
+            };
             match route.action.as_str() {
                 "proxy" => {
                     let Some(service) = service else {
@@ -467,6 +536,9 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
             }
         }
     };
+    if let Some(failure) = response.extensions().get::<proxy::Failure>() {
+        log.trace.reason = failure.0;
+    }
     policy::after(chain, origin.as_ref(), &mut response);
     response
 }

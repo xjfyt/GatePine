@@ -82,6 +82,8 @@ pub struct Endpoint {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Route {
     #[serde(skip_serializing_if = "is_zero")]
+    pub request_id: bool,
+    #[serde(skip_serializing_if = "is_zero")]
     pub exact_path: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub canary_service_id: String,

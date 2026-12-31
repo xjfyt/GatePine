@@ -40,6 +40,24 @@ fn hop_fields_and_forwarded_identity_are_replaced() {
 }
 
 #[test]
+fn replay_preserves_only_the_generated_id_extension() {
+    let mut req = Request::new(Body::empty());
+    let id = crate::web::RequestId::generate();
+    req.extensions_mut().insert(id);
+    req.extensions_mut().insert(OriginOnly);
+    let retry = replay(&req).unwrap();
+    assert_eq!(
+        retry
+            .extensions()
+            .get::<crate::web::RequestId>()
+            .unwrap()
+            .header(),
+        id.header()
+    );
+    assert!(retry.extensions().get::<OriginOnly>().is_none());
+}
+
+#[test]
 fn replay_never_repeats_writes_streams_or_upgrades() {
     let mut r = Request::new(Body::empty());
     *r.uri_mut() = "/a?b=1".parse().unwrap();

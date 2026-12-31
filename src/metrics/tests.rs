@@ -58,7 +58,10 @@ fn logs_keep_the_routed_revision_in_completion_order_across_reuse() {
             0,
             0,
             service,
-            revision,
+            Trace {
+                revision,
+                ..Trace::default()
+            },
         );
     };
     for _ in 0..LOGS {
