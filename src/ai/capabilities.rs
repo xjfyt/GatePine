@@ -29,7 +29,7 @@ pub(super) fn validate(target: &AiTarget) -> Result<()> {
         ensure!(
             match target.task.as_str() {
                 "embeddings" => false,
-                "responses" => matches!(name, "stream" | "jsonObject" | "jsonSchema"),
+                "responses" => matches!(name, "stream" | "tools" | "jsonObject" | "jsonSchema"),
                 _ => target.provider != "anthropic" || name != "jsonObject",
             },
             "AI 目标 {id} 当前任务和协议不支持 {name}"
@@ -61,6 +61,9 @@ impl Required {
             ..Default::default()
         };
         if task == Task::Responses {
+            // Input::parse requires explicit declarations for every tool
+            // field and every historical pair, even for tool_choice=none.
+            required.tools = input.get("tools").is_some();
             let format = &input["text"]["format"]["type"];
             required.json_object = format == "json_object";
             required.json_schema = format == "json_schema";
@@ -106,9 +109,10 @@ impl Required {
 
     pub(super) fn compatible(&self, target: &AiTarget) -> bool {
         let Some(features) = target.capabilities.as_deref() else {
-            // Existing Responses deployments opt into structured output
-            // explicitly. Their legacy text and streamed text remain enabled.
-            return target.task != "responses" || !(self.json_object || self.json_schema);
+            // Existing Responses deployments opt into tools and structured
+            // output explicitly. Legacy text and streamed text remain enabled.
+            return target.task != "responses"
+                || !(self.tools || self.json_object || self.json_schema);
         };
         let has = |name: &str| features.iter().any(|f| f == name);
         (!self.stream || has("stream"))

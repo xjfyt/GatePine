@@ -183,9 +183,10 @@ impl Task {
         target: &AiTarget,
         response: Response,
         stream: bool,
+        tools: Option<Box<responses::Tools>>,
     ) -> anyhow::Result<Response> {
         match self {
-            Self::Responses => responses::decode(target, response, stream).await,
+            Self::Responses => responses::decode(target, response, stream, tools).await,
             _ => adapters::decode(target, response, self == Self::Embeddings, stream).await,
         }
     }
@@ -418,9 +419,12 @@ pub async fn forward(
             last = Some((status, endpoint, service.id.clone(), lease));
             continue;
         }
+        // The decoder needs only the names and choice. Drop the original
+        // function definitions, results and prompt before polling the reply.
+        let tools = response_input.and_then(responses::Input::into_tools);
         drop(input);
         let mut result = if status.is_success() {
-            task.decode(t, response, stream)
+            task.decode(t, response, stream, tools)
                 .await
                 .unwrap_or_else(|cause| {
                     let mut res = error(StatusCode::BAD_GATEWAY, "invalid_provider_response");

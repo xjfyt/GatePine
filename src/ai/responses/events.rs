@@ -1,5 +1,7 @@
 //! Responses has named SSE events and a terminal response object, unlike
 //! Chat's [DONE] marker. Reuse the same bounded line and data parser.
+mod call;
+
 use super::{Output, TIMEOUT};
 use crate::ai::adapters::sse::{OutputBuffer, Parser};
 use anyhow::{Result, bail, ensure};
@@ -16,6 +18,7 @@ struct Decoder {
     sequence: u64,
     content: bool,
     usage: crate::llm::StreamUsage,
+    calls: call::Calls,
 }
 
 fn index(value: &Value, name: &str) -> Result<u64> {
@@ -49,7 +52,10 @@ impl Decoder {
                     _ => "in_progress",
                 };
                 done = status != "in_progress";
-                out["response"] = self.output.project(&value["response"], status)?;
+                let response = &value["response"];
+                out["response"] = self.output.snapshot(response, status, |function| {
+                    self.calls.snapshot(response, status, function)
+                })?;
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let i = index(&value, "output_index")?;
@@ -59,7 +65,26 @@ impl Decoder {
                     "completed"
                 };
                 out["output_index"] = i.into();
-                out["item"] = self.output.item(&value["item"], i, status)?;
+                let item = &value["item"];
+                out["item"] = if item["type"] == "function_call" {
+                    ensure!(value.get("output_index").is_some());
+                    let function = self.output.function(item, i, status)?;
+                    self.calls.item(&function, status)?;
+                    function.local(&self.output, status)
+                } else {
+                    if self.output.tools.is_some() {
+                        self.calls.other(i, &item["id"])?;
+                    }
+                    self.output.item(item, i, status)?
+                };
+            }
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                ensure!(value.get("output_index").is_some());
+                let i = index(&value, "output_index")?;
+                self.calls
+                    .arguments(i, &mut value, &mut out, kind.ends_with(".done"))?;
+                out["output_index"] = i.into();
+                out["item_id"] = self.output.function_id(i).into();
             }
             "response.content_part.added"
             | "response.content_part.done"
@@ -68,6 +93,9 @@ impl Decoder {
             | "response.refusal.delta"
             | "response.refusal.done" => {
                 let i = index(&value, "output_index")?;
+                if self.output.tools.is_some() {
+                    self.calls.other(i, &value["item_id"])?;
+                }
                 out["output_index"] = i.into();
                 out["content_index"] = index(&value, "content_index")?.into();
                 out["item_id"] = self.output.item_id(i).into();
@@ -92,7 +120,10 @@ impl Decoder {
         }
         let frame = buffer.encode(Some(kind), &out, &self.output.alias)?;
         if !self.content
-            && kind == "response.output_text.delta"
+            && matches!(
+                kind,
+                "response.output_text.delta" | "response.function_call_arguments.delta"
+            )
             && out["delta"].as_str().is_some_and(|s| !s.is_empty())
         {
             self.usage.mark_content();
@@ -138,6 +169,7 @@ pub(super) fn translate(body: Body, output: Output, usage: crate::llm::StreamUsa
         sequence: 0,
         content: false,
         usage,
+        calls: call::Calls::default(),
     };
     Body::from_stream(stream::try_unfold(Some(decoder), |state| async move {
         let Some(mut decoder) = state else {
@@ -171,6 +203,7 @@ mod tests {
             alias: "alias".into(),
             id: "resp_local".into(),
             created: 10,
+            tools: None,
         };
         let mut stream =
             translate(Body::from(upstream), output, Default::default()).into_data_stream();

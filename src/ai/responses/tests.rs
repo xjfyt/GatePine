@@ -3,6 +3,8 @@ use axum::body::Bytes;
 use futures_util::{StreamExt, stream};
 use std::{io, sync::Arc, time::Duration};
 
+mod functions;
+
 fn target() -> AiTarget {
     AiTarget {
         provider: "openai".into(),
@@ -199,7 +201,7 @@ async fn json_redacts_and_accounts_for_both_terminal_states() {
             "application/json; charset=utf-8",
             Body::from(doc.to_string()),
         );
-        let res = decode(&target(), response, false).await.unwrap();
+        let res = decode(&target(), response, false, None).await.unwrap();
         assert_eq!(res.headers()[CACHE_CONTROL], "no-store");
         assert!(!res.headers().contains_key("x-provider-id"));
         let ReportedUsage(a, b) = *res.extensions().get().unwrap();
@@ -226,18 +228,18 @@ async fn malformed_responses_do_not_pass_through() {
         let mut doc = answer();
         doc[field] = content;
         let response = reply("application/json", Body::from(doc.to_string()));
-        assert!(decode(&target(), response, false).await.is_err());
+        assert!(decode(&target(), response, false, None).await.is_err());
     }
     for res in [
         reply("application/json", Body::from(vec![0; JSON_LIMIT + 1])),
         reply("text/event-stream", Body::empty()),
     ] {
-        assert!(decode(&target(), res, false).await.is_err());
+        assert!(decode(&target(), res, false, None).await.is_err());
     }
 }
 
 async fn sse(body: Body) -> Response {
-    decode(&target(), reply("text/event-stream", body), true)
+    decode(&target(), reply("text/event-stream", body), true, None)
         .await
         .unwrap()
 }

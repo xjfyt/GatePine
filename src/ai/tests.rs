@@ -380,7 +380,8 @@ fn deployment_capabilities_preserve_legacy_and_enforce_adapter_boundaries() {
         ),
         ("openai", "embeddings", vec![], true),
         ("openai", "embeddings", vec!["stream"], false),
-        ("openai", "responses", vec!["tools"], false),
+        ("openai", "responses", vec!["tools"], true),
+        ("openai", "responses", vec!["tools", "tools"], false),
         ("openai", "responses", vec!["stream", "streamUsage"], false),
         ("openai", "responses", vec!["stream"], true),
         ("openai", "responses", vec!["jsonObject"], true),
@@ -388,7 +389,7 @@ fn deployment_capabilities_preserve_legacy_and_enforce_adapter_boundaries() {
         (
             "openai",
             "responses",
-            vec!["stream", "jsonSchema", "jsonObject"],
+            vec!["stream", "jsonSchema", "jsonObject", "tools"],
             true,
         ),
         ("openai", "responses", vec!["vision"], false),
@@ -451,6 +452,50 @@ fn responses_require_explicit_format_support_on_the_same_deployment_as_stream() 
             target.task = "chat".into();
             target.capabilities = Some(vec![]);
             assert!(chat.compatible(&target));
+        }
+    }
+}
+
+#[test]
+fn response_tools_require_explicit_support_even_when_replaying_with_choice_none() {
+    let mut target = AiTarget {
+        task: "responses".into(),
+        provider: "openai".into(),
+        ..Default::default()
+    };
+    for choice in [
+        json!("auto"),
+        json!("none"),
+        json!({"type":"function","name":"f"}),
+    ] {
+        let request = json!({
+            "input":"question",
+            "tools":[{"type":"function","name":"f","parameters":{}}],
+            "tool_choice":choice,
+            "text":{"format":{"type":"json_object"}}
+        });
+        let required = capabilities::Required::from_input(Task::Responses, true, &request);
+        let tools = capabilities::Required::from_input(
+            Task::Responses,
+            false,
+            &json!({
+                "tools":request["tools"], "tool_choice":choice
+            }),
+        );
+        target.capabilities = None;
+        assert!(!required.compatible(&target));
+        assert!(!tools.compatible(&target));
+        for mask in 0..8 {
+            target.capabilities = Some(
+                ["tools", "stream", "jsonObject"]
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, name)| (*name).to_string())
+                    .collect(),
+            );
+            assert_eq!(required.compatible(&target), mask == 7);
+            assert_eq!(tools.compatible(&target), mask & 1 != 0);
         }
     }
 }

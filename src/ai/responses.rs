@@ -1,10 +1,12 @@
-//! Stateless Responses text and structured output. Its allowlist is intentionally
-//! narrower than Chat: a deployment credential must not give unrelated callers
-//! access to each other's conversations, stored responses, files or tools.
+//! Stateless Responses text, structured output and application-owned functions.
+//! A deployment credential must not give unrelated callers access to each
+//! other's conversations, stored responses, files or hosted tools.
 mod events;
+mod history;
 mod project;
 #[cfg(test)]
 mod tests;
+mod tools;
 
 use super::adapters::{JSON_LIMIT, TIMEOUT, response_media};
 use crate::{llm::ReportedUsage, model::AiTarget};
@@ -20,6 +22,7 @@ use serde_json::json;
 use serde_json::{Map, Value};
 use std::io;
 use tokio::time::timeout;
+pub(super) use tools::Tools;
 
 fn only(v: &Value, keys: &[&str]) -> bool {
     v.as_object()
@@ -95,7 +98,11 @@ fn output_format(text: &Value) -> bool {
 }
 
 /// Validated once per request. Only borrowed until the last provider attempt.
-pub(super) struct Input<'a>(&'a Map<String, Value>);
+pub(super) struct Input<'a> {
+    fields: &'a Map<String, Value>,
+    tools: Option<Box<Tools>>,
+    history: Option<history::History<'a>>,
+}
 
 impl<'a> Input<'a> {
     pub(super) fn parse(input: &'a Value) -> Result<Self> {
@@ -105,12 +112,9 @@ impl<'a> Input<'a> {
         for (key, value) in fields {
             let valid = match key.as_str() {
                 "model" => text(value),
-                "input" => {
-                    text(value)
-                        || value
-                            .as_array()
-                            .is_some_and(|items| !items.is_empty() && items.iter().all(message))
-                }
+                // Validated together below so history can only refer to a
+                // function declared on this same request, even with "none".
+                "input" | "tools" | "tool_choice" | "parallel_tool_calls" => true,
                 "text" => output_format(value),
                 "instructions" => value.is_string(),
                 "temperature" => value.as_f64().is_some_and(|t| (0.0..=2.0).contains(&t)),
@@ -125,19 +129,37 @@ impl<'a> Input<'a> {
             ensure!(valid, "unsupported response parameter");
         }
         ensure!(fields.contains_key("model") && fields.contains_key("input"));
-        Ok(Self(fields))
+        let tools = Tools::parse(fields)?;
+        let history = history::History::parse(&fields["input"], tools.as_deref())?;
+        Ok(Self {
+            fields,
+            tools,
+            history,
+        })
+    }
+
+    pub(super) fn into_tools(self) -> Option<Box<Tools>> {
+        self.tools
     }
 
     pub(super) fn encode(&self, target: &AiTarget) -> Result<(String, Vec<u8>)> {
         ensure!(target.provider == "openai" && target.task == "responses");
-        ensure!(self.0["model"] == target.alias);
+        ensure!(self.fields["model"] == target.alias);
         let mut bytes = Vec::new();
         let mut serializer = serde_json::Serializer::new(&mut bytes);
         let mut body = serializer.serialize_map(None)?;
-        for (key, value) in self.0 {
-            if !matches!(key.as_str(), "model" | "store") {
-                body.serialize_entry(key, value)?;
+        for (key, value) in self.fields {
+            match (key.as_str(), &self.history) {
+                ("model" | "store" | "parallel_tool_calls", _) => (),
+                ("input", Some(history)) => body.serialize_entry(key, history)?,
+                _ => body.serialize_entry(key, value)?,
             }
+        }
+        if self.tools.is_some() {
+            if !self.fields.contains_key("tool_choice") {
+                body.serialize_entry("tool_choice", "auto")?;
+            }
+            body.serialize_entry("parallel_tool_calls", &false)?;
         }
         body.serialize_entry("model", &target.model)?;
         body.serialize_entry("store", &false)?;
@@ -157,19 +179,29 @@ struct Output {
     alias: String,
     id: String,
     created: i64,
+    tools: Option<Box<Tools>>,
 }
 
 impl Output {
-    fn new(target: &AiTarget) -> Self {
+    fn new(target: &AiTarget, tools: Option<Box<Tools>>) -> Self {
         Self {
             alias: target.alias.clone(),
             id: format!("resp_{}", uuid::Uuid::new_v4().simple()),
             created: chrono::Utc::now().timestamp(),
+            tools,
         }
     }
 
     fn item_id(&self, index: u64) -> String {
         format!("msg_{}_{index}", &self.id[5..])
+    }
+
+    fn function_id(&self, index: u64) -> String {
+        format!("fc_{}_{index}", &self.id[5..])
+    }
+
+    fn call_id(&self, index: u64) -> String {
+        format!("call_{}_{index}", &self.id[5..])
     }
 }
 
@@ -177,10 +209,11 @@ pub(super) async fn decode(
     target: &AiTarget,
     response: Response,
     stream: bool,
+    tools: Option<Box<Tools>>,
 ) -> Result<Response> {
     ensure!(target.provider == "openai" && target.task == "responses");
     let media = response_media(&response, stream)?;
-    let output = Output::new(target);
+    let output = Output::new(target, tools);
     let body = response.into_body();
     let mut reply = Response::builder()
         .header(CONTENT_TYPE, media)
