@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -204,6 +205,45 @@ class RecoveryPreflight(unittest.TestCase):
         (self.data / "auth.db").write_text(CANARY)
         self.assertIn("invalid_database", check(self, self.data, success=False)["errors"])
 
+    def test_hourly_snapshot_and_optional_journal_are_copied_verbatim(self):
+        name = "metrics-hourly.db"
+        (self.data / name).write_bytes(CANARY.encode())
+        before = snapshot(self.data)
+        self.assertFalse(check(self, self.data)["copied"])
+        self.assertEqual(before, snapshot(self.data))
+        journal = name + "-journal"
+        (self.data / journal).write_bytes(b"journal-" + CANARY.encode())
+        before = snapshot(self.data)
+        report = check(self, self.data, "--destination", self.out, "--copy")
+        self.assertTrue(report["copied"])
+        self.assertEqual(before, snapshot(self.data))
+        for entry in (name, journal):
+            self.assertEqual(before[entry], snapshot(self.out)[entry])
+
+    def test_orphan_hourly_journal_and_unrecognized_sidecars_stop_before_copy(self):
+        for suffix, code in (("-journal", "orphan_hourly_journal"),
+                             ("-wal", "unknown_root_entry"), ("-shm", "unknown_root_entry")):
+            with self.subTest(suffix=suffix):
+                orphan = self.data / ("metrics-hourly.db" + suffix)
+                orphan.write_text(CANARY)
+                report = check(self, self.data, "--destination", self.out, "--copy", success=False)
+                self.assertIn(code, report["errors"])
+                self.assertEqual(list(self.out.iterdir()), [])
+                self.assertEqual(orphan.read_text(), CANARY)
+                orphan.unlink()
+
+    def test_cleanly_closed_wal_files_without_sidecars_are_readable(self):
+        for filename in ("auth.db", "gateway.db"):
+            with closing(sqlite3.connect(self.data / filename)) as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            self.assertFalse((self.data / (filename + "-wal")).exists())
+            self.assertFalse((self.data / (filename + "-shm")).exists())
+        before = snapshot(self.data)
+        report = check(self, self.data, "--destination", self.out, "--copy")
+        self.assertEqual(report["history"]["revision"], 1)
+        self.assertEqual(snapshot(self.data), before)
+        self.assertEqual(snapshot(self.out).keys(), before.keys())
+
     def test_wal_snapshot_keeps_last_commit_without_creating_sidecars(self):
         backup = self.root / "wal-backup"
         shutil.copytree(self.data, backup)
@@ -236,7 +276,8 @@ class RealColdRestore(unittest.TestCase):
             site = source / "sites/team/site"
             site.mkdir(parents=True)
             (site / "index.html").write_bytes(PAGE)
-            with gateway(BINARY, source, ports["admin"], False) as guest:
+            history = {"GATEPINE_METRICS_HISTORY_HOURS": "24"}
+            with gateway(BINARY, source, ports["admin"], False, extra_env=history) as guest:
                 admin = guest.session("owner", password, "admin", bootstrap=True)
                 cert = admin.call("/certificates/import", pem)
                 config = {
@@ -248,17 +289,29 @@ class RealColdRestore(unittest.TestCase):
                 original = admin.call("/publish", {"baseRevision": 0, "config": config, "reason": "v1"})
                 config["routes"][0]["note"] = CANARY
                 admin.call("/publish", {"baseRevision": 1, "config": config, "reason": "v2"})
+                self.assertEqual(fetch(ports["secure"], "/", tls=client)[1], PAGE)
                 locked = check(self, source, "--copy", "--destination", backup, success=False)
                 self.assertEqual(locked["errors"], ["source_busy"])
             first = check(self, source, "--copy", "--destination", backup)
             second = check(self, backup, "--copy", "--destination", restored)
             self.assertEqual(first["history"], second["history"])
             self.assertEqual(first["accounts"], second["accounts"])
-            with gateway(BINARY, restored, ports["admin"], True) as guest:
+            self.assertEqual((source / "metrics-hourly.db").read_bytes(),
+                             (restored / "metrics-hourly.db").read_bytes())
+            with gateway(BINARY, restored, ports["admin"], True, extra_env=history) as guest:
                 fetch(ports["admin"], "/healthz")
                 admin = guest.session("owner", password, "admin")
                 self.assertEqual(admin.call("/config")["revision"], 2)
                 self.assertEqual(admin.call("/revisions/1")["config"], original["config"])
+                deadline = time.monotonic() + 10
+                while True:
+                    archive = admin.call("/metrics/hourly")
+                    if archive["status"] != "starting" or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(archive["status"], "ready")
+                self.assertEqual(sum((row["summary"] or {}).get("httpSamples", 0)
+                                     for row in archive["series"]), 1)
                 self.assertEqual(fetch(ports["secure"], "/", tls=client)[1], PAGE)
             (backup / "certs" / cert["keyFile"]).unlink()
             check(self, backup, success=False)

@@ -18,6 +18,10 @@ import tempfile
 LOCK = ".gatepine.lock"
 DATABASES = ("auth.db", "gateway.db")
 DB_FILES = {db + suffix for db in DATABASES for suffix in ("", "-wal", "-shm", "-journal")}
+# Optional history uses SQLite DELETE journaling. Preserve the database and
+# any recovery journal untouched, without opening either in the scratch copy.
+HOURLY = "metrics-hourly.db"
+ROOT_ENTRIES = DB_FILES | {"sites", "certs", HOURLY, HOURLY + "-journal"}
 OIDC = ("GATEPINE_OIDC_ISSUER", "GATEPINE_OIDC_CLIENT_ID",
         "GATEPINE_OIDC_CLIENT_SECRET", "GATEPINE_OIDC_REDIRECT_URI")
 CHUNK = 256 * 1024
@@ -87,7 +91,11 @@ def tree(root, current=None):
             if current is None:
                 if item.name == LOCK:
                     continue
-                require(item.name in DB_FILES | {"sites", "certs"}, "unknown_root_entry")
+                require(item.name in ROOT_ENTRIES, "unknown_root_entry")
+                if item.name == HOURLY + "-journal":
+                    # The regular-file check below validates the companion
+                    # entry independently. Do not follow links during lookup.
+                    require(os.path.lexists(root / HOURLY), "orphan_hourly_journal")
             path = Path(item.path)
             info = item.stat(follow_symlinks=False)
             folder = stat.S_ISDIR(info.st_mode)
@@ -277,7 +285,10 @@ def databases(source, scratch, report):
             elif name in DATABASES:
                 raise Problem("missing_database")
         for name in DATABASES:
-            uri = (temporary / name).as_uri() + "?mode=ro"
+            # Some SQLite builds cannot open a WAL database read-only after
+            # clean shutdown removed its sidecars. Allow WAL maintenance on
+            # this private copy only. open_checked still sets query_only=ON.
+            uri = (temporary / name).as_uri() + "?mode=rw"
             with closing(sqlite3.connect(uri, uri=True)) as db:
                 open_checked(db)
                 if name == "auth.db":

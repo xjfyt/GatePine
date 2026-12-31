@@ -6,7 +6,7 @@
 > - `tests/test_recovery_preflight.py` — 临时目录内的预检与恢复用例
 >
 > **维护提示** — 修改目录结构、SQLite 表、保留版本数、插件路径或环境引用字段时同步核对
-> **最后验证** — 2027-01-01，按代码与数据库契约静态核对，隔离恢复演练待执行
+> **最后验证** — 2027-01-01，macOS ARM64 上 Python 3.9.6 与 SQLite 3.54.0、Python 3.12.13 与 SQLite 3.50.4 各通过 12 项回归。覆盖 WAL 有无辅助文件、可选小时库、孤立回滚日志、两次冷复制、HTTPS 及恢复后读取小时记录
 
 ## 一、先停机并确认备份范围
 
@@ -39,7 +39,7 @@ python3 -B scripts/recovery.py --source ./stopped-data --scratch ./gp-scratch \
 | `warnings` | 仅历史版本缺件、存在未终结操作等需要人工核对的事项 |
 | `copied` | 仅在显式冷复制全部完成且逐文件读回比对后为真 |
 
-每次都检查两库的一致性、外键、关键表和保留版本的配置 JSON。为保留尚未合并的事务，数据库与现有辅助文件先复制到独占临时目录，再用 SQLite 只读打开副本。直接以只读模式打开原库仍可能建立共享内存文件，详见 [SQLite WAL 说明](https://sqlite.org/wal.html#read_only_databases)。`integrity_check` 未涵盖外键，故另执行 [foreign_key_check](https://sqlite.org/pragma.html#pragma_foreign_key_check)。
+每次都检查两库的一致性、外键、关键表和保留版本的配置 JSON。先将数据库与可见的辅助文件一起复制到独占临时目录，SQLite 只打开临时副本。部分环境读取 [WAL 格式](https://sqlite.org/wal.html#read_only_databases)时需要创建辅助文件。为兼容这类环境，临时副本以 [`mode=rw`](https://sqlite.org/uri.html#recognized_query_parameters) 打开，并设置 [`query_only=ON`](https://sqlite.org/pragma.html#pragma_query_only) 限制 SQL 修改。引擎可以在临时目录处理日志。完成后删除临时副本，源库及其辅助文件保持原样。显式冷复制也直接从停机源目录读取。`integrity_check` 未涵盖外键，故另执行 [foreign_key_check](https://sqlite.org/pragma.html#pragma_foreign_key_check)。
 
 现行版本缺少站点目录、SPA 的 `index.html` 或证书对会阻止复制。用 [Python TLS 加载接口](https://docs.python.org/3/library/ssl.html#ssl.SSLContext.load_cert_chain)核对 PEM 和密钥配对，不会交互索要口令。证书有效期、域名覆盖、链信任和 Rust TLS 加载结果须在隔离环境复核。仅旧版引用的缺件默认警告，若要求所有保留版本均可回滚，追加 `--all-revisions`。
 
@@ -72,9 +72,13 @@ python3 -B scripts/recovery.py --source ./gp-restore --scratch ./gp-scratch --ch
 
 对照恢复前后的账号数、发布版本、站点与证书清单。先用原版本二进制在隔离网络启动副本，核实 `/healthz`、管理员登录、历史版本、站点资源、TLS 握手和真实业务回源，再做升级。更改管理端口不会改变已保存的业务端口。异常时停止副本，按[恢复手册](./01-operations.md)切回原程序与原目录。预检通过仅表示本次所列项目满足条件。
 
+启用过[本机小时统计](./12-hourly.md)时，显式冷复制会带上可选的 `metrics-hourly.db`。正常关闭后可只有主库。若同目录仍有 `metrics-hourly.db-journal`，两者一起复制，不单独打开、重放或丢弃回滚日志。若只有日志没有主库，预检以 `orphan_hourly_journal` 停止。请人工核对停机状态、挂载路径和完整备份，勿凭空创建主库。其他同名前缀文件仍不在允许列表内。
+
+预检只对 `auth.db` 和 `gateway.db` 执行数据库结构与业务检查。若要保留统计，请以原保留期在隔离副本启动后核对历史接口和已知小时的合计。恢复转发时可独立关闭小时统计。
+
 ## 五、隔离复测
 
-下面的用例只操作临时目录。提供已构建的二进制并安装 OpenSSL 时，还会启动独立实例，生成一次性证书并演练两次复制、管理员登录、版本查询和 HTTPS 静态站点访问。检查命令最后的跳过项。
+下面的用例只操作临时目录。提供已构建的二进制并安装 OpenSSL 时，还会启动独立实例，生成一次性证书并演练两次复制、管理员登录、版本查询、小时合计读取和 HTTPS 静态站点访问。检查命令最后的跳过项。
 
 ```bash
 GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" python3 -B tests/test_recovery_preflight.py -v

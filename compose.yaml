@@ -20,6 +20,7 @@ services:
       GATEPINE_OIDC_AUTO_PROVISION:
       GATEPINE_POOL_KEYS:
       GATEPINE_POOL_IDLE:
+      GATEPINE_METRICS_HISTORY_HOURS:
     ports:
       - "127.0.0.1:9080:9080/tcp"
       - "127.0.0.1:8080:8080/tcp"

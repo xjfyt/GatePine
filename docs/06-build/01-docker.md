@@ -8,7 +8,7 @@
 > - `.github/workflows/ci.yml` — 自动检查
 >
 > **维护提示** — 构建阶段、运行用户、数据路径、端口、登录条件或自动检查变化时同步更新
-> **最后验证** — 2026-12-31
+> **最后验证** — 2027-01-01，复核 Compose 对小时统计变量的解析，未用生产数据卷重建容器
 
 ## 一、首次启动
 
@@ -55,11 +55,14 @@ Compose 可以透传单点登录所需的 `GATEPINE_OIDC_*` 环境变量。初�
 
 Compose 透传可选的 `GATEPINE_POOL_KEYS` 与 `GATEPINE_POOL_IDLE`，分别控制回源池键总量与每池空闲连接数。默认留空时由程序使用内置值，具体选择见[容量对照](../05-maintenance/04-performance.md)。
 
+若要跨重启保留[本机小时统计](../05-maintenance/12-hourly.md)，在部署环境设置 `GATEPINE_METRICS_HISTORY_HOURS` 为 1 至 744，再创建或计划内重建容器。不设置或设为 0 时关闭，旧文件仍保留在原卷中。环境变量改动需要重建容器，请先备份并安排连接排空。
+
 镜像以 UID 和 GID 10001 运行，Compose 启用只读根文件系统，应用数据写入名为 `gatepine-data` 的项目数据卷。首次创建空卷时会继承镜像预置的目录，参见 [Docker 卷说明](https://docs.docker.com/engine/storage/volumes/)。改用已有宿主目录时，先为运行用户授予数据目录写权限，保护证书私钥并保持最小读取范围。
 
 | 路径 | 用途 |
 |---|---|
 | `/data` | 账户与配置数据库，以及对应的 SQLite 事务文件 |
+| `/data/metrics-hourly.db` | 可选小时合计。主库最多 4 MiB，事务和文件系统另留空间 |
 | `/data/certs` | 证书链与私钥，限制其他用户读取 |
 | `/data/sites` | 静态站点根目录，站点配置只填相对目录 |
 
