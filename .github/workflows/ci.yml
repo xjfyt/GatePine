@@ -66,6 +66,7 @@ jobs:
           fixtures="$RUNNER_TEMP/gatepine-fixtures/bin/python"
           "$fixtures" -m pip install --only-binary=:all: h2==4.3.0 PyYAML==6.0.3 jsonschema==4.25.1
           "$fixtures" -B scripts/check-responses.py --binary target/debug/gatepine
+          "$fixtures" -B scripts/check-aggregate.py --binary target/debug/gatepine
           GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" "$fixtures" -B -m unittest discover -s tests
           python3 -B -m unittest discover -s scripts/clients
           python3 -B -m unittest discover -s deploy/plugins
@@ -96,5 +97,6 @@ jobs:
           node scripts/bindings-console-smoke.mjs target/debug/gatepine
           node scripts/hourly-console-smoke.mjs target/debug/gatepine
           node scripts/affinity-console-smoke.mjs target/debug/gatepine
+          node scripts/aggregate-console-smoke.mjs target/debug/gatepine
           node scripts/plugin-console-smoke.mjs target/debug/gatepine
           node scripts/request-console-smoke.mjs target/debug/gatepine
