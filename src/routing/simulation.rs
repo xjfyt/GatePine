@@ -1,16 +1,24 @@
-//! Explain a proposed route using the same selection as the live data plane.
+//! Explain candidate routes with the same matchers as the live data plane.
+//! Do not construct an Index here. Its policy table loads real credentials.
 use super::{normalize_path, redirect_code, rewrite, select, validate};
-use crate::model::Config;
+use crate::model::{Config, Listener};
 use anyhow::{Context, Result, ensure};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, uri::Authority};
+use axum::{
+    body::Body,
+    extract::Request,
+    http::{HeaderName, HeaderValue, Method, uri::Authority},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+mod comparison;
+mod decisions;
+pub use comparison::compare;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Input {
-    config: Config,
+struct Sample {
     listener_id: String,
     #[serde(default)]
     host: String,
@@ -22,17 +30,56 @@ struct Input {
     headers: BTreeMap<String, String>,
     #[serde(default)]
     query: BTreeMap<String, String>,
+    #[serde(default)]
+    peer_ip: String,
 }
 
-pub fn simulate(input: Value) -> Result<Value> {
-    let req: Input = serde_json::from_value(input).context("请检查试算请求字段")?;
-    validate(&req.config)?;
-    let listener = req
-        .config
+fn validate_candidate(cfg: &Config) -> Result<()> {
+    validate(cfg)?;
+    crate::policy::validate(cfg)
+}
+
+fn sample(input: Value) -> Result<Sample> {
+    // Input errors must not embed header or query values from deserialization.
+    ensure!(input.is_object(), "试算样例必须为对象");
+    serde_json::from_value(input).map_err(|_| anyhow::anyhow!("请检查试算请求字段"))
+}
+
+pub fn simulate(mut input: Value) -> Result<Value> {
+    let candidate = input
+        .as_object_mut()
+        .and_then(|fields| fields.remove("config"))
+        .context("缺少试算配置")?;
+    let cfg: Config =
+        serde_json::from_value(candidate).map_err(|_| anyhow::anyhow!("请检查试算配置字段"))?;
+    validate_candidate(&cfg)?;
+    let req = sample(input)?;
+    let listener = cfg
         .listeners
         .iter()
         .find(|l| l.id == req.listener_id)
         .context("未找到指定监听器")?;
+    explain(&cfg, listener, &req)
+}
+
+fn unmatched(reasons: Vec<String>, web: bool) -> Value {
+    let mut branch = json!({
+        "serviceId": "", "percent": 100, "outcome": "noMatch",
+        "reasons": [], "onlineChecks": []
+    });
+    if web {
+        branch["status"] = 404.into();
+    }
+    json!({
+        "routeId": "", "action": "noMatch", "target": "", "path": "", "reasons": reasons,
+        "peerSource": "unknown", "policyIds": [], "branches": [branch]
+    })
+}
+
+fn explain(cfg: &Config, listener: &Listener, req: &Sample) -> Result<Value> {
+    let peer = (!req.peer_ip.is_empty())
+        .then(|| req.peer_ip.parse().context("直接连接 IP 的格式无效"))
+        .transpose()?;
     let web = matches!(listener.protocol.as_str(), "http" | "https");
     let mut host = String::new();
     if web || (listener.protocol == "tls" && !req.host.is_empty()) {
@@ -43,27 +90,25 @@ pub fn simulate(input: Value) -> Result<Value> {
         );
         host = authority.host().trim_end_matches('.').to_owned();
     }
-    let mut headers = HeaderMap::new();
+    let mut request = Request::new(Body::empty());
     let mut query = String::new();
     let mut path = "/".to_owned();
-    let mut method = "";
     if web {
-        method = if req.method.is_empty() {
-            "GET"
+        *request.method_mut() = if req.method.is_empty() {
+            Method::GET
         } else {
-            &req.method
+            Method::from_bytes(req.method.as_bytes()).context("请求方法无效")?
         };
-        Method::from_bytes(method.as_bytes()).context("请求方法无效")?;
         let (raw, suffix) = req.path.split_once('?').unwrap_or((&req.path, ""));
         path = normalize_path(if raw.is_empty() { "/" } else { raw })?.into_owned();
         query.push_str(suffix);
         url::form_urlencoded::Serializer::new(&mut query)
-            .extend_pairs(req.query)
+            .extend_pairs(&req.query)
             .finish();
-        for (name, val) in req.headers {
-            headers.try_append(
+        for (name, val) in &req.headers {
+            request.headers_mut().try_append(
                 HeaderName::from_bytes(name.as_bytes())?,
-                HeaderValue::from_str(&val)?,
+                HeaderValue::from_str(val)?,
             )?;
         }
     }
@@ -74,18 +119,16 @@ pub fn simulate(input: Value) -> Result<Value> {
         listener.port
     )];
     let Some(route) = select(
-        &req.config,
+        cfg,
         &req.listener_id,
         &host,
         &path,
-        method,
-        &headers,
+        if web { request.method().as_str() } else { "" },
+        request.headers(),
         &query,
     ) else {
         reasons.push("没有符合当前监听器和请求条件的路由".into());
-        return Ok(
-            json!({"routeId":"","action":"noMatch","target":"","path":"","reasons":reasons}),
-        );
+        return Ok(unmatched(reasons, web));
     };
     if web {
         let mode = if route.exact_path {
@@ -107,8 +150,7 @@ pub fn simulate(input: Value) -> Result<Value> {
     }
     let target = match route.action.as_str() {
         "ai" => {
-            let count = req
-                .config
+            let count = cfg
                 .ai_targets
                 .iter()
                 .filter(|t| t.route_id == route.id)
@@ -131,7 +173,7 @@ pub fn simulate(input: Value) -> Result<Value> {
         ));
     }
     if route.action == "redirect" {
-        reasons.push(format!("返回 HTTP {} 重定向", redirect_code(route)));
+        reasons.push(format!("重定向动作配置为 HTTP {}", redirect_code(route)));
     }
     if route.canary_percent > 0 {
         reasons.push(format!(
@@ -147,7 +189,11 @@ pub fn simulate(input: Value) -> Result<Value> {
     } else {
         String::new()
     };
-    let mut result = json!({"routeId":route.id,"action":route.action,"target":target,"path":path,"reasons":reasons});
+    let (source, branches) = decisions::evaluate(cfg, listener, route, peer, &request)?;
+    let mut result = json!({
+        "routeId":route.id, "action":route.action, "target":target, "path":path, "reasons":reasons,
+        "peerSource":source, "policyIds":route.policy_ids, "branches":branches
+    });
     if route.action == "redirect" {
         result["redirectCode"] = redirect_code(route).into();
     }
@@ -288,6 +334,75 @@ mod tests {
             let result = simulate(req).unwrap();
             assert_eq!(result["target"], "queue");
             assert_eq!(result["path"], "");
+            assert_eq!(result["branches"][0]["outcome"], "pass");
         }
+    }
+
+    #[test]
+    fn four_layer_acls_ignore_forwarded_headers_and_have_no_http_status() {
+        let request = json!({
+            "config":{
+                "listeners":[{"id":"dns","protocol":"udp","bind":"127.0.0.1","port":15353}],
+                "services":[{"id":"resolver","protocol":"udp","allowIps":["192.0.2.0/24"],
+                    "endpoints":[{"host":"example.org","port":53}]}],
+                "routes":[{"id":"in","listenerId":"dns","action":"proxy","serviceId":"resolver"}]
+            },
+            "listenerId":"dns","peerIp":"203.0.113.1","headers":{"X-Forwarded-For":"192.0.2.1"}
+        });
+        let result = simulate(request).unwrap();
+        assert_eq!(result["peerSource"], "direct");
+        assert_eq!(result["branches"][0]["outcome"], "deny");
+        assert!(result["branches"][0].get("status").is_none());
+    }
+
+    #[test]
+    fn comparison_highlights_redacted_targets_without_disclosing_their_queries() {
+        let mut input = example();
+        let mut config = input.as_object_mut().unwrap().remove("config").unwrap();
+        config["routes"][0] = json!({
+            "id":"legacy","listenerId":"web","host":"demo.example.org","pathPrefix":"/api",
+            "action":"redirect","redirect":"/new?ref=old-hidden"
+        });
+        let active = serde_json::from_value(config.clone()).unwrap();
+        config["routes"][0]["redirect"] = json!("/new?ref=other-hidden");
+        let result = compare(
+            json!({
+                "baseRevision":2, "config": config, "samples":[input]
+            }),
+            2,
+            &active,
+        )
+        .unwrap();
+        let row = &result["results"][0];
+        assert_eq!(row["before"], row["after"]);
+        assert_eq!(row["changed"], true);
+        assert_eq!(row["after"]["branches"][0]["outcome"], "redirect");
+        assert!(!row.to_string().contains("hidden"));
+    }
+
+    #[test]
+    fn source_and_policy_verdicts_do_not_use_business_credentials() {
+        let mut req = example();
+        req["config"]["policies"] = json!([{"id":"users","allowIps":["198.51.100.0/24"],
+            "apiKeyEnv":"GATEPINE_KEY_EXAMPLE","corsOrigins":["https://app.example.org"],
+            "plugin":{"id":"example","report":true}}]);
+        req["config"]["routes"][0]["policyIds"] = json!(["users"]);
+        req["headers"]["Origin"] = json!("https://other.example.org");
+        assert_eq!(
+            simulate(req.clone()).unwrap()["branches"][0]["outcome"],
+            "unknown"
+        );
+        req["peerIp"] = json!("::ffff:198.51.100.12");
+        let result = simulate(req.clone()).unwrap();
+        let branch = &result["branches"][0];
+        assert_eq!(branch["outcome"], "pass");
+        assert!(branch["reasons"].to_string().contains("不授予"));
+        assert!(branch["onlineChecks"].to_string().contains("密钥"));
+        assert!(branch["onlineChecks"].to_string().contains("插件"));
+        assert!(!result.to_string().contains("GATEPINE_KEY_EXAMPLE"));
+        req["config"]["policies"][0]["denyIps"] = json!(["198.51.100.12"]);
+        let result = simulate(req).unwrap();
+        assert_eq!(result["branches"][0]["status"], 403);
+        assert_eq!(result["branches"][0]["onlineChecks"], json!([]));
     }
 }

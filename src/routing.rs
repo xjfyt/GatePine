@@ -9,7 +9,7 @@ use std::{
 
 mod simulation;
 mod validation;
-pub use simulation::simulate;
+pub use simulation::{compare, simulate};
 pub use validation::validate;
 #[cfg(test)]
 mod tests;

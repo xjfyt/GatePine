@@ -53,6 +53,23 @@ pub(crate) fn consumer_identity<'a>(req: &Request, cfg: &'a Config) -> Option<(&
     Some((&policy.id, &policy.consumers[c].id))
 }
 
+// Offline simulation uses the same CORS rules without consulting credentials,
+// mutating limits, invoking extensions, or making upstream requests.
+pub(crate) fn simulate_cors(req: &Request, route: &Route, p: &Policy) -> Option<StatusCode> {
+    cors::preflight(req, route, p).map(|r| r.status())
+}
+
+pub(crate) fn simulate_origin(headers: &HeaderMap, p: &Policy) -> Option<bool> {
+    let origin = origin(headers)?;
+    let mut response = StatusCode::OK.into_response();
+    cors::respond(&mut response, p, Some(&origin)).ok()?;
+    Some(
+        response
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+    )
+}
+
 struct Window {
     start: Instant,
     counts: HashMap<String, u32>,

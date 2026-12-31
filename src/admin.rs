@@ -104,6 +104,29 @@ async fn preview(State(rt): Shared, Json(input): Json<Change>) -> Output {
 async fn simulate(Json(input): Json<Value>) -> Output {
     blocking(move || routing::simulate(input)).await.map(Json)
 }
+async fn compare(State(rt): Shared, Json(input): Json<Value>) -> Output {
+    // Retain only the configuration, not active pools, credentials or TLS keys.
+    let (revision, config) = {
+        let current = rt.snapshot();
+        if !current.ready {
+            return Err(Error(
+                StatusCode::CONFLICT,
+                "当前版本尚未激活，请先单独试算候选配置".into(),
+            ));
+        }
+        (current.revision, current.config.clone())
+    };
+    let report = blocking(move || routing::compare(input, revision, &config)).await?;
+    let current = rt.snapshot().revision;
+    if current != revision {
+        return Err(anyhow::Error::new(crate::history::Conflict {
+            base: revision,
+            current,
+        })
+        .into());
+    }
+    Ok(Json(report))
+}
 async fn publish(
     State(rt): Shared,
     Extension(id): Extension<Arc<Identity>>,
@@ -265,6 +288,7 @@ pub fn router(rt: Arc<Runtime>, auth: Arc<Auth>) -> Router {
         Router::new()
             .route("/config", get(config))
             .route("/simulate", post(simulate))
+            .route("/simulate/compare", post(compare))
             .route("/preview", post(preview))
             .route("/revisions", get(revisions))
             .route("/revisions/{revision}", get(revision))
