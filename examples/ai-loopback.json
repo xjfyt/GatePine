@@ -1,0 +1,44 @@
+{
+  "certificates": [],
+  "listeners": [
+    { "id": "demo-web", "protocol": "http", "bind": "127.0.0.1", "port": 18081 }
+  ],
+  "services": [
+    {
+      "id": "demo-origin",
+      "note": "回环测试上游",
+      "protocol": "http",
+      "endpoints": [{ "host": "127.0.0.1", "port": 18082 }],
+      "allowIps": ["127.0.0.1"]
+    }
+  ],
+  "policies": [
+    { "id": "demo-auth", "apiKeyEnv": "GATEPINE_KEY_DEMO", "ratePerSecond": 10 }
+  ],
+  "routes": [
+    {
+      "id": "demo-ai",
+      "note": "仅用于本机验证模型别名和用量",
+      "listenerId": "demo-web",
+      "host": "127.0.0.1",
+      "pathPrefix": "/ai",
+      "methods": ["GET", "POST"],
+      "action": "ai",
+      "policyIds": ["demo-auth"]
+    }
+  ],
+  "aiTargets": [
+    {
+      "id": "demo-chat",
+      "routeId": "demo-ai",
+      "alias": "chat",
+      "provider": "openai",
+      "serviceId": "demo-origin",
+      "model": "demo-chat-v1",
+      "priority": 0,
+      "weight": 1,
+      "maxConcurrency": 4,
+      "rpm": 60
+    }
+  ]
+}

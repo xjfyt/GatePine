@@ -1,11 +1,5 @@
 //! Connection handling is separate from administration. A request sees one revision.
-use crate::{
-    files,
-    metrics::{Active, Metrics},
-    model::Listener,
-    policy, proxy, routing,
-    runtime::Runtime,
-};
+use crate::{files, metrics::Active, model::Listener, policy, proxy, routing, runtime::Runtime};
 use axum::{
     body::{Body, Bytes},
     extract::Request,
@@ -27,7 +21,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -40,27 +34,42 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 struct Access {
-    metrics: Arc<Metrics>,
-    _active: Active,
+    active: Active,
     start: Instant,
-    method: String,
+    method: http::Method,
     route: String,
     service: String,
     llm: Option<Box<crate::llm::Tracker>>,
+    ai: Option<Box<crate::ai::stats::Lease>>,
+    incomplete: bool,
     upstream: String,
     status: u16,
-    received: Arc<AtomicU64>,
+    received: Option<Arc<AtomicU64>>,
     sent: u64,
 }
 impl Drop for Access {
     fn drop(&mut self) {
-        let received = self.received.load(Ordering::Relaxed);
-        if let Some(tracker) = self.llm.take() {
-            tracker.finish(self.status, received, self.sent);
+        let received = self
+            .received
+            .as_ref()
+            .map_or(0, |r| r.load(Ordering::Relaxed));
+        if self.incomplete && self.status < 400 {
+            self.status = 499;
         }
-        self.metrics.record_target(
-            &self.route,
-            &self.method,
+        let usage = self
+            .llm
+            .take()
+            .and_then(|tracker| tracker.finish(self.status, received, self.sent));
+        if let Some(lease) = self.ai.take() {
+            lease.finish(self.status, usage);
+        }
+        self.active.record_target(
+            if self.route.is_empty() {
+                "<unmatched>"
+            } else {
+                &self.route
+            },
+            self.method.as_str(),
             self.status,
             self.start.elapsed(),
             &self.upstream,
@@ -90,6 +99,12 @@ impl HttpBody for Measured {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if frame.is_ready()
+            && (matches!(frame, Poll::Ready(None)) || self.body.is_end_stream())
+            && let Some(log) = &mut self.access
+        {
+            log.incomplete = false;
+        }
         match &frame {
             Poll::Ready(Some(Ok(f))) => {
                 if let Some(bytes) = f.data_ref() {
@@ -155,13 +170,22 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .http2()
         .max_concurrent_streams(128)
         .max_header_list_size(32768);
+    // Hyper can keep many requests on one connection. Share its immutable
+    // options, including the certificate list, across all streams.
+    let options = Arc::new((listener, sni, OnceLock::new()));
     let service = service_fn(move |raw: hyper::Request<Incoming>| {
         let rt = rt.clone();
-        let listener = listener.clone();
-        let sni = sni.clone();
+        let options = options.clone();
         async move {
-            let req = raw.map(Body::new);
-            Ok::<_, Infallible>(process(rt, &listener, peer, sni.as_deref(), req).await)
+            let (listener, sni, host_cache) = &*options;
+            let req = raw.map(|body| {
+                if body.is_end_stream() {
+                    Body::empty()
+                } else {
+                    Body::new(body)
+                }
+            });
+            Ok::<_, Infallible>(process(rt, listener, peer, sni.as_deref(), host_cache, req).await)
         }
     });
     let conn = builder.serve_connection_with_upgrades(TokioIo::new(socket), service);
@@ -179,45 +203,62 @@ async fn process(
     l: &Listener,
     peer: SocketAddr,
     sni: Option<&str>,
+    host_cache: &OnceLock<Authority>,
     req: Request,
-) -> Response {
+) -> Response<Measured> {
     let mut log = Access {
-        metrics: rt.metrics.clone(),
-        _active: rt.metrics.enter(),
+        active: rt.metrics.enter(),
         start: Instant::now(),
-        method: req.method().to_string(),
-        route: "<unmatched>".into(),
+        method: req.method().clone(),
+        route: String::new(),
         service: String::new(),
         llm: None,
+        ai: None,
+        incomplete: false,
         upstream: String::new(),
         status: 499,
-        received: Arc::new(AtomicU64::new(0)),
+        received: None,
         sent: 0,
     };
     let req = req.map(|body| {
         if body.is_end_stream() {
             body
         } else {
+            log.received = Some(Arc::default());
             Body::new(Measured {
                 body,
-                received: Some(log.received.clone()),
+                received: log.received.clone(),
                 access: None,
             })
         }
     });
-    let response = dispatch(rt, l, peer, sni, req, &mut log).await;
+    let response = dispatch(rt, l, peer, sni, host_cache, req, &mut log).await;
     log.status = response.status().as_u16();
     response.map(|body| {
-        Body::new(Measured {
+        log.incomplete = log.ai.is_some() && !body.is_end_stream();
+        Measured {
             body,
             access: Some(log),
             received: None,
-        })
+        }
     })
 }
-fn authority(req: &Request) -> Option<Authority> {
-    let header = match req.headers().get(HOST) {
-        Some(v) => Some(v.to_str().ok()?.parse::<Authority>().ok()?),
+fn authority(req: &Request, cache: &OnceLock<Authority>) -> Option<Authority> {
+    let mut hosts = req.headers().get_all(HOST).iter();
+    let header = match hosts.next() {
+        Some(v) => {
+            if hosts.next().is_some() {
+                return None;
+            }
+            if let Some(cached) = cache
+                .get()
+                .filter(|a| a.as_str().as_bytes() == v.as_bytes())
+            {
+                Some(cached.clone())
+            } else {
+                Some(v.to_str().ok()?.parse::<Authority>().ok()?)
+            }
+        }
         None => None,
     };
     let uri = req.uri().authority();
@@ -230,6 +271,11 @@ fn authority(req: &Request) -> Option<Authority> {
     if a.as_str().contains('@') || a.host().is_empty() {
         return None;
     }
+    // A connection may carry many origins, including concurrent H2 requests.
+    // Cache one small validated authority. Every hit still checks both sources.
+    if cache.get().is_none() && a.as_str().len() <= 260 {
+        let _ = cache.set(a.clone());
+    }
     Some(a)
 }
 async fn dispatch(
@@ -237,10 +283,11 @@ async fn dispatch(
     l: &Listener,
     peer: SocketAddr,
     sni: Option<&str>,
+    host_cache: &OnceLock<Authority>,
     mut req: Request,
     log: &mut Access,
 ) -> Response {
-    let Some(authority) = authority(&req) else {
+    let Some(authority) = authority(&req, host_cache) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let host = authority.host().trim_end_matches('.');
@@ -251,39 +298,58 @@ async fn dispatch(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let snap = rt.snapshot();
-    let cfg = snap.config.clone();
-    let Some(route) = snap.index.find(&cfg, &l.id, host, &path, &req) else {
+    let cfg = &snap.config;
+    let Some(route) = snap.index.find(cfg, &l.id, host, &path, &req) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let service = snap.index.service(&cfg, &route.service_id);
     log.route = route.id.clone();
-    if let Some(service) = service {
+    let service = if route.action == "proxy" {
+        let Some((service, acl)) = snap.index.upstream(cfg, &route.service_id) else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
         log.service.clone_from(&service.id);
-        if !snap.index.allows(&service.id, peer.ip()) {
+        if !acl.allows(peer.ip()) {
             return StatusCode::FORBIDDEN.into_response();
         }
-    }
-    drop(snap);
+        Some(service)
+    } else {
+        None
+    };
+    // Ordinary, canonical origin-form URIs can go upstream unchanged.
+    // A URI authority must never override the configured destination.
+    let rewritten = if !matches!(route.action.as_str(), "proxy" | "static" | "ai")
+        || (req.uri().authority().is_none()
+            && matches!(path, std::borrow::Cow::Borrowed(_))
+            && !route.strip_prefix
+            && route.rewrite_prefix.is_empty()
+            && route.action != "ai")
+    {
+        None
+    } else {
+        let mut rewritten = routing::rewrite(route, &path);
+        if let Some(q) = req.uri().query() {
+            rewritten.push('?');
+            rewritten.push_str(q);
+        }
+        let Ok(uri) = rewritten.parse::<http::Uri>() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        Some(uri)
+    };
     let origin = (!route.policy_ids.is_empty())
         .then(|| policy::origin(req.headers()))
         .flatten();
-    let mut response = match rt.policies.apply(&cfg, route, peer, &mut req) {
+    let mut response = match rt.policies.apply(cfg, route, peer, &mut req) {
         Err(res) => res,
         Ok(()) => {
-            let mut rewritten = routing::rewrite(route, &path);
-            if let Some(q) = req.uri().query() {
-                rewritten.push('?');
-                rewritten.push_str(q);
-            }
-            let Ok(uri) = rewritten.parse() else {
-                return StatusCode::BAD_REQUEST.into_response();
-            };
             if !req.headers().contains_key(HOST)
                 && let Ok(h) = HeaderValue::from_str(authority.as_str())
             {
                 req.headers_mut().insert(HOST, h);
             }
-            *req.uri_mut() = uri;
+            if let Some(uri) = rewritten {
+                *req.uri_mut() = uri;
+            }
             match route.action.as_str() {
                 "proxy" => {
                     let Some(service) = service else {
@@ -298,6 +364,30 @@ async fn dispatch(
                     log.upstream = target;
                     res
                 }
+                "ai" => {
+                    // Keep adapter state and its large futures off the ordinary proxy path.
+                    let observation = rt.llm.clone();
+                    let (res, endpoint, service, lease) = Box::pin(crate::ai::forward(
+                        rt,
+                        snap.clone(),
+                        route,
+                        req,
+                        peer,
+                        l.protocol == "https",
+                    ))
+                    .await;
+                    if let Some(lease) = lease {
+                        log.ai = Some(Box::new(lease));
+                        let mut tracker = observation.start(&service, res.headers());
+                        if let Some(usage) = res.extensions().get::<crate::llm::ReportedUsage>() {
+                            tracker.reported(*usage);
+                        }
+                        log.llm = Some(Box::new(tracker));
+                    }
+                    log.service = service;
+                    log.upstream = endpoint;
+                    res
+                }
                 "static" => files::serve(&rt.sites, route, req).await,
                 "redirect" => (
                     StatusCode::from_u16(routing::redirect_code(route))
@@ -309,12 +399,31 @@ async fn dispatch(
             }
         }
     };
-    policy::after(&cfg, route, origin.as_ref(), &mut response);
+    policy::after(cfg, route, origin.as_ref(), &mut response);
     response
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_host_only_matches_exact_bytes_and_never_hides_conflicts() {
+        let cache = OnceLock::new();
+        let mut req = Request::builder()
+            .header(HOST, "one.test")
+            .body(Body::empty())
+            .unwrap();
+        for name in ["one.test", "one.test", "two.test", "one.test:91"] {
+            req.headers_mut().insert(HOST, name.parse().unwrap());
+            assert_eq!(authority(&req, &cache).unwrap().as_str(), name);
+        }
+        req.headers_mut().insert(HOST, "one.test".parse().unwrap());
+        *req.uri_mut() = "https://two.test/info".parse().unwrap();
+        assert!(authority(&req, &cache).is_none());
+        *req.uri_mut() = "/info".parse().unwrap();
+        req.headers_mut().append(HOST, "one.test".parse().unwrap());
+        assert!(authority(&req, &cache).is_none());
+    }
+
     #[test]
     fn host_and_authority_agree() {
         let req = Request::builder()
@@ -322,11 +431,14 @@ mod tests {
             .header(HOST, "another.example")
             .body(Body::empty())
             .unwrap();
-        assert!(authority(&req).is_none());
+        assert!(authority(&req, &OnceLock::new()).is_none());
         let req = Request::builder()
             .uri("https://demo.example/x")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(authority(&req).unwrap().host(), "demo.example");
+        assert_eq!(
+            authority(&req, &OnceLock::new()).unwrap().host(),
+            "demo.example"
+        );
     }
 }

@@ -55,7 +55,7 @@ pub fn simulate(input: Value) -> Result<Value> {
         };
         Method::from_bytes(method.as_bytes()).context("请求方法无效")?;
         let (raw, suffix) = req.path.split_once('?').unwrap_or((&req.path, ""));
-        path = normalize_path(if raw.is_empty() { "/" } else { raw })?;
+        path = normalize_path(if raw.is_empty() { "/" } else { raw })?.into_owned();
         query.push_str(suffix);
         url::form_urlencoded::Serializer::new(&mut query)
             .extend_pairs(req.query)
@@ -101,6 +101,18 @@ pub fn simulate(input: Value) -> Result<Value> {
         reasons.push(format!("SNI 匹配 {}", route.host));
     }
     let target = match route.action.as_str() {
+        "ai" => {
+            let count = req
+                .config
+                .ai_targets
+                .iter()
+                .filter(|t| t.route_id == route.id)
+                .count();
+            reasons.push(format!(
+                "移除入口前缀，按请求中的模型别名在 {count} 个 AI 部署中选择上游"
+            ));
+            &route.id
+        }
         "static" => route.mount.as_str(),
         "redirect" => route.redirect.split(['?', '#']).next().unwrap_or_default(),
         _ => route.service_id.as_str(),

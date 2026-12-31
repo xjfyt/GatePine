@@ -157,10 +157,14 @@ async fn metrics(State(rt): Shared) -> Json<Value> {
     if let Some(llm) = rt.llm.snapshot() {
         view["llm"] = llm;
     }
+    let snapshot = rt.snapshot();
+    if let Some(ai) = rt.ai.snapshot(&snapshot.config) {
+        view["ai"] = ai;
+    }
     let (active, limit) = rt.connections();
     view["connections"] = json!({"active":active,"limit":limit});
-    view["health"] = rt.pool.health(&rt.config());
-    view["ready"] = json!(rt.snapshot().ready);
+    view["health"] = rt.pool.health(&snapshot.config);
+    view["ready"] = json!(snapshot.ready);
     Json(view)
 }
 async fn prometheus(State(rt): Shared) -> impl IntoResponse {

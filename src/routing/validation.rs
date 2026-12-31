@@ -261,6 +261,19 @@ fn check_route(r: &Route, proto: &str, services: &HashMap<&str, &str>) -> Result
                 "路由 {id} 的监听器和上游服务协议不兼容"
             );
         }
+        "ai" => ensure!(
+            web && r.service_id.is_empty()
+                && r.mount.is_empty()
+                && !r.spa
+                && !r.strip_prefix
+                && r.redirect.is_empty()
+                && r.query.is_empty()
+                && (r.methods.is_empty()
+                    || r.methods
+                        .iter()
+                        .any(|m| matches!(m.as_str(), "GET" | "POST"))),
+            "路由 {id} 的 AI 动作须使用 HTTP(S) 并允许 GET 或 POST，不能混用查询条件、其他动作或路径改写"
+        ),
         "static" => ensure!(
             web && mount(&r.mount) && r.service_id.is_empty() && r.redirect.is_empty(),
             "路由 {id} 静态目录必须在站点根目录下，且不能同时指定代理或重定向"
@@ -410,5 +423,5 @@ pub fn validate(config: &Config) -> Result<()> {
         }
         peers.push(r);
     }
-    Ok(())
+    crate::ai::validate(config)
 }

@@ -36,6 +36,8 @@ pub struct Snapshot {
 pub struct Runtime {
     pub metrics: Arc<Metrics>,
     pub llm: Arc<crate::llm::Registry>,
+    pub ai_capacity: Arc<Semaphore>,
+    pub ai: Arc<crate::ai::stats::Registry>,
     pub pool: Arc<Pool>,
     pub policies: Arc<Policies>,
     pub client: proxy::Client,
@@ -109,6 +111,7 @@ fn diff(old: &Config, new: &Config) -> Report {
     compare!(routes, "路由");
     compare!(certificates, "证书");
     compare!(policies, "策略");
+    compare!(ai_targets, "AI 部署");
     for l in &new.listeners {
         if !old.listeners.iter().any(|prev| unchanged(prev, l)) {
             warnings.push(format!(
@@ -136,6 +139,8 @@ impl Runtime {
             policies: Arc::new(Policies::new()),
             metrics: Arc::new(Metrics::new()),
             llm: Arc::default(),
+            ai_capacity: Arc::new(Semaphore::new(crate::ai::capacity()?)),
+            ai: Arc::default(),
             snapshot: ArcSwap::from_pointee(Snapshot {
                 ready: false,
                 index: Default::default(),
@@ -265,6 +270,7 @@ impl Runtime {
             sockets,
         } = p;
         self.pool.reconcile(&config);
+        self.ai.reconcile(&config);
         self.snapshot.store(Arc::new(Snapshot {
             ready: true,
             index: crate::index::Index::new(&config),

@@ -362,3 +362,26 @@ fn documented_mixed_site_passes_validation() {
     );
     assert_eq!(http(&cfg, "demo.example.com", "/apix"), Some("site"));
 }
+
+#[test]
+fn ai_mount_and_alias_selection_are_separate() {
+    let cfg: crate::model::Config =
+        serde_json::from_str(include_str!("../../examples/ai-loopback.json")).unwrap();
+    validate(&cfg).unwrap();
+    let route = &cfg.routes[0];
+    assert_eq!(route.action, "ai");
+    let result = super::simulate(serde_json::json!({
+        "config":cfg,"listenerId":route.listener_id, "host":"127.0.0.1",
+        "path":"/ai/v1/chat/completions", "method":"POST"
+    }))
+    .unwrap();
+    assert_eq!(result["action"], "ai");
+    assert_eq!(result["target"], route.id);
+    assert_eq!(result["path"], "/v1/chat/completions");
+    let mut invalid = cfg;
+    invalid.routes[0].strip_prefix = true;
+    assert!(validate(&invalid).is_err());
+    invalid.routes[0].strip_prefix = false;
+    invalid.routes[0].policy_ids.clear();
+    assert!(validate(&invalid).is_err());
+}

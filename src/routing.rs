@@ -13,7 +13,7 @@ mod tests;
 
 /// Unescape unreserved octets before matching. The result is still a URI path,
 /// not a filesystem path. Keep escaped reserved characters and UTF-8 encoded.
-pub fn normalize_path(path: &str) -> Result<String> {
+pub fn normalize_path(path: &str) -> Result<Cow<'_, str>> {
     ensure!(
         path.len() <= 16384 && path.starts_with('/'),
         "路径必须以 / 开头且不超过 16384 字节"
@@ -59,9 +59,9 @@ pub fn normalize_path(path: &str) -> Result<String> {
                 .is_ok(),
             "路径编码必须为合法 UTF-8"
         );
-        out
+        Cow::Owned(out)
     } else {
-        path.to_owned()
+        Cow::Borrowed(path)
     };
     ensure!(
         !result.split('/').any(|p| matches!(p, "." | "..")),
@@ -73,7 +73,7 @@ pub fn normalize_path(path: &str) -> Result<String> {
 /// Replace only a complete path prefix. Query strings are passed separately
 /// by the HTTP adapter and are never re-encoded or included in the simulation.
 pub fn rewrite(route: &Route, path: &str) -> String {
-    let replacement = if route.strip_prefix {
+    let replacement = if route.strip_prefix || route.action == "ai" {
         "/"
     } else if route.rewrite_prefix.is_empty() {
         return path.to_owned();

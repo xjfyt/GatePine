@@ -74,6 +74,11 @@ impl Index {
         }
         index
     }
+    pub fn upstream<'a>(&self, cfg: &'a Config, id: &str) -> Option<(&'a Service, &Acl)> {
+        self.services
+            .get(id)
+            .map(|(n, acl)| (&cfg.services[*n], acl))
+    }
     pub fn service<'a>(&self, cfg: &'a Config, id: &str) -> Option<&'a Service> {
         self.services.get(id).map(|(n, _)| &cfg.services[*n])
     }
@@ -108,6 +113,17 @@ impl Index {
                 domains.wildcard.get(suffix)
             })
             .unwrap_or(&domains.fallback);
+        // Domain selection has already enforced listener and site precedence.
+        if let [i] = paths.all.as_slice() {
+            let route = &cfg.routes[*i];
+            if route.path_prefix == "/"
+                && route.headers.is_empty()
+                && route.methods.is_empty()
+                && route.query.is_empty()
+            {
+                return Some(route);
+            }
+        }
         let method = req.method().as_str();
         let headers: &HeaderMap = req.headers();
         let query = req.uri().query().unwrap_or("");
