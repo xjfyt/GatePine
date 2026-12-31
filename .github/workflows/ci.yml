@@ -64,4 +64,5 @@ jobs:
           node_modules/.bin/playwright-core install --with-deps --only-shell chromium
           node scripts/console-smoke.mjs target/debug/gatepine
           node scripts/ai-console-smoke.mjs target/debug/gatepine
+          node scripts/rollout-console-smoke.mjs target/debug/gatepine
           node scripts/oidc-smoke.mjs target/debug/gatepine
