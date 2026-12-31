@@ -262,6 +262,61 @@ mod tests {
         assert!(!current.usable(now));
     }
 
+    #[test]
+    fn repeated_failures_and_partial_recovery_respect_the_last_success() {
+        let mut entry = Entry::default();
+        let a = "192.0.2.1".parse().unwrap();
+        let b = "192.0.2.2".parse().unwrap();
+        let now = Instant::now();
+        entry.refresh(Vec::new(), now);
+        assert_eq!(entry.refresh_at, Some(now + RETRY));
+        assert!(entry.lease(now).is_err());
+        let initial = now + RETRY;
+        entry.refresh(vec![a, b], initial);
+        let both = entry.lease(initial).unwrap();
+        let last = initial + MAX_AGE - RETRY;
+        let mut retry = initial + TTL;
+        while retry < last {
+            entry.refresh(Vec::new(), retry);
+            let stale = entry.lease(retry).unwrap();
+            assert!(both.same_generation(&stale));
+            assert!(!stale.usable(retry + RETRY));
+            assert_eq!(entry.valid_until, Some(initial + MAX_AGE));
+            retry += RETRY;
+        }
+        entry.refresh(vec![b], last);
+        let single = entry.lease(last).unwrap();
+        assert!(!both.same_generation(&single));
+        assert_eq!(
+            entry.answers(80, initial + MAX_AGE).unwrap(),
+            [SocketAddr::new(b, 80)]
+        );
+        entry.refresh(Vec::new(), last + TTL);
+        assert!(entry.lease(last + MAX_AGE).is_err());
+        assert!(entry.answers(80, last + MAX_AGE).is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelled_wait_for_lookup_capacity_does_not_cache_a_failure() {
+        let resolver = Resolver::default();
+        let host = "queued.test";
+        // Hold all permits. The first poll creates the entry but cannot start
+        // a system lookup. Dropping the waiter releases the per-host lock.
+        let count = resolver.budget.available_permits();
+        let permits = resolver.budget.acquire_many(count as u32).await.unwrap();
+        tokio::select! {
+            biased;
+            _ = resolver.lease(host) => panic!("lookup unexpectedly completed"),
+            _ = std::future::ready(()) => {}
+        }
+        let slot = resolver.hosts.lock().unwrap().slot(host);
+        let entry = slot.try_lock().expect("cancelled caller still holds slot");
+        assert!(entry.refresh_at.is_none());
+        assert!(entry.valid_until.is_none());
+        drop(permits);
+        assert_eq!(resolver.budget.available_permits(), count);
+    }
+
     #[tokio::test]
     async fn leases_do_not_rotate_answers_or_cache_literal_addresses() {
         let resolver = Resolver::default();
