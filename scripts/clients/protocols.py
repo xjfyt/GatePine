@@ -1,5 +1,6 @@
 """GP-12 synthetic sessions. Only server-local setup/observation may bypass the proxy."""
 
+import re
 import secrets
 
 
@@ -187,6 +188,17 @@ class Case:
                      else "SELECT count(*) FROM pg_stat_activity WHERE datname='gp' "
                           "AND state='idle in transaction';\n")
         return self.local(node, statement).strip() == "1"
+
+    def idle_transaction(self, node):
+        # Observe the already updated row's transaction through a separate local
+        # connection. Neither the process ID nor transaction ID enters the report.
+        require(self.protocol == "postgres", "transaction identity requires PostgreSQL")
+        rows = self.local(node, "SELECT pid, backend_xid FROM pg_stat_activity "
+                                "WHERE datname='gp' AND state='idle in transaction';\n").strip()
+        if not rows:
+            return None
+        require(re.fullmatch(r"[1-9][0-9]*\|[1-9][0-9]*", rows), "expected one idle write transaction")
+        return rows
 
     def expected(self, node, counter=1):
         if self.protocol == "ssh":

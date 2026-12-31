@@ -18,6 +18,11 @@ NODE = "d" * 64
 IMAGE = "sha256:" + "e" * 64
 
 
+def event(node, revision, status=408, milliseconds=4001):
+    return dict(method="TCP", service="pool", route="probe", upstream=f"node-{node}:5432",
+                status=status, revision=revision, durationMs=milliseconds)
+
+
 class IsolationTests(unittest.TestCase):
     def test_cli_rejects_external_targets_arbitrary_images_and_unbounded_time(self):
         with contextlib.redirect_stderr(io.StringIO()):
@@ -150,14 +155,14 @@ class ProtocolTests(unittest.TestCase):
     def test_phases_cover_recovery_expiry_and_cancellation(self):
         lab = runner.Lab(Mock(), {}, "postgres")
         lab.ids = {"node-b": NODE, "client": CLIENT}
-        lab.admin = Mock(return_value={"logs": [{"route": "probe", "status": 408,
-                                                  "durationMs": runner.EXPIRE * 1000}]})
-        lab.publish = Mock()
+        lab.admin = Mock(return_value={"logs": [event("a", 4)]})
+        lab.publish = Mock(side_effect=lambda *_: setattr(lab, "revision", lab.revision + 1))
         lab.expect = Mock()
         lab.session = Mock(side_effect=lambda *_: contextlib.nullcontext(Mock()))
         with patch.object(runner, "Case") as case, patch.object(runner.time, "sleep"):
             case.return_value.active.return_value = False
-            lab.exercise(60)
+            self.assertEqual(lab.exercise(60), {})
+            case.return_value.idle_transaction.assert_not_called()
         self.assertEqual(lab.publish.call_args_list, [call("a", 180), call("b", 180),
                                                      call("a", 180), call("a", runner.EXPIRE),
                                                      call("a", 180)])
@@ -165,6 +170,114 @@ class ProtocolTests(unittest.TestCase):
         lab.expect.assert_called_with(0, 0)
         self.assertEqual(lab.docker.call_args_list, [call("stop", "--time", "3", NODE),
                                                    call("kill", CLIENT)])
+
+
+class PostgresIdleTests(unittest.TestCase):
+    def test_explicit_single_protocol_and_bounded_time(self):
+        base = ["--binary", "gatepine"]
+        self.assertIsNone(runner.arguments(base).cutover_idle_seconds)
+        def parse(protocol, seconds):
+            return runner.arguments([*base, "--protocol", protocol, "--cutover-idle-seconds", str(seconds)])
+        for seconds in (10, 1800):
+            self.assertEqual(parse("postgres", seconds).cutover_idle_seconds, seconds)
+        for protocol, seconds in (("postgres", 9), ("postgres", 1801), ("postgres", 0),
+                                  ("all", 10), ("redis", 10), ("mysql", 10), ("ssh", 10)):
+            with self.subTest(protocol=protocol, seconds=seconds), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                parse(protocol, seconds)
+
+    def test_idle_transaction_is_a_single_local_write(self):
+        case = Case(Mock(), "postgres")
+        case.lab.execute.return_value = "32|85\n"
+        self.assertEqual(case.idle_transaction("a"), "32|85")
+        node, command, sql = case.lab.execute.call_args.args
+        self.assertEqual(node, "node-a")
+        self.assertIn("127.0.0.1", command)
+        self.assertIn("idle in transaction", sql)
+        case.lab.execute.return_value = ""
+        self.assertIsNone(case.idle_transaction("b"))
+        for raw in ("32|", "32|85\n33|86", "invalid"):
+            case.lab.execute.return_value = raw
+            with self.assertRaises(RuntimeError):
+                case.idle_transaction("a")
+
+    def test_timeout_must_match_revision_endpoint_and_threshold(self):
+        first, second = event("b", 3), event("a", 6)
+        self.assertEqual(runner.duration([first, second], "postgres", "a", 6, 408, 4), 4001)
+        for stale in (first, event("a", 3), event("b", 6), event("a", 6, 200), event("a", 6, 408, 3999)):
+            with self.assertRaises(RuntimeError):
+                runner.duration([stale], "postgres", "a", 6, 408, 4)
+
+    def observe(self, change=None, identity="32|85"):
+        lab = runner.Lab(Mock(), {}, "postgres")
+        lab.revision = 3
+        metrics = dict(bytesIn=50, bytesOut=100, requests=5, errors=1, ready=True, revision=3,
+                       active=1, connections={"active": 1},
+                       health=[dict(service="pool", endpoint="node-a:5432", drain=True, inFlight=1),
+                               dict(service="pool", endpoint="node-b:5432", drain=False, inFlight=0)])
+        lab.admin = Mock(side_effect=[metrics, {**metrics, **(change or {})}, metrics, metrics])
+        case = Mock()
+        case.idle_transaction.side_effect = ["32|85", identity, identity, identity]
+        with patch.object(runner, "time") as clock:
+            clock.monotonic.side_effect = [0, 0, 30, 30, 60, 60, 65]
+            result = lab.quiet(case, "32|85", 65)
+        self.assertEqual(clock.sleep.call_args_list, [call(30), call(30), call(5)])
+        case.verify.assert_not_called()
+        self.assertEqual(case.idle_transaction.call_args_list, [call("a")] * 4)
+        return result
+
+    def test_old_session_is_silent_and_keeps_its_identity(self):
+        self.assertEqual(self.observe(), dict(plannedSeconds=65, observedSeconds=65, checks=4))
+        for field in ("requests", "bytesIn", "bytesOut", "errors", "active", "revision"):
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                self.observe({field: 99})
+        for value in ("33|85", "32|86", None):
+            with self.assertRaises(RuntimeError):
+                self.observe(identity=value)
+
+    def test_interrupt_reaps_held_client_before_disposing_resources(self):
+        lab = runner.Lab(Mock(prefix=["docker"], env={}), {}, "postgres")
+        case = Case(lab, "postgres")
+        case.active = Mock(return_value=True)
+        with patch.object(subprocess, "Popen") as spawn:
+            child = spawn.return_value.__enter__.return_value
+            child.poll.return_value = None
+            with self.assertRaises(KeyboardInterrupt), lab.cleanup:
+                lab.resource(NET, "network", "rm")
+                lab.ids["client"] = lab.resource(CLIENT, "rm", "-fv")
+                with lab.session(case, "a"):
+                    raise KeyboardInterrupt
+            child.kill.assert_called_once_with()
+            child.communicate.assert_not_called()
+        self.assertEqual(lab.docker.call_args_list, [call("rm", "-fv", CLIENT, timeout=45),
+                                                    call("network", "rm", NET, timeout=45)])
+
+    def test_release_new_session_then_commit_old_and_reconnect_after_cancellation(self):
+        lab = runner.Lab(Mock(), {}, "postgres")
+        lab.ids = {"node-b": NODE, "client": CLIENT}
+        lab.publish = Mock(side_effect=lambda *_: setattr(lab, "revision", lab.revision + 1))
+        lab.expect = Mock()
+        lab.quiet = Mock(return_value={"plannedSeconds": 60})
+        lab.admin = Mock(return_value={"logs": [event("a", 1, 200, 67000), event("b", 3), event("a", 6)]})
+        close = [Mock() for _ in range(6)]
+        lab.session = Mock(side_effect=[contextlib.nullcontext(f) for f in close])
+        with patch.object(runner, "Case") as case, patch.object(runner.time, "sleep"):
+            client = case.return_value
+            client.idle_transaction.side_effect = ["32|85", None, None]
+            result = lab.exercise(2, 60)
+        self.assertEqual(lab.publish.call_args_list, [call("a", 182), call("b", 122), call("b", 4),
+                                                     call("b", 122), call("a", 122), call("a", 4),
+                                                     call("a", 122)])
+        self.assertEqual(client.verify.call_args_list, [call("a", 0), call("b", 0), call("b", 1),
+                                                       call("b", 1), call("a", 1), call("a", 1), call("a", 1)])
+        close[0].assert_called_once_with()
+        close[2].assert_called_once_with(interrupted=True)
+        lab.quiet.assert_called_once_with(client, "32|85", 60)
+        self.assertEqual(result["cutoverIdle"]["commitRevision"], 1)
+        self.assertEqual(result["cutoverIdle"]["timeoutRevision"], 3)
+        self.assertNotIn("32|85", str(result))
+        self.assertEqual(lab.docker.call_args_list[-2:], [call("kill", CLIENT), call("start", CLIENT, timeout=45)])
+        lab.expect.assert_called_with(0, 0)
 
 
 if __name__ == "__main__":

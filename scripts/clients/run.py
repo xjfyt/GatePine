@@ -37,9 +37,14 @@ def arguments(argv=None):
     parser.add_argument("--postgres-image", choices=POSTGRES, default=POSTGRES[0])
     parser.add_argument("--protocol", choices=["all", *PORTS], default="all")
     parser.add_argument("--hold-seconds", type=int, default=2, help="idle hold before publish (1–600)")
+    parser.add_argument("--cutover-idle-seconds", type=int,
+                        help="extra quiet time on drained A with B's short timeout (postgres only, 10–1800)")
     args = parser.parse_args(argv)
     if not 1 <= args.hold_seconds <= 600:
         parser.error("--hold-seconds must be 1–600")
+    if args.cutover_idle_seconds is not None and (
+            args.protocol != "postgres" or not 10 <= args.cutover_idle_seconds <= 1800):
+        parser.error("--cutover-idle-seconds requires --protocol postgres and 10–1800 seconds")
     return args
 
 
@@ -97,6 +102,16 @@ def matches(metrics, protocol, revision, live, a, b):
                 for n, count in (("a", a), ("b", b))}
     return (metrics["ready"] and metrics["revision"] == revision and health == expected
             and metrics["active"] == metrics["connections"]["active"] == a + b)
+
+
+def duration(events, protocol, node, revision, status, minimum):
+    # A second expiration must not be satisfied by the first one's log entry.
+    rows = [event["durationMs"] for event in events
+            if event["method"] == "TCP" and event["service"] == "pool" and event["route"] == "probe"
+            and event["upstream"] == f"node-{node}:{PORTS[protocol]}" and event["revision"] == revision
+            and event["status"] == status and event["durationMs"] >= minimum * 1000]
+    require(len(rows) == 1, f"expected one TCP {status} on {node} at revision {revision}")
+    return round(rows[0], 3)
 
 
 class Lab:
@@ -223,17 +238,51 @@ class Lab:
                 if child.poll() is None:
                     child.kill()
 
-    def exercise(self, hold):
+    def expire(self, case, node, active, released):
+        with self.session(case, node) as expired:
+            self.expect(*active)
+            self.expect(*released)
+            elapsed = duration(self.admin("metrics")["logs"], self.protocol, node, self.revision, 408, EXPIRE)
+            expired(interrupted=True)
+        self.expect(*released)
+        return elapsed
+
+    def quiet(self, case, identity, seconds):
+        def sample():
+            metrics = self.admin("metrics")
+            require(matches(metrics, self.protocol, self.revision, "b", 1, 0),
+                    "drained connection or published configuration changed")
+            require(case.idle_transaction("a") == identity, "old transaction changed or closed")
+            return tuple(metrics[key] for key in ("bytesIn", "bytesOut", "requests", "errors"))
+
+        baseline = sample()
+        start, checks = time.monotonic(), 1
+        while True:
+            remaining = start + seconds - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(30, remaining))
+            elapsed = time.monotonic() - start
+            require(sample() == baseline, "data plane was not quiet")
+            checks += 1
+            if elapsed >= seconds:
+                return {"plannedSeconds": seconds, "observedSeconds": round(elapsed, 3), "checks": checks}
+
+    def exercise(self, hold, cutover=0):
         case = Case(self, self.protocol)
+        summary = {}
         self.stage = "client and server startup"
         case.start()
         self.stage = "handshake"
-        self.publish("a", hold + 120)
+        self.publish("a", hold + cutover + 120)
+        first = self.revision
         case.verify("a", 0)
         self.expect(0, 0)
         self.stage = "A idle and drain"
         with self.session(case, "a") as finish_a:
             self.expect(1, 0)
+            if cutover:
+                identity = case.idle_transaction("a")
+                require(identity is not None, "missing original A transaction")
             time.sleep(hold)
             self.publish("b", hold + 120)
             self.expect(1, 0)
@@ -247,9 +296,24 @@ class Lab:
                 self.stage = "commit B"
                 finish_b()
             self.expect(1, 0)
+            if cutover:
+                self.stage = "B expires with A drained"
+                self.publish("b", EXPIRE)
+                expired = self.expire(case, "b", (1, 1), (1, 0))
+                self.until(lambda: case.idle_transaction("b") is None, "expired B transaction release")
+                case.verify("b", 1)
+                self.expect(1, 0)
+                self.stage = "drained A idle under short B timeout"
+                observed = self.quiet(case, identity, cutover)
+                observed.update(timeoutRevision=self.revision, timeoutDurationMs=expired)
             self.stage = "commit drained A"
             finish_a()
         self.expect(0, 0)
+        if cutover:
+            elapsed = duration(self.admin("metrics")["logs"], self.protocol, "a", first, 200, hold + cutover)
+            observed.update(commitRevision=first, commitDurationMs=elapsed)
+            summary["cutoverIdle"] = observed
+            self.publish("b", hold + 120)
         case.verify("b", 1)
 
         self.stage = "upstream disconnect"
@@ -265,14 +329,7 @@ class Lab:
 
         self.stage = "idle timeout"
         self.publish("a", EXPIRE)
-        with self.session(case, "a") as expired:
-            self.expect(1, 0)
-            self.expect(0, 0)
-            events = self.admin("metrics")["logs"]
-            require(any(e["route"] == "probe" and e["status"] == 408 and
-                        e["durationMs"] >= EXPIRE * 1000 for e in events), "missing TCP timeout")
-            expired(interrupted=True)
-        self.expect(0, 0)
+        self.expire(case, "a", (1, 0), (0, 0))
         self.stage = "downstream cancellation"
         self.publish("a", hold + 120)
         case.verify("a", 1)
@@ -281,9 +338,16 @@ class Lab:
             self.docker("kill", self.ids["client"])
             cancelled(interrupted=True)
         self.expect(0, 0)
-        if self.protocol != "ssh":
+        if cutover:
+            self.stage = "reconnect after client cancellation"
+            self.until(lambda: case.idle_transaction("a") is None, "cancelled A transaction release")
+            self.docker("start", self.ids["client"], timeout=45)
+            case.verify("a", 1)
+            self.expect(0, 0)
+        elif self.protocol != "ssh":
             self.until(lambda: not case.active("a"), "cancelled transaction release")
         self.stage = "cleanup"
+        return summary
 
 
 def execute(args, binary, directory):
@@ -303,7 +367,7 @@ def execute(args, binary, directory):
             with lab.cleanup:
                 lab.network()
                 lab.gateway(binary)
-                lab.exercise(args.hold_seconds)
+                summary = lab.exercise(args.hold_seconds, args.cutover_idle_seconds or 0)
         except Exception:
             print(f"{protocol} failed during {lab.stage}", file=sys.stderr)
             raise
@@ -311,7 +375,7 @@ def execute(args, binary, directory):
                           "images": {tags[key]: images[key] for key in ("runtime", protocol)},
                           "holdSeconds": args.hold_seconds, "idleTimeoutSeconds": EXPIRE,
                           "revisions": lab.revision, "sshRoundTripBytes": 65536 if protocol == "ssh" else 0,
-                          "activeAfterCancellation": 0}), flush=True)
+                          "activeAfterCancellation": 0, **summary}), flush=True)
 
 
 def main():
