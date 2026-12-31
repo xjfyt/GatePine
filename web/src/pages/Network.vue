@@ -10,6 +10,7 @@ import ListenerForm from '../components/net/ListenerForm.vue'
 import ServiceForm from '../components/net/ServiceForm.vue'
 import RouteForm from '../components/net/RouteForm.vue'
 import SimForm from '../components/net/SimForm.vue'
+import TrafficSplit from '../components/net/TrafficSplit.vue'
 import SiteWizard from '../components/net/SiteWizard.vue'
 import { address, collectSites, describeTarget, resourceLinks, routeBehavior } from '../components/net/resources'
 import '../components/net/forms.css'
@@ -115,7 +116,7 @@ const rows = computed<Row[]>(() => {
       note:siteNotes(site.routes), targets:site.routes.flatMap(r => links.byRoute.get(r.id) || []),
       secondHint:address(site.listener.bind, site.listener.port),
       label:[...new Set(site.routes.map(r => actionName[r.action]))].join(' + '),
-      sublabel:site.routes.map(r => r.pathPrefix || '/').join(' · '),
+      sublabel:site.routes.map(r => (r.exactPath ? '精确 ' : '') + (r.pathPrefix || '/')).join(' · '),
       ...uses(site.routes),
     }))
   }
@@ -129,9 +130,9 @@ const rows = computed<Row[]>(() => {
       return {
         id:r.id, name:r.id, note:r.note?.trim(), firstHint:http ? '优先级 ' + r.priority : '', protocol, secondHint:r.listenerId,
         targetNote:serviceLookup.value.get(r.serviceId)?.note?.trim(),
-        llm:serviceLookup.value.get(r.serviceId)?.llm,
+        llm:serviceLookup.value.get(r.serviceId)?.llm || serviceLookup.value.get(r.canaryServiceId || '')?.llm,
         label:http ? (r.host || '*') + (r.pathPrefix || '/') : protocol === 'tls' ? 'SNI ' + (r.host || '*') : '按端口',
-        sublabel:http ? (r.methods.join(' · ') || '所有方法') + (conditions ? ' · ' + conditions + ' 个条件' : '') : '',
+        sublabel:http ? (r.exactPath ? '精确路径 · ' : '路径前缀 · ') + (r.methods.join(' · ') || '所有方法') + (conditions ? ' · ' + conditions + ' 个条件' : '') : '',
         end:describeTarget(r), endHint:r.action !== 'ai' ? routeBehavior(r)
           : targets.length ? new Set(targets.map(t => t.alias)).size + ' 个模型 · ' + targets.length + ' 个部署' : '待添加模型部署',
         routes:[r], targets
@@ -160,7 +161,8 @@ const matches = computed(() => {
       r.label, r.sublabel, r.end, r.endHint].some(v => v?.toLowerCase().includes(q))
       || r.targets.some(t => [t.id,t.model,t.alias,t.provider,t.serviceId,serviceLookup.value.get(t.serviceId)?.note]
         .some(v => v?.toLowerCase().includes(q)))
-      || r.routes.some(rule => [rule.id, rule.note, rule.host, rule.pathPrefix, ...rule.policyIds, describeTarget(rule), serviceLookup.value.get(rule.serviceId)?.note]
+      || r.routes.some(rule => [rule.id, rule.note, rule.host, rule.pathPrefix, ...rule.policyIds, describeTarget(rule), serviceLookup.value.get(rule.serviceId)?.note,
+        rule.canaryServiceId && '灰度分流', serviceLookup.value.get(rule.canaryServiceId || '')?.note]
         .some(v => v?.toLowerCase().includes(q)))))
 })
 function inScope(row: Row, key: string) {
@@ -169,6 +171,7 @@ function inScope(row: Row, key: string) {
   if (key === 'unused') return !row.routes.length
   if (key === 'restricted') return !!row.limits
   if (key === 'inference') return row.llm || !!row.targets.length
+  if (key === 'canary') return row.routes.some(r => !!r.canaryServiceId)
   return row.routes.some(r => r.action === key)
 }
 const tabs = computed(() => {
@@ -184,6 +187,7 @@ const tabs = computed(() => {
     Object.assign(names,actionName)
     if (!rows.value.some(r=>inScope(r,'ai'))) delete names.ai
   }
+  if (rows.value.some(r=>inScope(r,'canary'))) names.canary = '灰度分流'
   return Object.entries(names).map(([key,title]) => ({key,title,count:matches.value.filter(r=>inScope(r,key)).length}))
 })
 const hasFilter = computed(() => !!(protocol.value || search.value || scope.value))
@@ -360,7 +364,11 @@ function remove() {
                 <small v-if="page==='routes' || page==='services'" :title="[row.sublabel,row.firstHint].filter(Boolean).join(' · ')">{{ [row.sublabel,row.firstHint].filter(Boolean).join(' · ') }}</small>
                 <small v-else :title="row.sublabel">{{ row.sublabel }}</small>
               </td>
-              <td :data-label="meta.columns[3]">
+              <td v-if="page==='routes' && row.routes[0].canaryServiceId && row.routes[0].canaryPercent" data-label="灰度分流">
+                <TrafficSplit compact :primary="row.targetNote || row.routes[0].serviceId"
+                  :canary="serviceLookup.get(row.routes[0].canaryServiceId)?.note || row.routes[0].canaryServiceId" :percent="row.routes[0].canaryPercent"/>
+              </td>
+              <td v-else :data-label="meta.columns[3]">
                 <span v-if="row.targetNote" class="net-val" :title="row.targetNote">{{ row.targetNote }}</span>
                 <button v-if="page==='routes' && row.routes[0].action==='ai'" class="net-link net-ai-link" @click="ctx.navigate('ai')">
                   AI 网关 <ArrowRight :size="13"/>
@@ -447,14 +455,16 @@ function remove() {
             <div>
               <b>{{ r.id }}</b>
               <p v-if="r.note && !(page === 'routes' && r.id === selected.id)" class="net-full-note">{{ r.note }}</p>
-              <p>{{ r.host || r.pathPrefix ? r.host + r.pathPrefix : r.listenerId }} · {{ routeBehavior(r) }} → {{ describeTarget(r) }}</p>
+              <p>{{ r.exactPath ? '精确路径 ' : '' }}{{ r.host || r.pathPrefix ? r.host + r.pathPrefix : r.listenerId }} · {{ routeBehavior(r) }} → {{ describeTarget(r) }}</p>
               <p v-if="page!=='services' && serviceLookup.get(r.serviceId)?.note">服务备注　{{ serviceLookup.get(r.serviceId)?.note }}</p>
+              <p v-if="r.canaryServiceId && serviceLookup.get(r.canaryServiceId)?.note">灰度备注　{{ serviceLookup.get(r.canaryServiceId)?.note }}</p>
               <small v-if="r.policyIds.length">策略　{{ r.policyIds.join('、') }}</small>
             </div>
             <div class="net-actions">
               <button class="net-icon" type="button" title="试算" aria-label="试算" @click="open('simulate',selected,r)"><CirclePlay :size="16"/></button>
               <button v-if="allowed" class="net-icon" type="button" title="编辑路由" aria-label="编辑路由" @click="open('routes',selected,r)"><Pencil :size="15"/></button>
             </div>
+            <TrafficSplit v-if="r.canaryServiceId && r.canaryPercent" :primary="r.serviceId" :canary="r.canaryServiceId" :percent="r.canaryPercent"/>
           </div>
         </div>
         <div class="net-foot">
@@ -470,7 +480,7 @@ function remove() {
         </div>
         <div v-else-if="blocked">
           <b>{{ selected.name }}</b> 仍被 {{ selected.routes.length }} 条路由使用，请先解除关联。
-          <p class="net-note">{{ selected.routes.map(r => r.id).join('、') }}</p>
+          <p class="net-note">{{ selected.routes.map(r => r.id + (page === 'services' && r.canaryServiceId === selected?.id ? '（灰度服务）' : '')).join('、') }}</p>
         </div>
         <template v-else>
           <div>确认从草案中移除 <strong>{{ selected.name }}</strong>？</div>
@@ -558,6 +568,7 @@ function remove() {
 .net-sort:hover svg,th:not([aria-sort=none]) .net-sort svg { opacity:1 }
 .net-table .net-address { font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace }
 .net-table .net-limit svg { vertical-align:-2px }
+.net-ref .net-split { flex:1 0 100%;padding-top:4px }
 .net-models { display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px }
 .net-models button,.net-table .net-ai-link { display:inline-flex;color:var(--blue);font-size:13px;font-weight:560 }
 .net-table { overflow-x:auto }

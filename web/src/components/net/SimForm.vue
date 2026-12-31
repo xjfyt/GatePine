@@ -3,11 +3,15 @@ import { computed, reactive, ref, watch } from 'vue'
 import type { Context, Route } from '../../types'
 import { address, aiApiPath } from './resources'
 import { readPairs, writePairs } from './pairs'
+import TrafficSplit from './TrafficSplit.vue'
+import { tasks, operations } from '../ai/targets'
 
 interface Simulation {
   routeId: string
   action: string
   redirectCode?: number
+  canaryServiceId?: string
+  canaryPercent?: number
   target: string
   path: string
   reasons: string[]
@@ -17,11 +21,13 @@ const props = defineProps<{ ctx: Context, initial?: Route }>()
 const emit = defineEmits<{ cancel: [] }>()
 const config = computed(() => props.ctx.config)
 const initial = props.initial || config.value.routes[0]
+const deployment = initial?.action === 'ai' && config.value.aiTargets?.find(t => t.routeId === initial.id)
+const aiOperation = deployment && initial.methods.includes('POST') ? operations[tasks(deployment)[0]] : 'models'
 const input = reactive({
   listenerId: initial?.listenerId || config.value.listeners[0]?.id || '',
   host: initial?.host.replace(/^\*\./, 'demo.').replace(/^\*$/, 'demo.example.com') || '',
   method: initial?.action === 'ai' ? (initial.methods.includes('POST') ? 'POST' : 'GET') : initial?.methods[0] || 'GET',
-  path: initial?.action === 'ai' ? aiApiPath(initial.pathPrefix, initial.methods.includes('POST') ? 'chat/completions' : 'models') : initial?.pathPrefix || '/',
+  path: initial?.action === 'ai' ? aiApiPath(initial.pathPrefix, aiOperation) : initial?.pathPrefix || '/',
   headers: writePairs(initial?.headers || {}),
   query: Object.entries(initial?.query || {}).map(([key, value]) => key + '=' + value).join('\n')
 })
@@ -31,6 +37,7 @@ const tls = computed(() => protocol.value === 'tls')
 const result = ref<Simulation>()
 const rule = computed(() => config.value.routes.find(r => r.id === result.value?.routeId))
 const service = computed(() => config.value.services.find(s => s.id === rule.value?.serviceId))
+const canary = computed(() => config.value.services.find(s => s.id === result.value?.canaryServiceId))
 const actionName: Record<string,string> = {proxy:'反向代理', static:'静态文件', redirect:'重定向', ai:'AI 网关'}
 const error = ref('')
 const busy = ref(false)
@@ -115,8 +122,14 @@ async function simulate() {
         <template v-if="rule?.note"><dt>路由备注</dt><dd>{{ rule.note }}</dd></template>
         <dt>动作</dt><dd>{{ actionName[result.action] || result.action }}</dd>
         <template v-if="result.action === 'redirect'"><dt>状态码</dt><dd>{{ result.redirectCode || rule?.redirectCode || 307 }}</dd></template>
-        <dt>目标</dt><dd>{{ result.target }}</dd>
-        <template v-if="service?.note"><dt>服务备注</dt><dd>{{ service.note }}</dd></template>
+        <template v-if="http && rule"><dt>匹配方式</dt><dd>{{ rule.exactPath ? '精确路径' : '路径前缀' }}</dd></template>
+        <template v-if="result.canaryServiceId && result.canaryPercent">
+          <dt>流量分配</dt>
+          <dd><TrafficSplit :primary="result.target" :canary="result.canaryServiceId" :percent="result.canaryPercent"/></dd>
+          <template v-if="canary?.note"><dt>灰度备注</dt><dd>{{ canary.note }}</dd></template>
+        </template>
+        <template v-else><dt>目标</dt><dd>{{ result.target }}</dd></template>
+        <template v-if="service?.note"><dt>{{ canary ? '主服务备注' : '服务备注' }}</dt><dd>{{ service.note }}</dd></template>
         <template v-if="http && result.path && result.action !== 'redirect'"><dt>最终路径</dt><dd>{{ result.path }}</dd></template>
       </dl>
       <ol v-if="result.reasons?.length">
@@ -135,7 +148,7 @@ async function simulate() {
 textarea{font:13px/1.6 ui-monospace,monospace;resize:vertical}
 .sim-result{background:var(--soft,#edf3ff);border-radius:12px;padding:16px;font-size:13px;line-height:1.7;overflow-wrap:anywhere}
 .sim-result strong{font-size:14px;color:var(--navy,#153a84)}
-.sim-result dl{display:grid;grid-template-columns:66px minmax(0,1fr);margin:10px 0 0}
+.sim-result dl{display:grid;grid-template-columns:74px minmax(0,1fr);row-gap:6px;margin:10px 0 0}
 .sim-result dt{opacity:.76}
 .sim-result dd{margin:0;font-family:ui-monospace,monospace}
 .sim-result ol{padding-left:18px;margin:10px 0 0}

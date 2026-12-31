@@ -21,7 +21,7 @@ const submitted = ref(false)
 const deployments = computed(() => (props.config.aiTargets ?? []).filter(t => t.serviceId === value.value.id))
 const linked = computed(() => {
   const ids = new Set(deployments.value.map(t => t.routeId))
-  return props.config.routes.filter(r => (value.value.id && r.serviceId === value.value.id) || ids.has(r.id))
+  return props.config.routes.filter(r => (value.value.id && (r.serviceId === value.value.id || r.canaryServiceId === value.value.id)) || ids.has(r.id))
 })
 const protocolHelp: Record<string,string> = {
   http:'支持网站、API、WebSocket 和 SSE。gRPC 回源请选择 H2C 或支持 HTTP/2 的 HTTPS。',
@@ -192,7 +192,9 @@ function save() {
       <h3 class="net-subtitle"><Route :size="16"/>关联影响</h3>
       <div v-if="linked.length" class="impact">
         <strong>{{ linked.length }} 条路由</strong>
-        <div v-for="r in linked.slice(0,3)" :key="r.id" :title="r.note ? r.id + ' · ' + r.note : r.id">{{ r.note || r.id }}</div>
+        <div v-for="r in linked.slice(0,3)" :key="r.id" :title="r.note ? r.id + ' · ' + r.note : r.id">
+          {{ r.note || r.id }}<template v-if="r.canaryServiceId === value.id"> · 灰度 {{ r.canaryPercent }}%</template>
+        </div>
         <small v-if="linked.length > 3">另有 {{ linked.length - 3 }} 条</small>
       </div>
       <p v-else class="net-note">暂无关联路由。保存后可在路由规则中选择此服务。</p>

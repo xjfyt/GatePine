@@ -25,6 +25,12 @@ test('rewrite examples retain query and avoid duplicate slashes at the root', ()
   assert.equal(exampleRewrite('/v1', 'replace', '/'), '/v1/orders?page=2 → /orders?page=2')
 })
 
+test('exact match preview never appends an unmatched child segment', () => {
+  assert.equal(exampleRewrite('/api', 'keep', '', true), '/api?page=2 → /api?page=2')
+  assert.equal(exampleRewrite('/api', 'strip', '', true), '/api?page=2 → /?page=2')
+  assert.equal(exampleRewrite('/', 'replace', '/v2', true), '/?page=2 → /v2?page=2')
+})
+
 test('redirect code set and relative vs absolute destination rules', () => {
   for (const code of [0,301,302,303,307,308]) {
     assert.equal(redirectIssue('/new/?lang=zh#top', code), '')

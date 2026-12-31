@@ -38,8 +38,19 @@ const changes = computed(() => {
   const hints = new Map<string,{summary:string;note?:string}>()
   for (const l of config.listeners) hints.set('监听 · ' + l.id, {summary:l.protocol.toUpperCase() + ' · ' + l.port})
   for (const s of config.services) hints.set('服务 · ' + s.id, {summary:s.note || s.protocol.toUpperCase() + ' · ' + s.endpoints.length + ' 个节点'})
-  for (const r of config.routes) hints.set('路由 · ' + r.id, {summary:r.pathPrefix || r.listenerId, note:r.note})
-  for (const t of config.aiTargets ?? []) hints.set('AI 部署 · ' + t.id, {summary:t.alias + ' → ' + t.model})
+  for (const r of config.routes) {
+    const match = (r.exactPath ? '精确 ' : '') + (r.pathPrefix || r.listenerId)
+    const share = r.canaryServiceId ? ' · 灰度 ' + r.canaryPercent + '% → ' + r.canaryServiceId : ''
+    hints.set('路由 · ' + r.id, {summary:match + share, note:r.note})
+  }
+  for (const p of config.policies) {
+    const removals = (p.removeRequestHeaders?.length || 0) + (p.removeResponseHeaders?.length || 0)
+    if (removals || p.note) hints.set('策略 · ' + p.id, {summary:removals ? '移除 ' + removals + ' 个头字段' : p.note || '', note:p.note})
+  }
+  for (const t of config.aiTargets ?? []) {
+    const details = [t.alias + ' → ' + t.model, t.task, t.tpm ? t.tpm.toLocaleString() + ' TPM' : ''].filter(Boolean)
+    hints.set('AI 部署 · ' + t.id, {summary:details.join(' · ')})
+  }
   return report.changes.map(text => {
     const match = /^(新增|更新|移除)(.+?) · (.+)$/.exec(text)
     const op = match?.[1] as Operation | undefined
@@ -215,7 +226,7 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
                     </span>
                     <span class="kind">{{ change.kind }}</span>
                     <code>{{ change.id }}</code>
-                    <small v-if="change.hint" :title="change.hint.note || change.hint.summary">{{ change.detail }}</small>
+                    <small v-if="change.hint" :title="[change.hint.summary,change.hint.note].filter(Boolean).join(' · ')">{{ change.detail }}</small>
                   </template>
                   <p v-else>{{ change.text }}</p>
                 </div>

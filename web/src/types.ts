@@ -1,14 +1,16 @@
 export interface Listener {id:string;bind:string;port:number;protocol:string;certificateIds:string[];maxConnections:number}
 export interface Endpoint {host:string;port:number;weight:number;backup:boolean}
 export interface Service {note?:string;allowIps?:string[];denyIps?:string[];llm?:boolean;id:string;protocol:string;endpoints:Endpoint[];healthPath:string;timeoutMs:number;retries:number;preserveHost:boolean;serverName:string}
-export interface Route {note?:string;rewritePrefix?:string;redirectCode?:number;id:string;listenerId:string;host:string;pathPrefix:string;methods:string[];headers:Record<string,string>;query:Record<string,string>;priority:number;action:string;serviceId:string;stripPrefix:boolean;mount:string;spa:boolean;redirect:string;policyIds:string[];idleSeconds:number}
+export interface Route {exactPath?:boolean;canaryServiceId?:string;canaryPercent?:number;note?:string;rewritePrefix?:string;redirectCode?:number;id:string;listenerId:string;host:string;pathPrefix:string;methods:string[];headers:Record<string,string>;query:Record<string,string>;priority:number;action:string;serviceId:string;stripPrefix:boolean;mount:string;spa:boolean;redirect:string;policyIds:string[];idleSeconds:number}
 export interface Certificate {id:string;certFile:string;keyFile:string}
-export interface Policy {denyIps?:string[];corsOrigins?:string[];corsCredentials?:boolean;corsMaxAge?:number;corsHeaders?:string[];id:string;allowIps:string[];ratePerSecond:number;maxBodyBytes:number;apiKeyEnv:string;corsOrigin:string;requestHeaders:Record<string,string>;responseHeaders:Record<string,string>}
+export interface Policy {note?:string;removeRequestHeaders?:string[];removeResponseHeaders?:string[];denyIps?:string[];corsOrigins?:string[];corsCredentials?:boolean;corsMaxAge?:number;corsHeaders?:string[];id:string;allowIps:string[];ratePerSecond:number;maxBodyBytes:number;apiKeyEnv:string;corsOrigin:string;requestHeaders:Record<string,string>;responseHeaders:Record<string,string>}
 export interface AiTarget {
+  task?:''|'chat'|'embeddings'|'responses'; tpm?:number
   id:string; routeId:string; alias:string; provider:'openai'|'anthropic'|'gemini'; serviceId:string;
   model:string; basePath:string; keyEnv:string; priority:number; weight:number; maxConcurrency:number; rpm:number
 }
 export interface AiTargetMetrics {
+  windowTokens?:number; windowRequests?:number; windowRemainingSeconds?:number; quotaLimited?:number
   id:string; requests:number; errors:number; active:number; limited:number; cooldownSeconds:number;
   inputTokens:number; outputTokens:number; usageSamples:number
 }
@@ -26,7 +28,7 @@ export interface Session extends Identity { token: string }
 export interface Status { initialized: boolean; version: string; requiresBootstrapToken?: boolean; oidc?: {issuer:string;label:string;loginUrl:string} }
 export interface Revision { ready?:boolean; revision: number; config: Config }
 export interface Preview { config?: Config; changes: string[]; warnings: string[] }
-export interface LogEntry { time: string; route: string; method: string; status: number; durationMs: number; upstream: string }
+export interface LogEntry { service?:string; revision?:number; time: string; route: string; method: string; status: number; durationMs: number; upstream: string }
 interface Counters { requests: number; errors: number; bytesIn: number; bytesOut: number }
 export interface LlmCounters extends Counters {
   inputTokens:number; outputTokens:number; usageSamples:number; streams:number; firstByteMs:number|null

@@ -31,7 +31,7 @@ function pathIssue(value: string, prefix: boolean): string {
   if (!value.startsWith('/') || /[^!-~]|[?#\\]|\/\//.test(value))
     return '请使用以 / 开头的路径，去除查询串、空格和连续斜杠，中文请先进行 URL 编码。'
   if (prefix && value !== '/' && value.endsWith('/'))
-    return '除根路径外，前缀不能以 / 结尾。'
+    return '除根路径外，匹配和改写路径不能以 / 结尾。'
   if (value.length > 16384) return '路径长度不能超过 16384 字节。'
   let decoded: string
   try {
@@ -57,8 +57,9 @@ export function checkPrefix(value: string) {
   return pathIssue(value, true)
 }
 
-export function exampleRewrite(prefix: string, mode: PrefixMode, replacement: string) {
+export function exampleRewrite(prefix: string, mode: PrefixMode, replacement: string, exact = false) {
   const output = mode === 'strip' ? '/' : mode === 'replace' ? replacement : prefix
+  if (exact) return prefix + '?page=2 → ' + output + '?page=2'
   const sample = (base: string) => (base === '/' ? '' : base) + '/orders?page=2'
   return sample(prefix) + ' → ' + sample(output)
 }

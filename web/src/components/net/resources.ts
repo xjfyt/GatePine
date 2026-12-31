@@ -30,6 +30,7 @@ export function describeTarget(route: Route) {
   if (route.action === 'ai') return 'AI 网关'
   if (route.action === 'static') return route.mount
   if (route.action === 'redirect') return route.redirect
+  if (route.canaryServiceId) return route.serviceId + ' / ' + route.canaryServiceId
   return route.serviceId
 }
 
@@ -107,6 +108,26 @@ function inRange(n: number, min = 0, max = 65535) {
   return Number.isInteger(n) && n >= min && n <= max
 }
 
+export function httpService(service: Service) {
+  return ['http', 'https', 'h2c'].includes(service.protocol)
+}
+
+/** Only emit optional fields for the active protocol and action. */
+export function routeOptions(draft: Route, http: boolean, enabled: boolean, services: Service[]) {
+  const result: Pick<Route, 'exactPath' | 'canaryServiceId' | 'canaryPercent'> = {}
+  if (!http || draft.action === 'ai') return result
+  if (draft.exactPath) result.exactPath = true
+  if (!enabled || draft.action !== 'proxy') return result
+  const { serviceId, canaryServiceId, canaryPercent } = draft
+  if (!serviceId || !canaryServiceId || serviceId === canaryServiceId)
+    throw new Error('请选择两个不同的主服务和灰度服务。')
+  if (![serviceId, canaryServiceId].every(id => services.some(s => s.id === id && httpService(s))))
+    throw new Error('主服务和灰度服务均需使用 HTTP、HTTPS 或 H2C。')
+  if (canaryPercent === undefined || !inRange(canaryPercent, 1, 100))
+    throw new Error('灰度比例须为 1 至 100 的整数。')
+  return { ...result, canaryServiceId, canaryPercent }
+}
+
 export function checkListener(value: Listener, config: Config, original?: string) {
   const error = checkId(value.id, config.listeners, original)
   if (error) return error
@@ -114,6 +135,9 @@ export function checkListener(value: Listener, config: Config, original?: string
       config.routes.some(r => r.listenerId === original && r.action === 'ai')) {
     return '该监听器已关联 AI 路由，请保留 HTTP 或 HTTPS 协议。'
   }
+  if (original && !['http', 'https'].includes(value.protocol) &&
+      config.routes.some(r => r.listenerId === original && (r.exactPath || r.canaryServiceId)))
+    return '该监听器已关联精确路径或灰度分流，请保留 HTTP 或 HTTPS 协议。'
   if (!validAddress(value.bind)) return '请填写有效的 IPv4 或 IPv6 监听地址，不含端口。'
   if (!inRange(value.port, 1)) return '监听端口须在 1–65535 之间。'
   if (!inRange(value.maxConnections, 0, 1000000)) return '连接上限应为 0–1,000,000 的整数。'
@@ -135,6 +159,9 @@ export function checkService(value: Service, config: Config, original?: string) 
   const error = checkId(value.id, config.services, original) || checkNote(value.note || '') ||
     checkIpList(value.allowIps ?? [], '白名单') || checkIpList(value.denyIps ?? [], '黑名单')
   if (error) return error
+  if (original && !httpService(value) && config.routes.some(r =>
+    r.canaryServiceId && (r.canaryServiceId === original || r.serviceId === original)))
+    return '该服务用于灰度分流，请保留 HTTP、HTTPS 或 H2C 协议。'
   if (value.llm && !['http','https','h2c'].includes(value.protocol)) return '推理统计仅适用于 HTTP、HTTPS 和 H2C 服务。'
   if (!value.endpoints.length) return '请添加至少一个上游节点。'
   if (value.endpoints.length > 256) return '每个服务至多包含 256 个节点。'
@@ -200,6 +227,7 @@ export function resourceLinks(config: Config) {
   }
   for (const route of config.routes) {
     if (route.serviceId) add(route.serviceId, route)
+    if (route.canaryServiceId) add(route.canaryServiceId, route)
     if (!perListener.has(route.listenerId)) perListener.set(route.listenerId, [])
     perListener.get(route.listenerId)!.push(route)
   }

@@ -1,10 +1,49 @@
 // Run with Node 24 using node --test src/components/net/resources.test.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { resourceLinks, aiApiPath, describeTarget, prepareRoutePolicy, address, collectSites, checkListener, checkService, validAddress, validSite, checkNote, parseIpList, routeBehavior } from './resources.ts'
+import { resourceLinks, aiApiPath, describeTarget, prepareRoutePolicy, address, collectSites, checkListener, checkService, validAddress, validSite, checkNote, parseIpList, routeBehavior, routeOptions } from './resources.ts'
 
 const listener = { id: 'web', protocol:'http', bind:'0.0.0.0', port:8000, maxConnections:0, certificateIds:[] }
 const config = { listeners:[listener], services:[], routes:[], certificates:[], policies:[] }
+const live = {id:'stable', protocol:'http'}
+const next = {id:'next', protocol:'h2c'}
+const split = {id:'orders',action:'proxy',listenerId:'web',exactPath:true,serviceId:'stable',canaryServiceId:'next',canaryPercent:10}
+
+test('exact match and rollout controls disappear from incompatible saved actions', () => {
+  const services = [live,next]
+  assert.deepEqual(routeOptions(split,true,true,services),{exactPath:true,canaryServiceId:'next',canaryPercent:10})
+  assert.deepEqual(routeOptions(split,true,false,services),{exactPath:true})
+  assert.deepEqual(routeOptions({...split,exactPath:false},true,false,services),{})
+  assert.deepEqual(routeOptions(split,false,true,services),{})
+  assert.deepEqual(routeOptions({...split,action:'ai'},true,true,services),{})
+  for (const action of ['static','redirect'])
+    assert.deepEqual(routeOptions({...split,action},true,true,services),{exactPath:true})
+})
+
+test('rollout validates percent bounds, pairing and web upstream protocols', () => {
+  for (const canaryPercent of [undefined,0,101,1.5,-1,''])
+    assert.throws(()=>routeOptions({...split,canaryPercent},true,true,[live,next]),/灰度比例/)
+  for (const canaryPercent of [1,100])
+    assert.equal(routeOptions({...split,canaryPercent},true,true,[live,{...next,protocol:'https'}]).canaryPercent,canaryPercent)
+  for (const canaryServiceId of ['','stable','missing'])
+    assert.throws(()=>routeOptions({...split,canaryServiceId},true,true,[live,next]),/灰度服务/)
+  for (const protocol of ['udp','tcp','tls'])
+    assert.throws(()=>routeOptions(split,true,true,[live,{...next,protocol}]),/HTTP/)
+})
+
+test('a canary is protected like a primary upstream, even at 100 percent', () => {
+  const rule = {...split,canaryPercent:100}
+  const cfg = {...config,services:[live,next],routes:[rule]}
+  assert.equal(describeTarget(rule),'stable / next')
+  const links = resourceLinks(cfg)
+  for (const s of cfg.services) {
+    assert.deepEqual([...links.perService.get(s.id)], [rule])
+    assert.match(checkService({...s,protocol:'tcp'},cfg,s.id),/灰度分流/)
+  }
+  assert.match(checkListener({...listener,protocol:'udp'},cfg,listener.id), /灰度分流/)
+  assert.deepEqual(links.perListener.get(listener.id), [rule])
+  assert.equal(resourceLinks({...cfg,routes:[{...rule,canaryServiceId:''}]}).perService.has(next.id),false)
+})
 
 test('accepts IPv4/IPv6 literals only for binds', () => {
   for (const host of ['0.0.0.0', '127.0.0.1', '::', '2001:db8::1']) assert.ok(validAddress(host))

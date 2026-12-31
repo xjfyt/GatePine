@@ -2,7 +2,9 @@
 import { computed, reactive, ref } from 'vue'
 import { ArrowRightLeft, BrainCircuit, ChevronDown, CornerUpRight, Files, GitFork, KeyRound, Network, Route as RouteIcon, ShieldCheck, SlidersHorizontal } from 'lucide-vue-next'
 import type { Context, Policy, Route } from '../../types'
-import { address, aiApiPath, checkId, checkNote, prepareRoutePolicy, validSite } from './resources'
+import { address, aiApiPath, checkId, checkNote, httpService, prepareRoutePolicy, routeOptions, validSite } from './resources'
+import TrafficSplit from './TrafficSplit.vue'
+import { tasks, operations } from '../ai/targets'
 import {
   checkPrefix, exampleRewrite, readPairs, redirectIssue, redirectOptions, writePairs, type PrefixMode
 } from './pairs'
@@ -16,6 +18,9 @@ const blank = (): Route => ({
   note: '', rewritePrefix: '', redirectCode: 0, stripPrefix: false, mount: '', spa: false, redirect: '', policyIds: [], idleSeconds: 0
 })
 const draft = reactive<Route>(props.initial ? JSON.parse(JSON.stringify(props.initial)) : blank())
+const rollout = ref(Boolean(draft.canaryServiceId))
+draft.canaryServiceId ||= ''
+draft.canaryPercent ||= 10
 const note = ref(draft.note || '')
 const rewrite = ref(draft.rewritePrefix || '')
 const mode = ref<PrefixMode>(rewrite.value ? 'replace' : draft.stripPrefix ? 'strip' : 'keep')
@@ -33,15 +38,30 @@ const protocol = computed(() => listener.value?.protocol)
 const http = computed(() => ['http', 'https'].includes(protocol.value || ''))
 const tls = computed(() => protocol.value === 'tls')
 const services = computed(() => config.value.services.filter(s => http.value
-  ? ['http', 'https', 'h2c'].includes(s.protocol)
+  ? httpService(s)
   : s.protocol === (tls.value ? 'tcp' : protocol.value)))
 const target = computed(() => services.value.find(s => s.id === draft.serviceId))
 const action = computed(() => http.value ? draft.action : 'proxy')
+const exact = computed(() => http.value && action.value !== 'ai' && !!draft.exactPath)
+const candidates = computed(() => services.value.filter(s => s.id !== draft.serviceId))
+const canary = computed(() => candidates.value.find(s => s.id === draft.canaryServiceId))
+const validSplit = computed(() => !!target.value && !!canary.value && Number.isInteger(draft.canaryPercent)
+  && Number(draft.canaryPercent) >= 1 && Number(draft.canaryPercent) <= 100)
 const options = {
   proxy: { name:'反向代理', icon:ArrowRightLeft }, static: { name:'静态文件', icon:Files },
   redirect: { name:'重定向', icon:CornerUpRight }, ai: { name:'AI 网关', icon:BrainCircuit },
 }
 const targets = computed(() => config.value.aiTargets?.filter(t => t.routeId === props.initial?.id) || [])
+const aiPaths = computed(() => {
+  const allowed = methods.value.toUpperCase().split(/[,，\s]+/).filter(Boolean)
+  const paths: string[] = []
+  if (!allowed.length || allowed.includes('GET')) paths.push('GET ' + aiApiPath(draft.pathPrefix, 'models'))
+  if (!allowed.length || allowed.includes('POST')) {
+    for (const task of new Set(targets.value.flatMap(tasks)))
+      paths.push('POST ' + aiApiPath(draft.pathPrefix, operations[task]))
+  }
+  return paths
+})
 const newPolicy = reactive({id:'ai-client', apiKeyEnv:''})
 const needsPolicy = computed(() => action.value === 'ai' && !config.value.policies.some(p => p.apiKeyEnv))
 const upstream = computed(() => {
@@ -63,7 +83,8 @@ function build(): Route {
       throw new Error('请输入完整域名、*.example.com 或 *，不含协议和端口。')
   }
   if (http.value) {
-    if (prefixIssue.value) throw new Error('匹配前缀 · ' + prefixIssue.value)
+    if (prefixIssue.value) throw new Error('匹配路径 · ' + prefixIssue.value)
+    Object.assign(route, routeOptions(draft, http.value, rollout.value, config.value.services))
     route.pathPrefix = draft.pathPrefix
     route.priority = draft.priority
     route.methods = [...new Set(methods.value.toUpperCase().split(/[,，\s]+/).filter(Boolean))]
@@ -141,13 +162,18 @@ function submit() {
           <label>{{ tls ? 'SNI 域名' : '域名' }}
             <input v-model.trim="draft.host" placeholder="api.example.com" required maxlength="253">
           </label>
-          <label v-if="http">路径前缀
-            <input v-model.trim="draft.pathPrefix" required placeholder="/api">
-          </label>
+          <div v-if="http" class="path-field">
+            <div v-if="action !== 'ai'" role="group" aria-label="路径匹配方式" class="match-options">
+              <button type="button" :aria-pressed="!exact" @click="draft.exactPath=false">路径前缀</button>
+              <button type="button" :aria-pressed="exact" @click="draft.exactPath=true">精确路径</button>
+            </div>
+            <span v-else>路径前缀</span>
+            <input v-model.trim="draft.pathPrefix" :aria-label="exact ? '精确路径' : '路径前缀'" required placeholder="/api">
+          </div>
         </div>
         <p v-if="http || tls" class="net-note">
           *.example.com 匹配一级子域名，* 接收任意域名。
-          {{ tls ? 'TLS 透传由后端终止加密。' : '前缀 /api 匹配 /api 和 /api/orders，不匹配 /apix。' }}
+          {{ tls ? 'TLS 透传由后端终止加密。' : exact ? '精确路径 /api 仅匹配 /api，查询参数可另设条件。' : '前缀 /api 匹配 /api 和 /api/orders，不匹配 /apix。' }}
         </p>
         <p v-if="http && prefixIssue" class="net-error">{{ prefixIssue }}</p>
         <template v-if="http">
@@ -188,6 +214,28 @@ function submit() {
           <p v-if="!services.length" class="net-note">请先创建 {{ http ? 'HTTP、HTTPS 或 H2C' : tls ? 'TCP' : protocol.toUpperCase() }} 服务。</p>
           <p v-else-if="draft.serviceId && !target" class="net-error">原服务与当前入口不兼容，请重新选择。</p>
           <template v-if="http">
+            <section class="rollout" :class="{ enabled:rollout }">
+              <label class="net-check">
+                <input type="checkbox" v-model="rollout">启用灰度分流
+              </label>
+              <template v-if="rollout">
+                <p v-if="services.length < 2" class="net-note">需要两个 HTTP、HTTPS 或 H2C 服务。请先添加另一个上游服务。</p>
+                <div class="net-grid rollout-fields">
+                  <label>灰度服务
+                    <select v-model="draft.canaryServiceId" required>
+                      <option value="" disabled>选择灰度服务</option>
+                      <option v-for="s in candidates" :key="s.id" :value="s.id">{{ s.id }}{{ s.note ? ' · ' + s.note : '' }} · {{ s.protocol.toUpperCase() }}</option>
+                    </select>
+                  </label>
+                  <label>灰度比例（%）
+                    <input v-model.number="draft.canaryPercent" type="number" min="1" max="100" step="1" required>
+                  </label>
+                </div>
+                <p v-if="draft.canaryServiceId && !canary" class="net-error">灰度服务已失效或与主服务相同，请重新选择。</p>
+                <p v-if="draft.canaryPercent === 100" class="rollout-all">全部请求将发往灰度服务。关闭分流并发布可切回主服务。</p>
+                <p class="net-note">每次请求随机分流，重试留在原服务。所有请求都需通过主服务 IP 规则，灰度请求还需通过灰度服务的规则，拒绝时不会回退。</p>
+              </template>
+            </section>
             <div class="net-grid">
               <label>回源路径
                 <select v-model="mode">
@@ -245,7 +293,7 @@ function submit() {
           <p v-if="action === 'ai' && !needsPolicy" class="net-note">请至少选择一项带密钥图标的 API Key 策略。</p>
           <div class="policies">
             <label v-for="p in config.policies" :key="p.id" class="net-check" :title="p.apiKeyEnv">
-              <input v-model="draft.policyIds" :value="p.id" type="checkbox">{{ p.id }}
+              <input v-model="draft.policyIds" :value="p.id" type="checkbox">{{ p.id }}{{ p.note ? ' · ' + p.note : '' }}
               <KeyRound v-if="p.apiKeyEnv" :size="14" aria-hidden="true"/>
             </label>
           </div>
@@ -263,12 +311,14 @@ function submit() {
         <li>
           <span>{{ http ? '域名与路径' : tls ? 'SNI 域名' : '匹配方式' }}</span>
           <b>{{ http || tls ? (draft.host || '待填写域名') + (http ? draft.pathPrefix : '') : '按端口' }}</b>
-          <small v-if="http">{{ methods.trim().toUpperCase() || '所有方法' }} · 优先级 {{ draft.priority }}</small>
+          <small v-if="http">{{ exact ? '精确路径' : '路径前缀' }} · {{ methods.trim().toUpperCase() || '所有方法' }} · 优先级 {{ draft.priority }}</small>
         </li>
         <li>
           <span>{{ options[action as keyof typeof options]?.name }}</span>
-          <b>{{ upstream }}</b>
-          <template v-if="action==='proxy' && target">
+          <TrafficSplit v-if="action === 'proxy' && http && rollout && validSplit" :primary="draft.serviceId"
+            :canary="draft.canaryServiceId!" :percent="draft.canaryPercent!" />
+          <b v-else>{{ upstream }}</b>
+          <template v-if="action==='proxy' && target && !(http && rollout && validSplit)">
             <code v-for="(e,i) in target.endpoints.slice(0, 3)" :key="i">{{ address(e.host,e.port) }}</code>
             <small v-if="target.endpoints.length > 3">共 {{ target.endpoints.length }} 个节点</small>
           </template>
@@ -279,18 +329,16 @@ function submit() {
       <template v-if="http && action === 'proxy'">
         <div v-if="!prefixIssue && !rewriteIssue" class="rewrite-sample">
           <span>路径示例 · 保留查询参数</span>
-          <code>{{ exampleRewrite(draft.pathPrefix, mode, rewrite) }}</code>
+          <code>{{ exampleRewrite(draft.pathPrefix, mode, rewrite, exact) }}</code>
         </div>
         <p class="net-note">gRPC 需使用 HTTP/2。明文回源选 H2C，加密回源选支持 HTTP/2 的 HTTPS 服务。</p>
       </template>
       <template v-if="action === 'ai' && !prefixIssue">
-        <div class="rewrite-sample">
-          <span>可用接口路径</span>
-          <code>GET {{ aiApiPath(draft.pathPrefix, 'models') }}</code>
-          <code>POST {{ aiApiPath(draft.pathPrefix) }}</code>
-          <code>POST {{ aiApiPath(draft.pathPrefix, 'embeddings') }}</code>
+        <div v-if="aiPaths.length" class="rewrite-sample">
+          <span>接口路径预览</span>
+          <code v-for="path in aiPaths" :key="path">{{ path }}</code>
         </div>
-        <p class="net-note">嵌入请求需要支持该接口的 OpenAI 兼容部署。请确保高级匹配中的方法允许所需请求。</p>
+        <p class="net-note">{{ targets.length ? '接口按部署任务与请求方法展示。' : '在 AI 网关添加模型部署后，可按任务查看调用路径。' }}</p>
       </template>
     </aside>
     <div class="net-foot">
@@ -302,6 +350,15 @@ function submit() {
 </template>
 
 <style scoped>
+.path-field{display:grid;min-width:0;gap:6px;font-size:13px;font-weight:560}
+.match-options{display:flex;gap:2px;align-self:start;width:fit-content;padding:3px;margin-block:-5px;background:var(--net-tone);border-radius:7px}
+.match-options button{font-weight:550;font-size:12px;padding:2px 9px;color:var(--net-muted);border-radius:5px;line-height:1.6}
+.match-options button[aria-pressed=true]{background:white;color:var(--net-accent);box-shadow:0 1px 3px #17419922}
+.rollout{display:grid;gap:12px;border-radius:10px;border:1px solid var(--net-stroke);padding:12px 14px}
+.rollout.enabled{background:var(--hover,#f6f9ff);border-color:#d8e5ff}
+.rollout-all{font-size:13px;color:#91530e}
+@media(min-width:561px){.rollout-fields{grid-template-columns:minmax(0,1fr) 122px}}
+@media(max-width:560px){.match-options button{min-height:32px}.match-options{margin-block:0}}
 .note-label{display:flex;align-items:center;justify-content:space-between}
 .note-label small,.rewrite-sample span{font-size:12px;font-weight:400;color:var(--net-muted)}
 .rewrite-sample{display:grid;gap:6px;background:white;border:1px solid var(--net-stroke);border-radius:9px;padding:10px 14px}
