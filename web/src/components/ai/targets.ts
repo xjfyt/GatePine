@@ -157,7 +157,8 @@ export const capabilityLabels: Record<string,string> = {
 const allCapabilities = Object.keys(capabilityLabels)
 export function capabilityOptions(target:Pick<AiTarget,'task'|'provider'>) {
   if (target.task === 'embeddings') return []
-  if (target.task === 'responses') return ['stream']
+  if (target.task === 'responses') return target.provider === 'openai'
+    ? ['stream','jsonObject','jsonSchema'] : []
   return allCapabilities.filter(k => !(k === 'jsonObject' && target.provider === 'anthropic'))
 }
 
@@ -171,8 +172,31 @@ export function pruneCapabilities(target:AiTarget) {
 }
 
 export function capabilityLabel(target:AiTarget) {
-  if (target.capabilities == null) return '按协议默认行为'
+  if (target.capabilities == null) return target.task === 'responses'
+    ? '文本 · 流式输出（默认）' : '按协议默认行为'
   return target.capabilities.map(k => capabilityLabels[k]).join(' · ') || '仅基础非流式请求'
+}
+
+// A deployment can support several formats. A request chooses one format,
+// independently of streaming. This helper only changes the local preview.
+export function togglePreview(selected:readonly string[], key:string) {
+  if (selected.includes(key)) {
+    return selected.filter(k => k !== key && !(key === 'stream' && k === 'streamUsage'))
+  }
+  const next = selected.filter(k => !(key === 'jsonObject' && k === 'jsonSchema') &&
+    !(key === 'jsonSchema' && k === 'jsonObject'))
+  if (key === 'streamUsage' && !next.includes('stream')) next.push('stream')
+  next.push(key)
+  return next
+}
+
+function satisfies(t:AiTarget, task:Task, requested:readonly string[]) {
+  if (!requested.length) return true
+  const supported = capabilityOptions({provider:t.provider,task})
+  // Older Responses deployments did not opt into structured output.
+  // Chat's undeclared policy continues to follow its adapter's defaults.
+  const enabled = t.capabilities ?? (task === 'responses' ? ['stream'] : supported)
+  return requested.every(key => supported.includes(key) && enabled.includes(key))
 }
 
 // The legacy OpenAI protocol supports embeddings as well as chat. Responses
@@ -201,12 +225,11 @@ export function scheduledAliases(targets:AiTarget[]) {
 
 // Planned shares are conditional on the selected priority and task. Never
 // add requests across tasks, or suggest these are measured traffic ratios.
-export function schedule(members:AiTarget[], task:Task, capability = '') {
+export function schedule(members:AiTarget[], task:Task, capabilities:string|readonly string[] = []) {
+  const selected = typeof capabilities === 'string' ? (capabilities ? [capabilities] : []) : capabilities
   const priorities = new Map<number,AiTarget[]>()
   for (const t of members) {
-    if (!tasks(t).includes(task)) continue
-    if (capability && (!capabilityOptions({provider:t.provider,task}).includes(capability)
-        || (t.capabilities != null && !t.capabilities.includes(capability)))) continue
+    if (!tasks(t).includes(task) || !satisfies(t,task,selected)) continue
     const tier = priorities.get(t.priority) ?? []
     tier.push(t)
     priorities.set(t.priority,tier)

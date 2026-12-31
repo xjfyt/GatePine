@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  aliasCount, capabilityLabel, deploymentIssue, pruneCapabilities, isLocal, keyName, providerOrigin, removeDeployment, routeOrigin,
+  aliasCount, capabilityLabel, capabilityOptions, deploymentIssue, pruneCapabilities, togglePreview, isLocal, keyName, providerOrigin, removeDeployment, routeOrigin,
   sameBackend, saveDeployment, serviceIssue, summarize, scheduledAliases, schedule, quotaRows, quotaStatus, sameLimits, tasks, taskLabel,
 } from './targets.ts'
 import { presets, serviceFromPreset } from './presets.ts'
@@ -196,7 +196,7 @@ test('capability policy distinguishes legacy defaults and explicit base-only dec
     assert.ok(deploymentIssue({...target,capabilities},config))
   }
   const base = {...target,capabilities:['tools','stream','vision','streamUsage','jsonObject']}
-  assert.deepEqual(pruneCapabilities({...base,task:'responses'}),['stream'])
+  assert.deepEqual(pruneCapabilities({...base,task:'responses'}),['stream','jsonObject'])
   assert.deepEqual(pruneCapabilities({...base,task:'embeddings'}),[])
   assert.deepEqual(pruneCapabilities({...base,provider:'anthropic'}),['tools','stream','vision','streamUsage'])
   assert.deepEqual(pruneCapabilities({...base,capabilities:['streamUsage','tools']}),['tools'])
@@ -220,4 +220,64 @@ test('capability preview recomputes shares and drops unsupported protocol combin
   assert.equal(preview('').length,3)
   assert.deepEqual(schedule(members,'embeddings','tools'),[])
   assert.deepEqual(members[0].capabilities,[])
+})
+
+test('Responses format declarations are explicit and task changes prune unsupported features', () => {
+  const response = {...target,task:'responses'}
+  const supported = ['stream','jsonObject','jsonSchema']
+  assert.deepEqual(capabilityOptions(response),supported)
+  assert.deepEqual(capabilityOptions({...response,provider:'gemini'}),[])
+  assert.equal(capabilityLabel(response),'文本 · 流式输出（默认）')
+  assert.equal(capabilityLabel({...response,capabilities:null}),capabilityLabel(response))
+  assert.equal(capabilityLabel({...response,capabilities:[]}),'仅基础非流式请求')
+  for (const capabilities of [undefined,null,[],...supported.map(k => [k]),supported]) {
+    assert.equal(deploymentIssue({...response,capabilities},config),'')
+    assert.deepEqual(saveDeployment(config,{...response,capabilities}).aiTargets[0].capabilities,capabilities ?? undefined)
+  }
+  for (const capabilities of [['stream','streamUsage'],['vision'],['tools'],['jsonSchema','jsonSchema']]) {
+    assert.ok(deploymentIssue({...response,capabilities},config))
+  }
+  const current = {...response,capabilities:[...supported,'streamUsage','tools','vision']}
+  assert.deepEqual(pruneCapabilities(current),supported)
+  assert.deepEqual(pruneCapabilities({...current,task:'embeddings'}),[])
+  assert.deepEqual(pruneCapabilities({...current,task:'chat',provider:'anthropic'}),
+    ['stream','jsonSchema','streamUsage','tools','vision'])
+})
+
+test('Responses preview intersects requirements within one deployment before computing tier shares', () => {
+  const base = {...target,task:'responses'}
+  const members = [
+    {...base,id:'default'}, {...base,id:'implicit',capabilities:null},
+    {...base,id:'base',capabilities:[]},
+    {...base,id:'schema',weight:3,capabilities:['jsonSchema']},
+    {...base,id:'streaming',capabilities:['jsonSchema','stream']},
+    {...base,id:'object',capabilities:['jsonObject']},
+    {...base,id:'backup',priority:1,weight:11,capabilities:['stream','jsonSchema']},
+    {...target,id:'chat',capabilities:['stream','jsonObject','jsonSchema']},
+  ]
+  const before = structuredClone(members)
+  const view = requirements => schedule(members,'responses',requirements).map(tier =>
+    [tier.priority,...tier.entries.map(e => [e.target.id,e.share])])
+  assert.equal(view([])[0].length,7)
+  assert.deepEqual(view(['jsonSchema']),[[0,['schema',75],['streaming',25]],[1,['backup',100]]])
+  assert.deepEqual(view(['stream','jsonSchema']),[[0,['streaming',100]],[1,['backup',100]]])
+  assert.deepEqual(view(['jsonObject']),[[0,['object',100]]])
+  assert.deepEqual(view(['jsonObject','stream']),[])
+  assert.deepEqual(view(['tools']),[])
+  assert.deepEqual(schedule(members,'responses',['stream']).flatMap(tier => tier.entries.map(e=>e.target.id)),
+    ['default','implicit','streaming','backup'])
+  assert.deepEqual(members,before)
+})
+
+test('preview controls select one format at a time and preserve stream dependencies', () => {
+  const initial = Object.freeze(['vision','jsonSchema'])
+  const streaming = togglePreview(initial,'streamUsage')
+  assert.deepEqual(streaming,['vision','jsonSchema','stream','streamUsage'])
+  assert.deepEqual(togglePreview(streaming,'stream'),initial)
+  assert.deepEqual(togglePreview(streaming,'streamUsage'),[...initial,'stream'])
+  const object = togglePreview(streaming,'jsonObject')
+  assert.deepEqual(object,['vision','stream','streamUsage','jsonObject'])
+  assert.deepEqual(togglePreview(object,'jsonSchema'),['vision','stream','streamUsage','jsonSchema'])
+  assert.deepEqual(togglePreview(object,'jsonObject'),['vision','stream','streamUsage'])
+  assert.deepEqual(togglePreview(['stream'],'streamUsage'),['stream','streamUsage'])
 })

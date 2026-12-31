@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { ChevronRight, GitBranch, Timer } from 'lucide-vue-next'
 import type { AiTarget, AiTargetMetrics } from '../../types'
-import { capabilityLabels, capabilityOptions, scheduledAliases, schedule, taskLabels, quotaStatus, type Task } from './targets'
+import { capabilityLabels, capabilityOptions, scheduledAliases, schedule, taskLabels, togglePreview, quotaStatus, type Task } from './targets'
 
 const props = defineProps<{
   targets:AiTarget[]
@@ -12,17 +12,19 @@ const props = defineProps<{
 defineEmits<{inspect:[target:AiTarget]}>()
 const aliasId = ref('')
 const task = ref<Task>('chat')
-const capability = ref('')
+const selected = ref<string[]>([])
 const aliases = computed(() => scheduledAliases(props.targets))
 const alias = computed(() => aliases.value.find(a => a.id === aliasId.value) ??
   aliases.value.find(a => a.members.length > 1) ?? aliases.value[0])
 const operation = computed(() => alias.value?.tasks.includes(task.value) ? task.value : alias.value?.tasks[0])
 const options = computed(() => capabilityOptions({task:operation.value,provider:'openai'}))
-watch([() => alias.value?.id,operation],() => capability.value = '')
-const tiers = computed(() => !alias.value ? [] : schedule(alias.value.members,operation.value,capability.value).map(tier => ({
+watch([() => alias.value?.id,operation],() => selected.value = [])
+const tiers = computed(() => !alias.value ? [] : schedule(alias.value.members,operation.value,selected.value).map(tier => ({
   priority:tier.priority,
   entries:tier.entries.map(entry => ({...entry,info:feedback(entry.target)})),
 })))
+const eligible = computed(() => tiers.value.reduce((total, tier) => total + tier.entries.length, 0))
+const criteria = computed(() => selected.value.map(key => capabilityLabels[key]).join(' + '))
 function feedback(t:AiTarget) {
   const m = props.stats.get(t.id)
   const status = quotaStatus(props.published.get(t.id) ?? t,m)
@@ -48,10 +50,11 @@ function shareLabel(percent:number) {
       </div>
     </div>
     <div v-if="options.length" class="preview" role="group" aria-label="预览模型能力">
-      <button :aria-pressed="!capability" @click="capability=''">基础请求</button>
-      <button v-for="key in options" :key="key" :aria-pressed="capability===key" @click="capability=key">
+      <button :aria-pressed="!selected.length" @click="selected=[]">基础请求</button>
+      <button v-for="key in options" :key="key" :aria-pressed="selected.includes(key)" @click="selected=togglePreview(selected,key)">
         {{ capabilityLabels[key] }}
       </button>
+      <span class="matches" aria-live="polite">可多选 · <b>{{ eligible }}</b> 个候选</span>
     </div>
     <div v-if="tiers.length" class="timeline">
       <div v-for="(tier,index) in tiers" :key="tier.priority" class="tier" :class="{reserve:index>0}">
@@ -70,8 +73,9 @@ function shareLabel(percent:number) {
         </div>
       </div>
     </div>
-    <div v-else class="empty" role="status">当前别名没有允许「{{ capabilityLabels[capability] }}」的部署。请核对协议、任务和能力声明。</div>
-    <p>按同级权重预览，未声明能力时沿用协议默认行为。实际分流还取决于请求参数、来源规则、配额和冷却状态。</p>
+    <div v-else class="empty" role="status">当前别名没有允许「{{ criteria }}」的部署。请确认同一部署支持全部所选能力，或切回基础请求。</div>
+    <p v-if="operation==='responses'">默认支持文本和文本流。JSON 格式需单独声明，流式返回还需启用流式输出。</p>
+    <p>按同级权重预览。实际分流还取决于请求参数、来源规则、配额和冷却状态。</p>
   </section>
 </template>
 
@@ -84,7 +88,10 @@ select { min-width:0;max-width:300px;height:32px;font-size:13px;margin-left:auto
 .tasks { padding:3px;gap:2px;background:#f0f4fa;border-radius:9px }
 .tasks button { white-space:nowrap;padding:4px 11px;border-radius:6px;color:var(--muted);font-size:12px;font-weight:550 }
 .tasks button[aria-pressed=true] { color:var(--blue);background:white;box-shadow:0 1px 4px #1833691a }
-.preview { display:flex;flex-wrap:wrap;gap:6px;margin-top:13px }
+.preview { display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:13px }
+.matches { margin-left:auto;color:var(--muted);font-size:12px;white-space:nowrap }
+.matches b { color:var(--blue);font-variant-numeric:tabular-nums }
+.dispatch-map p { line-height:1.65 }
 .preview button { border:1px solid var(--line);color:#51617c;font-size:12px;border-radius:7px;padding:4px 9px }
 .preview button:hover { background:var(--hover) }
 .preview button[aria-pressed=true] { border-color:#cedfff;color:#194fb7;background:var(--soft) }
@@ -115,6 +122,8 @@ h3 span,p,.node .state { font-weight:400;color:var(--muted);font-size:12px }
   .tasks { width:100% }
   .tasks button { flex:1 }
   .preview button { min-height:32px }
+  .tasks { flex-wrap:wrap }
+  .matches { margin-left:0 }
   .tier { display:block }
   .tier:not(:last-child)::before { display:none }
   h3 { height:32px }

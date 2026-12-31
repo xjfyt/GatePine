@@ -275,7 +275,6 @@ try {
   await viewer.getByText(/输入 64 · 输出 20 · 1 次回报/).waitFor()
   assert.equal(await button('添加同名部署', viewer).count(), 0)
   assert.equal(await button('编辑部署', viewer).count(), 0)
-  await viewer.close()
   await page.bringToFront()
   const stream = await fetch(data + '/ai/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + consumerKey },
@@ -298,6 +297,77 @@ try {
   await page.goto(url + '/#ai')
   await button('查看部署').last().click()
   await dialog.getByText(/成功请求中有 1 次缺少完整用量/).waitFor()
+  await page.keyboard.press('Escape')
+  await dialog.waitFor({ state: 'hidden' })
+
+  // Same alias, different tasks. All previews run locally and must leave the
+  // provider call count unchanged. The third deployment is created in the UI.
+  const before = models.length
+  const responses = {
+    ...config.aiTargets[0], task: 'responses', id: 'text-only', model: 'demo-text',
+    weight: 1, capabilities: undefined,
+  }
+  await api('publish', {
+    baseRevision: revision, reason: '无状态文本与指定格式',
+    config: { ...config, aiTargets: [...config.aiTargets, responses,
+      { ...responses, id: 'schema-only', model: 'demo-schema', weight: 3, capabilities: ['jsonSchema'] }] },
+  })
+  await page.reload()
+  await button('Responses', plan).click()
+  await button('流式输出', plan).click()
+  await button('检查部署 text-only', plan).waitFor()
+  await button('JSON Schema', plan).click()
+  await plan.getByText(/当前别名没有允许/).waitFor()
+  await page.setViewportSize({ width: 320, height: 700 })
+  await checkLayout('ai-responses-empty')
+  await button('新增部署').click()
+  await input('部署标识').fill('schema-stream')
+  await input('模型别名').fill('chat')
+  await input('上游模型').fill('demo-structured')
+  await input('任务类型').selectOption('responses')
+  await dialog.getByText(/默认支持文本和文本流/).waitFor()
+  await input('限定模型能力').check()
+  assert.equal(await input('流式用量').count(), 0)
+  await input('流式输出').check()
+  await input('JSON Schema').check()
+  await input('JSON 对象').check()
+  await input('任务类型').selectOption('embeddings')
+  await input('任务类型').selectOption('responses')
+  for (const label of ['流式输出', 'JSON Schema', 'JSON 对象']) assert.equal(await input(label).isChecked(), false)
+  await input('流式输出').check()
+  await input('JSON Schema').check()
+  await checkLayout('ai-responses-form')
+  await button('保存到草案', dialog).click()
+  await dialog.waitFor({ state: 'hidden' })
+  const candidates = plan.locator('button.node')
+  assert.equal(await candidates.count(), 1)
+  await button('检查部署 schema-stream', plan).waitFor()
+  await button('流式输出', plan).click()
+  assert.deepEqual(await candidates.locator('b').allTextContents(), ['75%', '25%'])
+  await button('JSON 对象', plan).click()
+  assert.equal(await button('JSON Schema', plan).getAttribute('aria-pressed'), 'false')
+  await plan.getByText(/当前别名没有允许/).waitFor()
+  await button('对话', plan).click()
+  assert.equal(await button('基础请求', plan).getAttribute('aria-pressed'), 'true')
+  await page.setViewportSize({ width: 1440, height: 960 })
+  await button('预览发布').click()
+  await page.getByText('预检通过', { exact: true }).waitFor()
+  await page.getByLabel('发布说明').fill('在单个 Responses 部署启用流式 JSON Schema')
+  const accepted = page.waitForResponse(r => r.url().endsWith('/publish'))
+  await button('确认发布').click()
+  assert.equal((await accepted).status(), 200)
+  const current = await api('config')
+  assert.deepEqual(current.config.aiTargets.find(t => t.id === 'schema-stream').capabilities, ['stream', 'jsonSchema'])
+  await viewer.reload()
+  const readPlan = viewer.getByRole('region', { name: '别名调度' })
+  for (const key of ['Responses', '流式输出', 'JSON Schema']) await button(key, readPlan).click()
+  assert.equal(await readPlan.locator('button.node').count(), 1)
+  await button('检查部署 schema-stream', readPlan).click()
+  await viewer.locator('dialog').getByText(/通过 text.format 指定/).waitFor()
+  assert.equal(await button('编辑部署', viewer).count(), 0)
+  assert.equal(models.length, before)
+  await viewer.close()
+  console.log('PASS  Responses preview, legacy stream, format intersection, shares, published declarations, mobile and viewer')
   assert.deepEqual(errors, [])
   console.log('PASS  AI console, draft capabilities, dispatch preview, route + policy, API coexistence, 429 failover history, active SSE, first content, missing usage, credential isolation, 168 reported tokens, viewer controls, mobile layout')
 } finally {

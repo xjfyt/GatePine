@@ -99,7 +99,13 @@ const n = (value:number) => value.toLocaleString('zh-CN')
       <pre>{{ paths.join('\n') }}</pre>
       <p>使用路由策略的调用密钥，通过 Bearer 或 X-API-Key 认证，二选一。模型名填写当前调用方获准使用的别名。</p>
       <p v-if="paths.some(path => path.endsWith('/embeddings'))">调用向量接口前，请确认上游模型支持向量化。</p>
-      <p v-if="target.task==='responses'">Responses 仅支持无状态文本子集，请在 input 中直接提供内容。</p>
+      <template v-if="target.task==='responses'">
+        <p>Responses 使用无状态输入。请在 input 中直接提供内容，按上方的模型能力选择格式。</p>
+        <p v-if="target.capabilities?.some(k => k === 'jsonObject' || k === 'jsonSchema')">
+          通过 text.format 指定已声明的 JSON 格式。实际支持情况请用该模型和账号验证。
+        </p>
+        <p v-else>当前部署未声明结构化输出能力。</p>
+      </template>
       <p v-if="Object.keys(route.headers).length">此路由还要求指定的请求头，请核对路由规则。</p>
     </template>
     <template v-if="target.keyEnv && service">

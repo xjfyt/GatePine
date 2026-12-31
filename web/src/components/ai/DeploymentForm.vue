@@ -156,7 +156,7 @@ function save() {
           </select>
         </label>
       </div>
-      <small v-if="t.task==='responses'">仅接收无状态文本请求。请确认上游支持 Responses 接口，网关会关闭响应存储。</small>
+      <small v-if="t.task==='responses'">无状态调用，网关会关闭响应存储。请先确认上游模型支持所选格式。</small>
       <small v-else-if="t.task==='embeddings' || (!t.task && t.provider==='openai')">请确认上游模型支持向量接口。只用于对话时，建议选择「仅对话」。</small>
       <div v-if="capabilities.length || t.capabilities" class="capabilities">
         <label><input type="checkbox" :checked="t.capabilities != null" @change="toggleCapabilities">限定模型能力</label>
@@ -168,8 +168,10 @@ function save() {
               {{ capabilityLabels[cap] }}
             </label>
           </div>
-          <p>未勾选时仅接收基础非流式请求。切换任务或协议会移除不兼容的能力。</p>
+          <p v-if="t.task==='responses' && t.capabilities.length">一次请求只用一种格式。若要逐段返回 JSON，请同时勾选流式输出。</p>
+          <p v-else>未勾选时仅接收基础非流式请求。切换任务或协议会移除不兼容的能力。</p>
         </template>
+        <p v-else-if="t.task==='responses'">默认支持文本和文本流。需要结构化输出时，请启用限定并勾选相应格式。</p>
         <p v-else>沿用协议默认行为。启用后，只有符合声明的请求才会选中这个部署。</p>
       </div>
       <div class="pair">
