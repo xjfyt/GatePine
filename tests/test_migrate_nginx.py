@@ -16,6 +16,26 @@ def stream_server(body):
 
 
 class NginxContexts(unittest.TestCase):
+    def test_proxy_slash_warning_only_without_an_exact_sibling(self):
+        prefix = "location /api/ {proxy_pass http://origin/v2/;}"
+        exact = "location = /api {proxy_pass http://origin/v2;}"
+        report = nginx(site(prefix))
+        self.assertFalse(report["skipped"])
+        rule, = report["config"]["routes"]
+        self.assertEqual((rule["action"], rule["pathPrefix"], rule["rewritePrefix"]),
+                         ("proxy", "/api", "/v2"))
+        warning, = [w for w in report["warnings"] if "301" in w["reason"]]
+        self.assertTrue(warning["at"].startswith("location:"))
+        self.assertIn("直接回源", warning["reason"])
+        for source in (prefix + exact, exact + prefix, "location / {proxy_pass http://origin/;}",
+                       "location /api {proxy_pass http://origin/v2;}"):
+            report = nginx(site(source))
+            self.assertFalse(report["skipped"])
+            self.assertNotIn("301", str(report["warnings"]))
+        # An explicit location at another path must not silence the warning.
+        other = exact.replace("/api ", "/other ")
+        self.assertIn("301", str(nginx(site(prefix + other))["warnings"]))
+
     def test_exact_and_prefix_can_share_the_path_and_reuse_a_service(self):
         report = nginx(site("""
             location /api/ {proxy_pass http://origin/v1/;}
@@ -73,6 +93,49 @@ class NginxContexts(unittest.TestCase):
         self.assertTrue(report["skipped"])
         self.assertEqual(len(report["config"]["services"]), 1)
         self.assertNotIn("exactPath", report["config"]["routes"][0])
+
+    def test_ambiguous_http_binds_are_blocked_before_emitting_either_site(self):
+        other = site("location / {proxy_pass http://independent;}").replace("8081", "8099")
+        for left, right in [("192.0.2.1:8081", "192.0.2.2:8081"),
+                            ("[::]:8081", "8081"), ("*:8081", "127.0.0.1:8081")]:
+            for first, second in ((left, right), (right, left)):
+                with self.subTest(first=first, second=second):
+                    a = site("location /a {proxy_pass http://one;}").replace("8081", first)
+                    b = site("location /b {proxy_pass http://two;}").replace("8081", second)
+                    result = nginx(a + other + b.replace("portal.example", "second.example"))
+                    self.assertEqual(len(result["skipped"]), 2)
+                    self.assertTrue(all("监听地址" in s["reason"] for s in result["skipped"]))
+                    cfg = result["config"]
+                    self.assertEqual([x["port"] for x in cfg["listeners"]], [8099])
+                    self.assertEqual([s["endpoints"][0]["host"] for s in cfg["services"]],
+                                     ["independent"])
+                    self.assertEqual([r["serviceId"] for r in cfg["routes"]], ["svc-1"])
+
+    def test_canonical_bindings_and_independent_virtual_hosts(self):
+        for addresses in (["8081", "*:8081", "0.0.0.0:8081"],
+                          ["[::1]:8081", "[0:0:0:0:0:0:0:1]:8081"]):
+            servers = [site("location / {proxy_pass http://one;}")
+                       .replace("8081", address).replace("portal.example", f"site-{i}.example")
+                       for i, address in enumerate(addresses)]
+            result = nginx("".join(servers))
+            self.assertFalse(result["skipped"])
+            self.assertEqual(len(result["config"]["listeners"]), 1)
+            self.assertEqual(len(result["config"]["routes"]), len(addresses))
+
+    def test_repeated_domain_cannot_merge_disjoint_paths_or_an_extra_alias(self):
+        a = site("location /a {proxy_pass http://one;}")
+        b = site("location /b {proxy_pass http://two;}").replace(
+            "portal.example", "PORTAL.EXAMPLE additional.example")
+        c = b.replace("8081", "8082")
+        report = nginx(a + b + c)
+        issue, = report["skipped"]
+        self.assertIn("同名站点", issue["reason"])
+        self.assertEqual([(r["listenerId"], r["host"], r["pathPrefix"])
+                          for r in report["config"]["routes"]], [
+            ("http-8081", "portal.example", "/a"),
+            ("http-8082", "portal.example", "/b"),
+            ("http-8082", "additional.example", "/b"),
+        ])
 
     def test_expansion_bounded_before_attaching_any_of_the_site(self):
         multi = " ".join(f"shop{n}.example" for n in range(600))
@@ -182,11 +245,14 @@ class NginxContexts(unittest.TestCase):
         """))
         self.assertFalse(result["skipped"])
         self.assertIn("直连 IP", str(result["warnings"]))
-        self.assertIn("省略默认端口", str(result["warnings"]))
+        self.assertIn("保留显式端口", str(result["warnings"]))
+        self.assertNotIn("省略默认端口", str(result["warnings"]))
         cfg = result["config"]
         self.assertEqual([r["rewritePrefix"] for r in cfg["routes"]], ["/current", "/new"])
         self.assertEqual(cfg["services"][0]["allowIps"], ["192.0.2.0/24"])
-        self.assertTrue(cfg["services"][0]["preserveHost"])
+        for service in cfg["services"]:
+            self.assertFalse(service["preserveHost"])
+            self.assertEqual(service["hostHeader"], {"mode": "requestAuthority"})
         self.assertEqual(cfg["services"][1]["denyIps"], ["198.51.100.1"])
         self.assertEqual(cfg["services"][1]["allowIps"], [])
 
@@ -204,11 +270,29 @@ class NginxContexts(unittest.TestCase):
         self.assertIn("未知域名", str(report["warnings"]))
         services = report["config"]["services"]
         self.assertEqual([(s["preserveHost"], s.get("hostHeader")) for s in services], [
-            (False, {"mode": "requestName"}), (True, None),
+            (False, {"mode": "requestName"}), (False, {"mode": "requestAuthority"}),
             (False, {"mode": "fixed", "value": "Origin.Example:8443"}), (False, None),
         ])
         self.assertEqual([r["serviceId"] for r in report["config"]["routes"]],
                          ["svc-1", "svc-1", "svc-2", "svc-3", "svc-4"])
+
+    def test_http_host_inherits_until_any_local_header_replaces_the_group(self):
+        cfg = nginx(site("""
+          proxy_set_header HOST "$http_host";
+          location /one {proxy_pass https://origin.example;}
+          location /two {proxy_pass https://origin.example; proxy_set_header Host $http_host;}
+          location /three {proxy_pass https://origin.example; proxy_set_header X-Real-IP $remote_addr;}
+        """))
+        self.assertFalse(cfg["skipped"])
+        raw, plain = cfg["config"]["services"]
+        self.assertEqual(raw["hostHeader"], {"mode": "requestAuthority"})
+        self.assertFalse(raw["preserveHost"])
+        self.assertNotIn("hostHeader", plain)
+        self.assertFalse(plain["preserveHost"])
+        self.assertEqual(raw["endpoints"], plain["endpoints"])
+        self.assertEqual(raw["endpoints"][0]["port"], 443)
+        self.assertEqual([r["serviceId"] for r in cfg["config"]["routes"]],
+                         [raw["id"], raw["id"], plain["id"]])
 
     def test_literal_host_retains_spelling_without_changing_the_target(self):
         for value in ["Origin.Example", "localhost:1", "192.0.2.1:65535", "[2001:DB8::1]:443"]:
@@ -229,6 +313,7 @@ class NginxContexts(unittest.TestCase):
             "app:", "app:+80", "app:0", "app:65536", "app:80:80", "app:８０", "K.example",
             "2001:db8::1", "[bad]", "[::1]:", "[::1]:80x", "a" * 64 + ".example",
             "$http_host; proxy_set_header HOST hidden-value",
+            "$http_host:8443", "prefix.$http_host", "$http_host$server_port", "$http_host_more",
         ]:
             with self.subTest(value=value):
                 report = nginx(site("location / {proxy_pass http://fallback;} "

@@ -89,6 +89,8 @@ def plan(sites):
             if route["action"] == "proxy":
                 service = services[route["serviceId"]]
                 rule["preserveHost"] = service.get("preserveHost", False)
+                if "hostHeader" in service:
+                    rule["hostHeader"] = dict(service["hostHeader"])
             for field in ("rewritePrefix", "stripPrefix", "redirectCode", "mount", "spa"):
                 if field in route:
                     rule[field] = route[field]
@@ -138,6 +140,9 @@ def candidate(base, host, report, port, target):
     check(service["protocol"] == "http" and service["endpoints"] == [
         dict(endpoint(target), backup=False)
     ], "禁止向非测试上游转发")
+    expected_header = {"mode": "requestAuthority"} if host == PORTAL else None
+    check(not service.get("preserveHost") and service.get("hostHeader") == expected_header,
+          "回源 Host 规则与站点样本不符")
     merged = deepcopy(base)
     merged["routes"] = [r for r in merged["routes"] if r["host"] != host]
     merged["services"].append(deepcopy(service))
@@ -201,10 +206,11 @@ def hold(port, host, origin):
             origin.release.set()
 
 
-def probe(port, host, origin, suffix="/item" + QUERY, status=200, tls=None):
+def probe(port, host, origin, suffix="/item" + QUERY, status=200, tls=None, *, authority=None):
     # Explicit expected behavior, independent of the generated route and /simulate.
     target = ("/v1" if origin.tag == "A" else "/v2") + suffix
-    authority = f"{host}:{port}"
+    if authority is None:
+        authority = f"{host}:{port}"
     upstream_host = (f"{LOCAL}:{origin.server_port}"
                      if host == ORDERS and origin.tag == "B" else authority)
     actual = smoke.fetch(port, PREFIX[host] + suffix, status, tls=tls,
@@ -242,6 +248,10 @@ def verify(ports, host, selected, old, tls):
         smoke.fetch(web, "/app.js", 404)
         return
     if host == PORTAL:
+        # Vary only the Host field. Every dial still targets the same high
+        # loopback port. Keep the independent 21-request comparison unchanged.
+        for authority in (PORTAL, PORTAL + ":80", PORTAL.upper() + ".:00080", PORTAL + ":443"):
+            probe(web, host, selected, authority=authority)
         redirect, _ = smoke.fetch(web, "/legacy" + QUERY, 308)
         check(redirect["Location"] == f"https://{PORTAL}/current", "固定跳转不符")
         check(smoke.fetch(web, "/")[1] == PAGE, "静态首页不符")

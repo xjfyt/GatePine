@@ -21,6 +21,55 @@ BINARY = os.environ.get("GATEPINE_TEST_BINARY")
 
 @unittest.skipUnless(BINARY, "set GATEPINE_TEST_BINARY to verify generated configurations")
 class MigrationTraffic(unittest.TestCase):
+    def test_host_port_does_not_change_the_selected_listener_or_site(self):
+        class RecordingOrigin(HttpOrigin):
+            def do_GET(self):
+                self.server.received.append((self.headers.get_all("Host"), self.path))
+                super().do_GET()
+
+        with contextlib.ExitStack() as stack:
+            folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="gp-import-host-"))
+            origin = running_server(stack, http.server.ThreadingHTTPServer, RecordingOrigin)
+            origin.received = []
+            ports = fixture_ports()
+            first, second = ports["web"], ports["tunnel"]
+            guest = stack.enter_context(gateway(BINARY, folder, ports["admin"], False))
+            admin = guest.session("owner", random_password(), "admin", bootstrap=True)
+            peer, fixed = "other.example.test", "Origin.Example.test:80"
+
+            def site(port, host, value, path):
+                return f"""server {{
+                    listen {LOCAL}:{port};
+                    server_name {host};
+                    location = /check {{
+                        proxy_set_header Host {value};
+                        proxy_pass http://{LOCAL}:{origin.server_port}{path};
+                    }}
+                }}"""
+
+            report = nginx(site(first, HOST, "$http_host", "/raw")
+                           + site(first, peer, "$host", "/name")
+                           + site(second, HOST, fixed, "/fixed"))
+            self.assertFalse(report["skipped"])
+            change = {"config": report["config"], "baseRevision": 0, "reason": "Imported host modes"}
+            self.assertTrue(admin.call("/preview", change)["changes"])
+            admin.call("/publish", change)
+            expected = []
+            for port, incoming, upstream, path in [
+                (first, f"{HOST}:{second}", f"{HOST}:{second}", "/raw"),
+                (first, f"{peer.upper()}.:{second}", peer, "/name"),
+                (second, f"{HOST}:{first}", fixed, "/fixed"),
+                (first, f"{HOST.upper()}.:00080", f"{HOST.upper()}.:00080", "/raw"),
+            ]:
+                with self.subTest(port=port, incoming=incoming):
+                    query = "?page=2&page=3"
+                    _, body = fetch(port, "/check" + query, headers={"Host": incoming})
+                    self.assertEqual(body, ("origin:" + path + query).encode())
+                    expected.append(([upstream], path + query))
+                    self.assertEqual(origin.received, expected)
+            fetch(second, "/check", 404, headers={"Host": f"{peer}:{first}"})
+            self.assertEqual(origin.received, expected)
+
     def test_preview_publish_serve_and_switch_sources(self):
         with contextlib.ExitStack() as stack:
             folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="gatepine-migration-"))

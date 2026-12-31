@@ -42,7 +42,14 @@ class FixtureReview(unittest.TestCase):
         self.assertEqual({r["exact"] for r in actions if r["prefix"] == "/api"}, {True, False})
         self.assertEqual({r["action"] for r in actions}, {"static", "proxy", "redirect"})
         proxies = [r for r in actions if r["action"] == "proxy"]
-        self.assertTrue(all(r["preserveHost"] and r["rewritePrefix"] == "/v2" for r in proxies))
+        self.assertEqual(len(proxies), 2)
+        for rule in proxies:
+            self.assertEqual(rule["hostHeader"], {"mode": "requestAuthority"})
+            self.assertFalse(rule["preserveHost"])
+            self.assertEqual(rule["rewritePrefix"], "/v2")
+        self.assertTrue(self.base["services"][0]["preserveHost"])
+        self.assertNotIn("hostHeader", self.base["services"][0])
+        self.assertFalse(any("hostHeader" in r for r in rows[drill.ORDERS]["automatic"]))
         self.assertEqual([r["redirectCode"] for r in actions if r["action"] == "redirect"], [308])
         self.assertEqual([r["mount"] for r in actions if r["action"] == "static"], ["portal"])
 
@@ -60,6 +67,8 @@ class FixtureReview(unittest.TestCase):
             (("listeners", 0, "port"), 80),
             (("services", 0, "endpoints", 0, "host"), "192.0.2.8"),
             (("services", 0, "endpoints", 0, "port"), 18082),
+            (("services", 0, "hostHeader"), {"mode": "requestName"}),
+            (("services", 0, "preserveHost"), True),
             (("routes", 0, "host"), drill.ORDERS),
             (("routes", 0, "serviceId"), "old"),
         ]:

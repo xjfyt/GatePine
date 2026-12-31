@@ -215,7 +215,7 @@ def directives(text):
 
 def nginx_host(value):
     if value == "$http_host":
-        return dict(preserveHost=True)
+        return dict(preserveHost=False, hostHeader=dict(mode="requestAuthority"))
     if value == "$host":
         return dict(preserveHost=False, hostHeader=dict(mode="requestName"))
     # Validate as a literal authority but retain the original spelling on the wire.
@@ -362,21 +362,43 @@ def nginx_action(path, options, groups, sites_root, *, exact=False):
                 spa=bool(fallback and fallback[-1] == "/index.html")), None
 
 
-def listen_port(value):
+def listen_address(value):
     match = re.fullmatch(r"(?:(\*|[0-9.]+|\[[:0-9a-fA-F]+\]):)?([0-9]+)", value)
     require(match, "仅支持固定 IP 与端口监听")
+    address = "0.0.0.0"
     if match[1] and match[1] != "*":
         try:
             if match[1].startswith("["):
-                ipaddress.IPv6Address(match[1][1:-1])
+                address = str(ipaddress.IPv6Address(match[1][1:-1]))
             else:
-                ipaddress.IPv4Address(match[1])
+                address = str(ipaddress.IPv4Address(match[1]))
         except ValueError:
             raise Unsupported("监听 IP 地址无效") from None
-    return number(match[2])
+    return address, number(match[2])
 
 
-def nginx_server(report, node, groups, sites_root):
+def listen_port(value):
+    return listen_address(value)[1]
+
+
+def conflicting_http_ports(servers):
+    # The draft maps every address to loopback. Check the complete set before
+    # emitting even the first site, so order cannot select an arbitrary bind.
+    bindings, conflicts = {}, set()
+    for server in servers:
+        listens = [n.args for n in server.children if n.name == "listen"] or [["80"]]
+        if len(listens) != 1 or len(listens[0]) != 1:
+            continue  # The normal converter diagnoses unsupported listeners.
+        try:
+            address, port = listen_address(listens[0][0])
+        except Unsupported:
+            continue
+        if bindings.setdefault(port, address) != address:
+            conflicts.add(port)
+    return conflicts
+
+
+def nginx_server(report, node, groups, sites_root, conflicts, imported):
     where = f"server:{node.line}"
     allowed = ("root", "try_files", "index", "proxy_set_header", "proxy_http_version",
                "allow", "deny", "return")
@@ -386,6 +408,7 @@ def nginx_server(report, node, groups, sites_root):
     listen = options.pop("listen", ["80"])
     require(len(listen) == 1, "仅支持单个普通 HTTP 监听")
     port = listen_port(listen[0])
+    require(port not in conflicts, "不同 HTTP 监听地址共用端口，映射到回环会合并站点，请按原地址拆分")
     domains = options.pop("server_name", [])
     locations = options.pop("location", [])
     if "return" in options:
@@ -394,6 +417,9 @@ def nginx_server(report, node, groups, sites_root):
     if "root" in options and not any(x.args == ["/"] for x in locations):
         locations.append(Directive("location", ["/"], [], node.line))
     require(domains and 0 < len(locations) * len(domains) <= 32768, "缺少站点域名或路径，或路由数量超限")
+    site_keys = {(port, name.lower()) for name in domains}
+    require(imported.isdisjoint(site_keys), "同一 HTTP 入口已导入同名站点，请分别核对 server 块")
+    exact_paths = {loc.args[1] for loc in locations if len(loc.args) == 2 and loc.args[0] == "="}
     targets = []
     for location in locations:
         exact = len(location.args) == 2 and location.args[0] == "="
@@ -405,15 +431,19 @@ def nginx_server(report, node, groups, sites_root):
         action, service = nginx_action(path, effective, groups, sites_root, exact=exact)
         if exact:
             action["exactPath"] = True
+        elif service and path != "/" and path.endswith("/") and path[:-1] not in exact_paths:
+            report.warn(f"location:{location.line}",
+                        "代理前缀缺少对应精确位置。请求省略尾斜杠时 Nginx 可能先返回 301，"
+                        "草案会尝试直接回源，请核对 Location、查询串和回源次数")
         if action["action"] == "static":
             report.warn(where, "只迁移挂载关系，请另行复制静态文件，复核 SPA 导航、索引及缺失文件")
         if "rewritePrefix" in action:
             report.warn(where, "代理 URI 按路径段替换，需对比前缀本身、尾斜杠及查询参数")
         if service and "proxy_set_header" in effective:
             report.warn(where, "请复核回源 Host 和 TLS 名称。来源头按直连 IP 重建，不保留原转发链")
-            if service["preserveHost"]:
-                report.warn(where, "$http_host 转为 preserveHost。HTTP/1 回源可能省略默认端口 "
-                            "（HTTP 的 80 或 HTTPS 的 443），请核对上游收到的 Host")
+            if service.get("hostHeader", {}).get("mode") == "requestAuthority":
+                report.warn(where, "$http_host 转为 requestAuthority，保留显式端口。"
+                            "请核对上游接收的域名范围和无 Host 请求的处理")
             if "proxy_set_header" in local and "proxy_set_header" in options:
                 report.warn(where, "location 的 proxy_set_header 按整组替换站点设置，请复核实际回源头")
         targets.append((path, [], action, service))
@@ -422,6 +452,7 @@ def nginx_server(report, node, groups, sites_root):
                         for path, _, action, _ in targets),
                 "精确索引与静态目录共存，需复核内部跳转后的路由")
     report.add(where, port, domains, targets)
+    imported.update(site_keys)
     report.warn("nginx", "未知域名不会自动回退到首个 HTTP 站点，请核对显式域名路由")
 
 
@@ -475,12 +506,14 @@ def nginx_context(report, nodes, sites_root, stream=False):
         else:
             report.skip(f"line:{node.line}", "未解析 include 或继承指令，跳过整个所属配置块")
             return
+    conflicts = set() if stream else conflicting_http_ports(servers)
+    imported = set()
     for node in servers:
         try:
             if stream:
                 nginx_stream(report, node, groups)
             else:
-                nginx_server(report, node, groups, sites_root)
+                nginx_server(report, node, groups, sites_root, conflicts, imported)
         except Unsupported as exc:
             kind = "stream.server" if stream else "server"
             report.skip(f"{kind}:{node.line}", str(exc))

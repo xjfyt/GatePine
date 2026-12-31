@@ -42,6 +42,8 @@ class Comparison(unittest.TestCase):
             (("skipped",), [dict(reason="omitted")]),
             (("config", "listeners", 0, "bind"), "0.0.0.0"),
             (("config", "services", 0, "endpoints", 0, "host"), "192.0.2.1"),
+            (("config", "services", 0, "hostHeader"), {"mode": "requestName"}),
+            (("config", "services", 0, "preserveHost"), True),
             (("config", "services", 1, "preserveHost"), True),
             (("config", "services", 2, "hostHeader", "value"), "different.example.test"),
             (("config", "routes", 0, "host"), "other.example.test"),
@@ -60,10 +62,10 @@ class Comparison(unittest.TestCase):
 
     def test_known_differences_are_specific_and_do_not_imply_equivalence(self):
         result = self.result()
-        self.assertEqual((result["unexpectedCases"], result["knownDifferences"]), (0, 7))
+        self.assertEqual((result["unexpectedCases"], result["knownDifferences"]), (0, 6))
         self.assertFalse(result["equivalent"])
         self.assertEqual({row["path"] for row in result["cases"] if row["reason"]},
-                         {"/api", "/apix", "/api/default-port", "/v1x", "/legacy" + tool.QUERY,
+                         {"/api", "/apix", "/v1x", "/legacy" + tool.QUERY,
                           "/docs" + tool.QUERY, "/"})
         self.assertEqual(len(self.cases), 21)
         self.before[0] = self.after[0]  # A known redirect disappeared on the reference.
@@ -78,11 +80,21 @@ class Comparison(unittest.TestCase):
         }
         actual = {case.path: case.gatepine.upstream for case in self.cases if case.host == raw}
         self.assertEqual(actual, {path: (value,) for path, value in expected.items()})
+
+    def test_default_port_elision_is_a_regression_on_either_side(self):
         index = next(i for i, case in enumerate(self.cases) if case.path == "/api/default-port")
-        self.assertEqual(self.before[index].upstream, (f"GET {tool.HOST}:80 /v2/default-port",))
-        self.assertEqual(self.after[index].upstream, (f"GET {tool.HOST} /v2/default-port",))
-        self.after[index] = self.before[index]
-        self.assertEqual(self.result()["cases"][index]["unexpected"], ["gatepine.body", "gatepine.upstream"])
+        self.assertEqual(self.cases[index].host, tool.HOST + ":80")
+        explicit = f"GET {tool.HOST}:80 /v2/default-port"
+        omitted = f"GET {tool.HOST} /v2/default-port"
+        wrong = tool.Reply(200, omitted, upstream=(omitted,))
+        for side, rows in (("nginx", self.before), ("gatepine", self.after)):
+            with self.subTest(side=side):
+                original = rows[index]
+                self.assertEqual(original, tool.Reply(200, explicit, upstream=(explicit,)))
+                rows[index] = wrong
+                self.assertEqual(self.result()["cases"][index]["unexpected"],
+                                 [side + ".body", side + ".upstream"])
+                rows[index] = original
 
     def test_identical_regression_and_extra_origin_call_are_not_matches(self):
         wrong = tool.Reply(200, "do-not-report")

@@ -66,7 +66,7 @@ def validate(report, port, target):
     check(len(services) == len(cfg["services"]) == 4
           and all(s["protocol"] == "http" and s["endpoints"] == [endpoint]
                   for s in services.values()), "回源地址不属于本次样本")
-    modes = {"/api": (True, None), "/host": (False, dict(mode="requestName")),
+    modes = {"/api": (False, dict(mode="requestAuthority")), "/host": (False, dict(mode="requestName")),
              "/fixed": (False, dict(mode="fixed", value=FIXED)),
              "/direct": (False, None), "/v1": (False, None)}
     for route in cfg["routes"]:
@@ -131,9 +131,7 @@ def probes(port, target):
         case("/api/list" + QUERY, proxy("/v2/list" + QUERY)),
         case("/api/missing", proxy("/v2/missing", status=404)),
         case("/api/list", proxy("/v2/list", variant), host=variant),
-        case("/api/default-port", proxy("/v2/default-port", HOST + ":80"),
-             proxy("/v2/default-port", HOST), "$http_host 保留显式 :80，候选 HTTP/1 回源省略默认端口",
-             HOST + ":80"),
+        case("/api/default-port", proxy("/v2/default-port", HOST + ":80"), host=HOST + ":80"),
         case("/host", proxy("/echo", HOST)),
         case("/host", proxy("/echo", HOST), host=HOST.upper()),
         case("/host", proxy("/echo", HOST), host=variant),
