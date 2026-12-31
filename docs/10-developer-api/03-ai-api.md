@@ -9,12 +9,13 @@
 > - `src/ai/adapters.rs`、`src/ai/adapters/openai.rs` — 协议转换、响应格式和用量
 > - `src/ai/adapters/sse.rs` — 事件边界、结束标记和中断
 > - `src/ai/responses.rs`、`src/ai/responses/events.rs` — 无状态请求、输出格式、响应字段和具名事件
+> - `src/ai/responses/tools.rs`、`src/ai/responses/history.rs`、`src/ai/responses/project.rs`、`src/ai/responses/events/call.rs` — 函数定义、调用配对、本地标识和参数分片
 > - `src/ai/stats.rs` — 并发、请求额度与冷却
-> - `tests/test_responses_format.py` — Responses 的格式校验、流式输出与候选切换
+> - `tests/test_responses_format.py`、`tests/test_responses_tools.py` — Responses 的格式校验、函数回合、流式输出与候选切换
 > - `tests/test_ai_gateway.py`、`tests/test_ai_governance.py`、`tests/test_ai_capabilities.py`、`tests/test_consumers.py`、`tests/test_upstream_limits.py` — 回环供应商、部署调度、调用方授权和服务容量验证
 >
 > **维护提示** — 修改客户端凭据、端点、流式协议、参数支持和错误码时同步更新业务 OpenAPI
-> **最后验证** — 2027-01-01，macOS arm64 通过 OpenAPI 与示例校验。回环核对四个端点、能力不匹配错误、Chat 与 Responses 的 SSE 事件。新增 Responses 输出格式按代码和契约静态核对。其余验证见[工程进度](../../PROGRESS.md)，商业供应商支持情况需按端点和模型另行验证
+> **最后验证** — 2027-01-01，macOS arm64 通过 OpenAPI 与示例校验。回环核对四个端点、能力不匹配错误、Chat 与 Responses 的 SSE 事件。Responses 的格式与函数按代码和契约静态核对。其余验证见[工程进度](../../PROGRESS.md)，商业供应商支持情况需按端点和模型另行验证
 
 ## 一、确定业务地址与凭据
 
@@ -93,7 +94,7 @@
 
 ### 5、通过 Responses 提交无状态请求
 
-`POST /v1/responses` 接受文本输入，支持普通文本和按格式生成的文本。先将一个支持该接口的模型用 `task=responses` 部署，示例别名为 `text`。每次请求携带本次回答所需的上下文。
+`POST /v1/responses` 接受文本输入，支持普通文本、按格式生成的文本和应用侧函数调用。先将一个支持该接口的模型用 `task=responses` 部署，示例别名为 `text`。每次请求携带本次回答所需的上下文。
 
 ```json
 {
@@ -108,7 +109,8 @@
 
 - `model` 和 `input` 必填。`input` 可以是非空文本或非空消息数组。消息可带 `type=message`，`role` 取 `system`、`developer`、`user`、`assistant`。每项的 `content` 是非空文本，或由 `{"type":"input_text","text":"文本"}` 构成的非空数组。
 - 可选参数有字符串 `instructions`、整数 `max_output_tokens`（1 至 4,294,967,295）、`temperature`（0 至 2）、`top_p`（0 至 1）、布尔值 `stream` 和指定输出格式的 `text` 对象。上游模型可施加更严格的限制。
-- `store` 和 `background` 仅接受 `false`。网关固定向上游发送 `store=false`。其他字段均拒绝，包括 `previous_response_id`、`conversation` 和 `tools`。文件、图像、后台执行与按 ID 读取历史响应不在此接口范围。
+- 启用函数时还可传 `tools`、`tool_choice` 和 `parallel_tool_calls`，在输入数组中追加成对调用与结果。字段限制见本节第 7 项。
+- `store` 和 `background` 仅接受 `false`。网关固定向上游发送 `store=false`。其他字段均拒绝，包括 `previous_response_id`、`conversation`。文件、图像、托管工具、后台执行与按 ID 读取历史响应不在此接口范围。
 
 默认返回 JSON。检查 `status` 是否为 `completed`，遇到 `incomplete` 时可读取 `incomplete_details.reason`。遍历 `output` 中的 `message` 项，从 `content` 里分别取 `output_text` 的 `text` 或 `refusal` 的 `refusal`。返回的 `model` 是公开别名，响应和输出项 ID 由网关生成，只供本次调用关联。若 `usage` 非空，可从 `input_tokens` 和 `output_tokens` 读取用量。
 
@@ -161,6 +163,107 @@
 
 通过入口准入、模型授权、任务和来源检查后，格式额外字段、错误类型或格式对象过大返回 `400 unsupported_request`。格式有效但没有同一部署具备本次全部能力时，返回 `400 capability_unavailable`。两者都不占部署额度，已发生的调用方准入仍计数。若整个请求超出正文或结构预算，可能先收到 `413`。
 
+### 7、让应用接收函数调用并回传结果
+
+GatePine 采用 [OpenAI Responses v1 的函数字段](https://developers.openai.com/api/docs/guides/function-calling)，每次回答至多一个函数调用。模型给出名称和参数。**只有应用能决定是否执行函数。** 网关不访问工具服务，不运行代码，不保存历史。需回传推理项、引用远端会话或调用托管工具的模型不适用。返回的 `reasoning` 只保留空摘要以维持输出项索引。
+
+下例假设别名 `text` 下至少一个部署显式启用 `tools`。第一轮询问图书馆开放时间，指定一个由应用提供的只读函数。
+
+```json
+{
+  "model": "text",
+  "input": "东馆今天几点开门？",
+  "instructions": "先查阅当天馆舍信息。",
+  "tools": [{
+    "type": "function",
+    "name": "opening_hours",
+    "parameters": {
+      "type": "object",
+      "properties": {"branch": {"type": "string"}},
+      "required": ["branch"],
+      "additionalProperties": false
+    }
+  }],
+  "tool_choice": {"type": "function", "name": "opening_hours"},
+  "parallel_tool_calls": false
+}
+```
+
+| 参数 | 允许值与省略行为 |
+|---|---|
+| `tools` | 1 至 16 个扁平的 `type=function` 对象。每项必填唯一的 `name` 和对象型 `parameters`，可选字符串 `description` 和布尔值 `strict`。名称规则同格式名。网关允许 `parameters={}`，仅检查外层结构，不校验参数是否满足这份 Schema |
+| `tool_choice` | 有定义时省略按 `auto` 处理。还可选 `none`、`required` 或仅含 `type=function` 和已声明 `name` 的对象。选择 `none` 禁止产生新调用。按要求必须调用时，完整答复里只有明确的非空白拒答才允许缺少函数项 |
+| `parallel_tool_calls` | 有定义时省略或填 `false`，回源固定为 `false`。无定义时不能传此字段或 `tool_choice` |
+
+收到 JSON 后检查 `status=completed`，遍历 `output` 找到 `type=function_call` 项，确认其 `status=completed`。项内另有 `id`、`call_id`、`name` 和 JSON 字符串 `arguments`。解析后应核对该名称、参数类型、业务权限和操作是否重复。拒答、截断、缺失终态或校验失败时不要执行。响应里的 `tools` 只保留按声明顺序排列的类型和名称，`tool_choice` 表示实际选择。未声明函数时两者分别为 `[]` 和 `"none"`。客户端应自行保留完整定义。
+
+第二轮重传定义和所需上下文，按顺序追加调用项与结果项。示例调用标识和结果为合成数据，实际使用时请替换成第一轮的对应值和应用查询结果。
+
+```json
+{
+  "model": "text",
+  "instructions": "根据查询结果，用一句中文回答。",
+  "input": [
+    {"role": "user", "content": "东馆今天几点开门？"},
+    {
+      "type": "function_call",
+      "name": "opening_hours",
+      "call_id": "call_0123456789abcdef0123456789abcdef_0",
+      "arguments": "{\"branch\":\"东馆\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "call_0123456789abcdef0123456789abcdef_0",
+      "output": "今日 09:00 至 17:00 开放"
+    }
+  ],
+  "tools": [{
+    "type": "function",
+    "name": "opening_hours",
+    "parameters": {
+      "type": "object",
+      "properties": {"branch": {"type": "string"}},
+      "required": ["branch"],
+      "additionalProperties": false
+    }
+  }],
+  "tool_choice": "none"
+}
+```
+
+- 最多 16 对历史，函数名须在本次定义中。每个 `function_call` 紧跟一个相同 `call_id` 的 `function_call_output`，不同对的标识不可重复。前者可附原 `id` 及 `status=completed`，后者只接受示例中的三个字段，`output` 可为空字符串。
+- `call_id` 为 `call_<32 位小写十六进制>_<输出索引>`。索引是 0 至 4,294,967,295 的十进制整数，不加前导零。可选的 `id` 使用 `fc_` 加同一后缀。每次回源都移除历史 `id`、`status`，为每对生成新的共同 `call_id`。标识仅作关联，不能证明历史真实性或授予执行权限。
+- 第二轮仍需 `tools` 能力。若同时指定 `stream=true`、`text.format.type=json_schema`，同一部署还须具备 `stream`、`jsonSchema`。两轮分别占用请求额度，重复历史可能再次计入输入用量。网关没有代付函数费用或执行事务去重的能力。
+
+### 8、读取流式函数参数
+
+按 [Responses v1 流式事件](https://developers.openai.com/api/reference/resources/responses/streaming-events)读取。每个事件都有 `type` 和网关生成的 `sequence_number`。下表只列成功函数回合的相关事件。文本和拒答仍按本节第 5 项处理。
+
+| 顺序 | 事件与处理 |
+|---|---|
+| 1 | `response.output_item.added` 的 `item.type=function_call` 给出本地 `item.id`、`call_id`、名称和空参数。保存本次 `output_index` |
+| 2 | `response.function_call_arguments.delta` 按 `output_index` 与 `item_id` 关联，每次追加 `delta` 字符串。片段可能停在转义序列中间 |
+| 3 | `response.function_call_arguments.done` 带名称 `name` 和完整 `arguments`。核对快照，不重复拼接。此时不要执行函数 |
+| 4 | `response.output_item.done` 给出完整函数项。调用方仍需等待响应终态 |
+| 5 | 仅当 `response.completed` 到达后才检查最终 `response.output` 并决定是否执行。若以 `response.incomplete` 结束，函数项标为 `incomplete`，可能缺少第 3 或 4 步 |
+
+上游需提供一致的函数项 ID、调用 ID、名称和显式索引。两种上游标识各限 1 至 128 个 UTF-8 字节，不能仅有空白或含控制字符。函数参数完成事件可省略名称，网关补全。每条工具流最多维护一项调用状态，用字节计数和增量摘要核对完整参数。第二个调用、未声明名称、错序、快照不一致或缺少正常终态均视为协议错误。非流式响应投影失败返回 `502 invalid_provider_response`。已开始的流遇错会中断，不补写成功终态，不切换部署重放。
+
+### 9、核对 Responses 的资源上限
+
+下表按 UTF-8 字节计量。结构计数只统计 JSON 字符串外的 `{`、`[` 和 `,`。参数字符串内的 JSON 对象解码后另行计数。
+
+| 对象 | 体积 | 结构计数或时限 |
+|---|---|---|
+| 整份请求 | 2 MiB，策略可进一步限制 | 65,536，上传 15 秒 |
+| 每个函数定义、每个 `text.format` 对象 | 各自紧凑序列化后 64 KiB | 同时受请求总限制 |
+| 每次调用的 `arguments` | 解码后 64 KiB，增量累计同限 | 16,384，完成时须为 JSON 对象 |
+| 每份历史结果 `output` | 解码后 128 KiB | 文本，受请求总限制 |
+| 非流式上游 JSON | 8 MiB | 262,144，读取 120 秒 |
+| 单个上游 SSE 事件 | 256 KiB，含终态快照 | 16,384，每次等待下一条可输出事件或终态 120 秒 |
+
+声明、选择、配对或单项输入预算不符合要求会返回 `400 unsupported_request`。整份请求超限可先收到 `413`。单次增量合规不保证最终快照能装进一个事件。上游未报告用量时保留未知。取消或流中断时不从片段估算费用。
+
 ## 三、区分错误与重试边界
 
 客户端先检查 HTTP 状态和响应类型。AI 模块生成的错误使用下列 JSON 结构，入口路由或策略拒绝时可能没有正文。上游错误以 `provider_error` 返回，不回传上游原始错误内容。
@@ -184,3 +287,15 @@
 部署选定后，如果首次回源前即遇到服务并发已满或没有可用节点，网关返回 `503`。查看近期日志的 `reason` 区分 `service_busy` 与 `no_healthy`。两者均不消耗该部署的请求额度，不触发部署冷却或切换，调用方仍计一次请求。
 
 一次请求最多向三个部署发起尝试。发往上游后，只有上游明确返回 `429` 或 `503`、还有候选且尚未开始向客户端输出时，网关才会切换部署。网关用供应商返回的单个 `Retry-After` 十进制秒值控制部署冷却，范围为 1 至 300 秒，无效或缺失时按 10 秒处理。连接失败、超时和响应解析失败不自动重放。调用方在连接中断后也不能假设上游尚未执行，应先核对请求结果和[部署统计](./01-management-api.md)。
+
+## 四、核对响应事件契约
+
+`response.output_text.delta` 与 `response.output_text.done` 总带空数组 `logprobs`。拒绝和函数参数事件没有这个字段。对接时按事件类型解析，只有终态能代表整条流结束。
+
+在独立虚拟环境中运行以下回环检查。它启动临时网关和替身上游，核对文本、拒绝、截断以及单次函数回复的事件与对外契约。测试依赖仅安装在开发环境，生产镜像不需要 Python。使用启动测试实例所需的本机回环权限。
+
+```bash
+python3.12 -m venv work/api-check
+work/api-check/bin/python -m pip install --only-binary=:all: PyYAML==6.0.3 jsonschema==4.25.1
+work/api-check/bin/python -B scripts/check-responses.py --binary target/debug/gatepine
+```

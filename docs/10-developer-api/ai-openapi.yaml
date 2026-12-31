@@ -83,13 +83,14 @@ paths:
   /v1/responses:
     post:
       operationId: createResponse
-      summary: 提交无状态文本请求，可指定回答格式，支持 JSON 和具名 SSE 事件
+      summary: 提交无状态请求，可指定回答格式或函数，支持 JSON 和具名 SSE 事件
       description: |
         仅匹配显式设置 task=responses 的 openai 部署。每次请求携带所需文本，网关固定向上游发送 store=false。
         省略部署能力时只支持普通文本和文本流。text.format.type 为 json_object 或 json_schema 时，部署须显式声明 jsonObject 或 jsonSchema。
-        流式结构化请求还须由同一部署声明 stream。格式参数无效返回 400 unsupported_request，能力不匹配返回 400 capability_unavailable。
+        函数定义和结果回传需要显式声明 tools，每轮至多一个函数调用。应用在 completed 终态后校验参数和权限，自行决定是否执行。
+        上述扩展请求使用流式返回时还须由同一部署声明 stream。格式、函数或配对无效返回 400 unsupported_request，能力不匹配返回 400 capability_unavailable。
         回答仍位于 output_text 字符串内。应在终态排除拒答、截断和中断后再解析、校验完整 JSON。完整终态同样受上游单事件大小上限约束。
-        不支持对话引用、工具、文件、图片或后台任务。返回的本次响应 ID 不可用于后续检索或续写。
+        不支持对话引用、托管工具、文件、图片或后台任务。返回的本次响应 ID 不可用于后续检索或续写。
       requestBody:
         required: true
         content:
@@ -254,13 +255,79 @@ components:
             description: {type: string}
             strict: {type: boolean}
             schema: {type: object, minProperties: 1, description: 原样传递的非空 Schema 对象，需核对实际模型的支持范围}
-    ResponseRequest:
+    ResponseFunctionName:
+      type: string
+      minLength: 1
+      maxLength: 64
+      not: {pattern: '[^A-Za-z0-9_-]'}
+    ResponseFunctionRef:
       type: object
       additionalProperties: false
-      required: [model, input]
+      required: [type, name]
       properties:
-        model: {$ref: '#/components/schemas/Alias'}
-        input:
+        type: {const: function}
+        name: {$ref: '#/components/schemas/ResponseFunctionName'}
+    ResponseFunction:
+      type: object
+      additionalProperties: false
+      required: [type, name, parameters]
+      description: 扁平定义，单个对象紧凑序列化后最多 65536 个 UTF-8 字节。网关不解析外部引用或校验参数是否符合此 Schema
+      x-max-serialized-utf8-bytes: 65536
+      properties:
+        type: {const: function}
+        name: {$ref: '#/components/schemas/ResponseFunctionName'}
+        parameters: {type: object, description: 可为空对象，实际模型可有更严限制}
+        description: {type: string}
+        strict: {type: boolean}
+    ResponseToolChoice:
+      oneOf:
+        - {type: string, enum: [auto, none, required]}
+        - {$ref: '#/components/schemas/ResponseFunctionRef'}
+      description: 指定名称须在当前请求的 tools 内。required 或指定名称时，完整响应必须含函数调用或明确的非空白拒答
+    ResponseFunctionId:
+      type: string
+      pattern: '^fc_[0-9a-f]{32}_(0|[1-9][0-9]{0,9})$'
+      description: 本地函数项 ID。最后一段为 0 至 4294967295 的输出索引
+    ResponseCallId:
+      type: string
+      pattern: '^call_[0-9a-f]{32}_(0|[1-9][0-9]{0,9})$'
+      description: 关联调用与结果的本地标识。最后一段为 0 至 4294967295 的输出索引。同一调用的 id 与 call_id 在首个下划线后完全相同
+    ResponseArguments:
+      type: string
+      minLength: 2
+      maxLength: 65536
+      contentMediaType: application/json
+      contentSchema: {type: object}
+      x-max-utf8-bytes: 65536
+      description: 字符串内须为 JSON 对象，解码后最多 65536 个 UTF-8 字节，内部 JSON 结构计数最多 16384
+    ResponseHistoricalCall:
+      type: object
+      additionalProperties: false
+      required: [type, name, call_id, arguments]
+      description: 仅允许本次已声明的函数，须紧跟一个同 call_id 的结果。网关每次回源都为这对条目换用新标识，移除 id 与 status
+      properties:
+        type: {const: function_call}
+        name: {$ref: '#/components/schemas/ResponseFunctionName'}
+        call_id: {$ref: '#/components/schemas/ResponseCallId'}
+        arguments: {$ref: '#/components/schemas/ResponseArguments'}
+        id: {$ref: '#/components/schemas/ResponseFunctionId'}
+        status: {const: completed}
+    ResponseFunctionResult:
+      type: object
+      additionalProperties: false
+      required: [type, call_id, output]
+      properties:
+        type: {const: function_call_output}
+        call_id: {$ref: '#/components/schemas/ResponseCallId'}
+        output: {type: string, maxLength: 131072, x-max-utf8-bytes: 131072, description: 可为空字符串，解码后最多 131072 个 UTF-8 字节}
+    ResponseInputMessage:
+      type: object
+      additionalProperties: false
+      required: [role, content]
+      properties:
+        type: {const: message}
+        role: {type: string, enum: [system, developer, user, assistant]}
+        content:
           oneOf:
             - {type: string, minLength: 1}
             - type: array
@@ -268,22 +335,64 @@ components:
               items:
                 type: object
                 additionalProperties: false
-                required: [role, content]
+                required: [type, text]
                 properties:
-                  type: {const: message}
-                  role: {type: string, enum: [system, developer, user, assistant]}
-                  content:
-                    oneOf:
-                      - {type: string, minLength: 1}
-                      - type: array
-                        minItems: 1
-                        items:
-                          type: object
-                          additionalProperties: false
-                          required: [type, text]
-                          properties:
-                            type: {const: input_text}
-                            text: {type: string, minLength: 1}
+                  type: {const: input_text}
+                  text: {type: string, minLength: 1}
+    ResponseRequest:
+      type: object
+      additionalProperties: false
+      required: [model, input]
+      description: |
+        不保存会话。客户端须重新发送所需消息、函数定义及结果。定义、参数和结果均计入 2 MiB 请求上限，结构计数最多 65536。
+        字节数、成对相邻、索引数值上限、标识关联、名称匹配与参数字符串内的 JSON 由网关另行校验。
+      dependentRequired:
+        tool_choice: [tools]
+        parallel_tool_calls: [tools]
+      if:
+        properties:
+          input:
+            type: array
+            contains:
+              required: [type]
+              properties: {type: {enum: [function_call, function_call_output]}}
+      then:
+        required: [tools]
+        properties:
+          input:
+            type: array
+            minItems: 2
+            allOf:
+              - contains: {required: [type], properties: {type: {const: function_call}}}
+                minContains: 1
+                maxContains: 16
+              - contains: {required: [type], properties: {type: {const: function_call_output}}}
+                minContains: 1
+                maxContains: 16
+      properties:
+        model: {$ref: '#/components/schemas/Alias'}
+        input:
+          oneOf:
+            - {type: string, minLength: 1}
+            - type: array
+              minItems: 1
+              description: 历史调用最多 16 对。每个 function_call 必须紧跟一个匹配的 function_call_output，不同对之间的 call_id 必须唯一
+              items:
+                oneOf:
+                  - {$ref: '#/components/schemas/ResponseInputMessage'}
+                  - {$ref: '#/components/schemas/ResponseHistoricalCall'}
+                  - {$ref: '#/components/schemas/ResponseFunctionResult'}
+        tools:
+          type: array
+          minItems: 1
+          maxItems: 16
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/ResponseFunction'}
+          description: 名称须唯一，必须由同一部署显式支持 tools 和本次请求的其他能力。即使 tool_choice 为 none 也须满足此条件
+        tool_choice:
+          $ref: '#/components/schemas/ResponseToolChoice'
+          description: 仅允许与 tools 一同提供，有定义且省略此字段时按 auto 处理
+        parallel_tool_calls: {const: false, description: 仅允许与 tools 一同提供，有定义时固定向上游发送 false}
         instructions: {type: string}
         text:
           type: object
@@ -305,6 +414,23 @@ components:
           properties: {type: {const: output_text}, text: {type: string}}
         - required: [refusal]
           properties: {type: {const: refusal}, refusal: {type: string}}
+    ResponseFunctionItem:
+      type: object
+      additionalProperties: false
+      required: [type, id, call_id, name, status, arguments]
+      description: 每次回答最多一个函数项。只能在本次响应已完成且此项已完成后校验、授权和执行，截断时不可执行
+      properties:
+        type: {const: function_call}
+        id: {$ref: '#/components/schemas/ResponseFunctionId'}
+        call_id: {$ref: '#/components/schemas/ResponseCallId'}
+        name: {$ref: '#/components/schemas/ResponseFunctionName'}
+        status: {enum: [in_progress, completed, incomplete]}
+        arguments: {type: string, maxLength: 65536, x-max-utf8-bytes: 65536}
+      allOf:
+        - if: {properties: {status: {const: in_progress}}}
+          then: {properties: {arguments: {const: ''}}}
+        - if: {properties: {status: {const: completed}}}
+          then: {properties: {arguments: {$ref: '#/components/schemas/ResponseArguments'}}}
     ResponseItem:
       type: object
       required: [id, type]
@@ -321,9 +447,24 @@ components:
           properties:
             type: {const: reasoning}
             summary: {type: array, maxItems: 0, description: 空占位，保留输出项序号}
+        - {$ref: '#/components/schemas/ResponseFunctionItem'}
     ResponseObject:
       type: object
-      required: [id, object, created_at, status, model, output, usage, store, background]
+      required: [id, object, created_at, status, model, output, usage, store, background, tools, tool_choice, parallel_tool_calls]
+      allOf:
+        - if: {properties: {tools: {maxItems: 0}}}
+          then: {properties: {tool_choice: {const: none}}}
+        - if:
+            anyOf:
+              - {properties: {tool_choice: {const: none}}}
+              - {properties: {status: {const: in_progress}}}
+          then:
+            properties:
+              output: {items: {not: {properties: {type: {const: function_call}}}}}
+        - if: {properties: {status: {const: completed}}}
+          then: {properties: {output: {items: {properties: {status: {const: completed}}}}}}
+        - if: {properties: {status: {const: incomplete}}}
+          then: {properties: {output: {items: {properties: {status: {const: incomplete}}}}}}
       properties:
         id: {type: string, description: 网关生成的本次响应 ID}
         object: {const: response}
@@ -335,7 +476,20 @@ components:
           properties: {reason: {enum: [max_output_tokens, content_filter]}}
         store: {const: false}
         background: {const: false}
-        output: {type: array, items: {$ref: '#/components/schemas/ResponseItem'}}
+        tools:
+          type: array
+          maxItems: 16
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/ResponseFunctionRef'}
+          description: 仅返回类型和名称，顺序同请求。没有声明时为空数组
+        tool_choice: {$ref: '#/components/schemas/ResponseToolChoice'}
+        parallel_tool_calls: {const: false}
+        output:
+          type: array
+          items: {$ref: '#/components/schemas/ResponseItem'}
+          contains: {properties: {type: {const: function_call}}}
+          minContains: 0
+          maxContains: 1
         usage:
           type: [object, 'null']
           required: [input_tokens, output_tokens, total_tokens]
@@ -346,30 +500,66 @@ components:
     ResponseEvent:
       type: object
       required: [type, sequence_number]
+      description: |
+        函数项按 output_item.added、function_call_arguments.delta、function_call_arguments.done、output_item.done 的顺序返回。
+        按 output_index 与 item_id 拼接 delta，完整快照不重复拼接。仅 response.completed 表示完整成功，response.incomplete 中的函数不可执行。
+        每个上游事件最多 256 KiB、16384 个结构计数。单个调用的参数增量合计最多 65536 个 UTF-8 字节。
+      unevaluatedProperties: false
       properties:
         sequence_number: {type: integer, minimum: 0}
-        output_index: {type: integer, minimum: 0}
-        content_index: {type: integer, minimum: 0}
+        output_index: {type: integer, minimum: 0, maximum: 4294967295}
+        content_index: {type: integer, minimum: 0, maximum: 4294967295}
         item_id: {type: string}
       oneOf:
         - required: [response]
           properties:
             type: {enum: [response.created, response.in_progress, response.completed, response.incomplete]}
             response: {$ref: '#/components/schemas/ResponseObject'}
+          allOf:
+            - if: {properties: {type: {enum: [response.created, response.in_progress]}}}
+              then: {properties: {response: {properties: {status: {const: in_progress}}}}}
+            - if: {properties: {type: {const: response.completed}}}
+              then: {properties: {response: {properties: {status: {const: completed}}}}}
+            - if: {properties: {type: {const: response.incomplete}}}
+              then: {properties: {response: {properties: {status: {const: incomplete}}}}}
         - required: [output_index, item]
           properties:
             type: {enum: [response.output_item.added, response.output_item.done]}
             item: {$ref: '#/components/schemas/ResponseItem'}
+          if: {properties: {type: {const: response.output_item.added}}}
+          then: {properties: {item: {properties: {status: {const: in_progress}}}}}
+          else: {properties: {item: {properties: {status: {const: completed}}}}}
+        - required: [output_index, item_id, delta]
+          not: {required: [content_index]}
+          properties:
+            type: {const: response.function_call_arguments.delta}
+            item_id: {$ref: '#/components/schemas/ResponseFunctionId'}
+            delta: {type: string, maxLength: 65536, x-max-utf8-bytes: 65536}
+        - required: [output_index, item_id, name, arguments]
+          not: {required: [content_index]}
+          properties:
+            type: {const: response.function_call_arguments.done}
+            item_id: {$ref: '#/components/schemas/ResponseFunctionId'}
+            name: {$ref: '#/components/schemas/ResponseFunctionName'}
+            arguments: {$ref: '#/components/schemas/ResponseArguments'}
         - required: [output_index, content_index, item_id, part]
           properties:
             type: {enum: [response.content_part.added, response.content_part.done]}
             part: {$ref: '#/components/schemas/ResponsePart'}
+        - required: [output_index, content_index, item_id, delta, logprobs]
+          properties:
+            type: {const: response.output_text.delta}
+            delta: {type: string}
+            logprobs: {type: array, maxItems: 0}
         - required: [output_index, content_index, item_id, delta]
           properties:
-            type: {enum: [response.output_text.delta, response.refusal.delta]}
+            type: {const: response.refusal.delta}
             delta: {type: string}
-        - required: [output_index, content_index, item_id, text]
-          properties: {type: {const: response.output_text.done}, text: {type: string}}
+        - required: [output_index, content_index, item_id, text, logprobs]
+          properties:
+            type: {const: response.output_text.done}
+            text: {type: string}
+            logprobs: {type: array, maxItems: 0}
         - required: [output_index, content_index, item_id, refusal]
           properties: {type: {const: response.refusal.done}, refusal: {type: string}}
     Usage:

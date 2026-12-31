@@ -2,8 +2,9 @@
 
 > **对应代码**
 > - `web/src/components/ai/presets.ts` — 控制台预设、区域初值与服务生成
-> - `src/ai/adapters.rs`、`src/ai/responses.rs` — 聊天、向量和无状态文本请求转换
+> - `src/ai/adapters.rs`、`src/ai/responses.rs` — 聊天、向量和无状态 Responses 请求转换
 > - `scripts/provider_matrix.py`、`tests/test_provider_matrix.py` — 预设路径、适配器和计量回环验证
+> - `tests/test_responses_format.py`、`tests/test_responses_tools.py` — 另行验证格式、函数与结果回传
 >
 > **维护提示** — 新增预设、改动基础路径、任务或能力时更新表格，运行回环和预设一致性测试。模型升级、区域或套餐变化后重新记录账号联调
 > **最后验证** — 2027-01-01，核对预设和供应商公开资料。macOS ARM64 隔离回环通过 41 个用例，真实模型账号均未测
@@ -60,11 +61,13 @@ GATEPINE_TEST_BINARY=target/release/gatepine python3 -B -m unittest discover -s 
 | 验收范围 | 请求与判定 |
 |---|---|
 | 全部 16 个预设的聊天路径 | 逐一测试 JSON 与带用量的 SSE。核对认证头、方法路径、上游模型、客户端别名、分片内容、终态和统计。相同适配器使用同一种协议替身 |
-| 三个基础适配器的工具回合 | 在 `openai`、`anthropic`、`gemini` 预设各发一次工具声明，接收函数调用后回送合成结果，核对调用标识与参数。Gemini 额外核对思考签名。全程无外部工具执行 |
-| 三个基础适配器的结构化输出 | 逐一核对同一 JSON Schema 的上游字段及返回对象。OpenAI 和 Anthropic 使用严格模式，Gemini 使用非严格模式。不推断其他模型的约束支持度 |
+| 三个基础适配器的 Chat 工具回合 | 在 `openai`、`anthropic`、`gemini` 预设各发一次工具声明，接收函数调用后回送合成结果，核对调用标识与参数。Gemini 额外核对思考签名。全程无外部工具执行 |
+| 三个基础适配器的 Chat 结构化输出 | 逐一核对同一 JSON Schema 的上游字段及返回对象。OpenAI 和 Anthropic 使用严格模式，Gemini 使用非严格模式。不推断其他模型的约束支持度 |
 | OpenAI 的单独任务部署 | [向量](https://developers.openai.com/api/reference/resources/embeddings/methods/create/)检查维度、别名和用量。[Responses](https://developers.openai.com/api/reference/resources/responses/methods/create)检查无状态文本、禁用存储、JSON 及 SSE 的完成事件和用量 |
 
 完整运行共 41 个用例、44 次业务请求。每个工具回合用两次请求。模拟上游合计上报 260 个输入 Token 和 86 个输出 Token，结果记录在 `fixtureUsage`，不能据此推算模型真实成本。
+
+Responses 的 `text.format` 和函数回合使用[独立回环用例](./04-ai-capabilities.md)，不计入上述 41 项。分别检查结构化文本、函数选择、参数分片、跨请求标识重写、结果回传与终态用量。Chat 预设通过不能推断同一模型也支持 Responses。
 
 标准输出为单个 JSON 摘要，`scope=loopback`、`liveRequests=0`。逐项列出预设、任务、功能和通过状态，并核对每个部署的完成数、上报用量及活动数。每次运行保存 UTC 时间和二进制摘要，便于区分构建。报告不包含凭据、宿主机路径、请求正文、响应正文或原始日志。失败时返回非零，按 `phase`、失败项和 `error` 定位。用相同构建重跑该预设，配合[业务 API 约定](../10-developer-api/03-ai-api.md)核对。未得到完整通过结果前保留未测或失败状态。
 
@@ -80,6 +83,8 @@ GATEPINE_TEST_BINARY=target/release/gatepine python3 -B -m unittest discover -s 
 | Anthropic | 待选择 | chat | 未测 | 未测 | 未测 | 未测 | 未测 | — |
 | Google Gemini | 待选择 | chat | 未测 | 未测 | 未测 | 未测 | 未测 | — |
 | OpenAI | 待选择 | embeddings | 未测 | 不适用 | 不适用 | 不适用 | 未测 | — |
-| OpenAI | 待选择 | responses | 未测 | 未测 | 本次范围外 | 本次范围外 | 未测 | — |
+| OpenAI | 待选择 | responses | 未测 | 未测 | 未测 | 未测 | 未测 | — |
+
+为兼容端点启用 Responses 的 `tools` 前，用一个无副作用的函数定义和合成结果验证两轮独立请求。第一轮分别检查 JSON 和 SSE 的函数名、参数和终态，第二轮带回原始定义、文本和成对结果，设置 `tool_choice=none`。再单独验证与 `text.format`、`stream` 的组合。若模型[要求回传推理项](https://developers.openai.com/api/docs/guides/function-calling)或依赖服务端会话，当前无状态接口无法提供该上下文，不应给该部署启用函数往返。
 
 实际联调应事先确认账号、地域、允许调用的模型与费用上限。给单一部署设置独立别名，关闭故障转移，按任务逐项验证，区分供应商未上报、已上报零值和网关未解析。只记录公开模型标识、区域、日期、网关版本、参数范围、状态和脱敏错误类别。不要把工作空间 ID、部署私有地址、原始请求、响应或真实密钥写入仓库。替换模型、预设路径或认证方式后，原记录保留日期并重新核验。

@@ -1162,7 +1162,8 @@ components:
           items: {type: string, enum: [tools, vision, jsonObject, jsonSchema, stream, streamUsage]}
           description: |
             省略或 null 时，Chat 由协议适配器判断，Responses 仅接受普通文本和文本流。空数组关闭全部可选能力。
-            Responses 的 JSON 对象和 JSON Schema 分别要求显式声明 jsonObject 和 jsonSchema。流式结构化请求还需同一部署声明 stream。
+            Responses 的 JSON 对象和 JSON Schema 分别要求显式声明 jsonObject 和 jsonSchema。函数定义及结果回传须显式启用 tools。
+            每轮至多一个函数调用，由应用执行。以上请求使用流式返回时还需同一部署声明 stream。
             显式数组中同一部署须满足单次请求的全部能力要求。声明不会验证供应商是否支持该组合。
           if: {type: array, contains: {const: streamUsage}}
           then: {contains: {const: stream}}
@@ -1195,7 +1196,7 @@ components:
         - if: {required: [task], properties: {task: {const: embeddings}}}
           then: {properties: {capabilities: {maxItems: 0}}}
         - if: {required: [task], properties: {task: {const: responses}}}
-          then: {properties: {capabilities: {maxItems: 3, items: {enum: [stream, jsonObject, jsonSchema]}}}}
+          then: {properties: {capabilities: {maxItems: 4, items: {enum: [tools, stream, jsonObject, jsonSchema]}}}}
         - if: {properties: {provider: {const: anthropic}}}
           then: {properties: {capabilities: {items: {not: {const: jsonObject}}}}}
     Listener:

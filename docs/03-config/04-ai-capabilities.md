@@ -3,9 +3,9 @@
 > **对应代码**
 > - `src/ai.rs` — 路由、任务、候选与重试顺序
 > - `src/ai/validation.rs`、`src/ai/capabilities.rs` — 部署能力声明与组合匹配
-> - `src/ai/responses.rs` — 无状态请求和输出格式校验
+> - `src/ai/responses.rs`、`src/ai/responses/tools.rs`、`src/ai/responses/history.rs` — 无状态请求、格式、函数定义和结果配对
 > - `src/ai/stats.rs` — 冷却、配额、终态用量和调度记录
-> - `tests/test_responses_format.py` — 结构化请求、能力组合、用量与长流换版
+> - `tests/test_responses_format.py`、`tests/test_responses_tools.py` — 结构化请求、函数往返、能力组合、用量与长流换版
 >
 > **维护提示** — 改动模型协议、请求字段、调度次序、配额窗口或错误码时同步校验与回环用例
 > **最后验证** — 2027-01-01，按代码和 OpenAPI 静态核对，真实模型与地区差异需按部署验证
@@ -25,7 +25,7 @@
 
 | 名称 | 请求特征 |
 |---|---|
-| `tools` | Chat 中的工具或函数定义、选择参数、调用记录，以及工具或函数结果消息 |
+| `tools` | Chat 中的工具或函数定义、选择参数、调用记录，以及工具或函数结果消息。Responses 中的函数定义，包括带历史结果或 `tool_choice=none` 的请求 |
 | `vision` | Chat 消息的图像内容块，例如 `type=image_url` |
 | `jsonObject` | Chat 的 `response_format.type=json_object` 或 Responses 的 `text.format.type=json_object` |
 | `jsonSchema` | Chat 的 `response_format.type=json_schema` 或 Responses 的 `text.format.type=json_schema` |
@@ -38,19 +38,23 @@
 |---|---|
 | `chat` 或省略任务，OpenAI 兼容、Gemini | 六项均可。省略任务的 OpenAI 兼容部署仍可接受非流式向量任务 |
 | `chat` 或省略任务，Anthropic | 除 `jsonObject` 外均可。需要指定结构时使用 `jsonSchema` |
-| `responses` | 仅 OpenAI 兼容协议，允许 `stream`、`jsonObject`、`jsonSchema`。用量来自终态，不能声明 `streamUsage` |
+| `responses` | 仅 OpenAI 兼容协议，允许 `tools`、`stream`、`jsonObject`、`jsonSchema`。用量来自终态，不能声明 `streamUsage` 或 `vision` |
 | `embeddings` | 仅 OpenAI 兼容协议，可省略或填 `[]` |
 
 对于 [Responses](../10-developer-api/03-ai-api.md)，下表按**单个部署**判断。启用 `jsonSchema` 不会自动启用 `jsonObject`。
 
-| `capabilities` | 普通文本 | 普通文本流 | JSON 对象 | JSON Schema | 流式 JSON Schema |
-|---|---|---|---|---|---|
-| 省略、`null` 或 `["stream"]` | 是 | 是 | 否 | 否 | 否 |
-| `[]` | 是 | 否 | 否 | 否 | 否 |
-| `["jsonObject","jsonSchema"]` | 是 | 否 | 是 | 是 | 否 |
-| `["stream","jsonSchema"]` | 是 | 是 | 否 | 是 | 是 |
+| `capabilities` | 普通文本 | 普通文本流 | JSON 对象 | JSON Schema | 函数 | 函数 + 流式 JSON Schema |
+|---|---|---|---|---|---|---|
+| 省略、`null` 或 `["stream"]` | 是 | 是 | 否 | 否 | 否 | 否 |
+| `[]` | 是 | 否 | 否 | 否 | 否 | 否 |
+| `["jsonObject","jsonSchema"]` | 是 | 否 | 是 | 是 | 否 | 否 |
+| `["stream","jsonSchema"]` | 是 | 是 | 否 | 是 | 否 | 否 |
+| `["tools"]` | 是 | 否 | 否 | 否 | 是 | 否 |
+| `["tools","stream","jsonSchema"]` | 是 | 是 | 否 | 是 | 是 | 是 |
 
-流式 JSON 对象同理，需在同一部署启用 `jsonObject` 和 `stream`。例如只有上表后两行的部署时，JSON 对象非流式请求可用，流式请求返回 `400 capability_unavailable`。网关不会把流式要求删掉后再尝试。发布前可在[别名调度](../11-hosts/07-ai-dashboard.md)选择任务和能力组合，核对符合要求的部署。
+表中未写“流”的列按非流式请求判断。流式 JSON 对象需在同一部署启用 `jsonObject` 和 `stream`。若所有候选恰好如上表，非流式 JSON 对象请求可用，流式 JSON 对象请求返回 `400 capability_unavailable`。网关不会删掉流式要求再尝试。发布前可在[别名调度](../11-hosts/07-ai-dashboard.md)选择任务和能力组合，核对符合要求的部署。
+
+Responses 每次最多输出一个函数调用。历史结果仅在本次重传对应函数定义时有效。即使设置 `tool_choice=none`，仍需匹配 `tools`。函数、格式与历史先在本地校验，再筛选候选。无效声明、错误配对或并行调用要求返回 `400 unsupported_request`，不占用部署额度。能力声明本身不会让网关执行函数。
 
 先校验调用方模型授权、路由、服务来源与任务。Responses 的格式参数先做本地校验，再按能力筛选。候选必须同时具备所有所需能力，然后才按优先级和权重抽取。未匹配能力的部署不读取供应商凭据、不计入限额或实际尝试次数。已选部署仍须能完成协议转换。例如 Anthropic 和 Gemini 的图片格式及 JSON Schema 细节受适配器限制。转换失败且无其他兼容部署时可能返回 `400 unsupported_request`。
 
@@ -97,6 +101,7 @@ Rust 单元用例覆盖能力组合、并发额度、跨窗、丢弃与有界历
 cargo test --locked ai::
 GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" python3 -m unittest discover -s tests -p 'test_ai*.py'
 GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" python3 -B tests/test_responses_format.py -v
+GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" python3 -B tests/test_responses_tools.py -v
 ```
 
-最后一条命令单独检查 Responses 的输出格式和流式响应。重点核对未声明能力的旧部署不会收到结构化请求、向下一候选切换后保留格式、发布新配置不打断旧流，以及取消后归还名额。用例不连接商业供应商。
+最后两条命令单独检查 Responses 的结构化回答和函数往返。重点核对未声明能力的旧部署不会收到扩展请求、向下一候选切换后保留格式、历史标识成对重写、分片与终态一致、发布新配置不打断旧流，以及取消后归还名额。用例不连接商业供应商。

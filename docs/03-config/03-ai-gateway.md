@@ -9,7 +9,7 @@
 > - `examples/ai-loopback.json`、`scripts/smoke.py` — 单路由、单部署回环示例和演示进程管理
 >
 > **维护提示** — 调整供应商适配、密钥约束、调度规则、资源上限或用量统计时同步核对
-> **最后验证** — 2027-01-01，macOS ARM64 既有回环示例和协议测试通过。Responses 结构化输出按代码和契约静态核对，未连接商业模型供应商
+> **最后验证** — 2027-01-01，macOS ARM64 既有回环示例和协议测试通过。Responses 的结构化输出与单函数往返按代码和契约静态核对，未连接商业模型供应商
 
 ## 一、选择接入方式
 
@@ -24,7 +24,7 @@
 | `GET /ai/v1/models` | 列出当前路由对该来源和调用方都开放的模型别名。网关在本地生成列表，上游可用性需另行验证 |
 | `POST /ai/v1/chat/completions` | 按 JSON 正文的 `model` 选择部署。普通请求返回 JSON，`stream: true` 使用 SSE |
 | `POST /ai/v1/embeddings` | 仅使用允许向量任务的 `openai` 部署，返回 JSON。需确认后端模型支持向量化 |
-| `POST /ai/v1/responses` | 仅使用明确设置 `task: "responses"` 的 `openai` 部署，无状态文本输入，按已声明的能力生成结构化文本，支持 JSON 和 SSE |
+| `POST /ai/v1/responses` | 仅使用明确设置 `task: "responses"` 的 `openai` 部署。支持无状态文本、按需启用的结构化回答与单函数调用，均可使用 JSON 和 SSE |
 
 如果 `pathPrefix` 为 `/`，客户端直接使用 `/v1/...`。客户端库自动补全接口名时，示例的基础地址填 `http://127.0.0.1:18081/ai/v1`。不要追加查询参数。POST 使用未压缩的 `application/json`。
 
@@ -132,13 +132,15 @@
 ```
 
 - `input` 可以是非空字符串，也可以是包含完整上下文的非空消息数组。每条消息使用 `system`、`developer`、`user` 或 `assistant` 角色，`content` 使用非空文本或由 `input_text` 组成的非空数组。可选参数包括 `instructions`、`temperature`、`top_p`、`max_output_tokens` 和 `stream`。
-- 请求只接受明确支持的字段。工具、文件、图片、`conversation` 和 `previous_response_id` 等参数会导致请求被拒绝。若提供 `store` 或 `background`，只能填 `false`。网关发往上游时强制设置 `store: false`，上游的数据保留政策仍需单独确认。
+- 请求只接受明确支持的字段。托管工具、文件、图片、`conversation` 和 `previous_response_id` 等参数会导致请求被拒绝。若提供 `store` 或 `background`，只能填 `false`。网关发往上游时强制设置 `store: false`，上游的数据保留政策仍需单独确认。
 - 响应中的模型名是别名，响应和消息标识由网关生成，不能用于读取历史记录或续接会话。请检查 `status` 是否为 `completed`，并区分输出文本与拒答。遇到 `incomplete` 时检查 `incomplete_details`。
 - 开启 `stream: true` 后按 SSE 事件类型读取。以 `response.completed` 或 `response.incomplete` 确认结束，无需等待对话接口的 `[DONE]`。未收到结束事件即断开时，应按中断处理，避免重复计费。
 
 需要模型按 JSON 格式回答时，在已验证支持的部署上显式启用 `jsonObject` 或 `jsonSchema`。例如要保留普通文本流，同时支持流式 JSON Schema，设置 `capabilities: ["stream","jsonSchema"]`。只给另一个部署启用 `stream` 无法满足组合请求。调用方通过 [`text.format` 指定格式](../10-developer-api/03-ai-api.md)，业务程序在收到完整回答后校验结果。
 
-旧版仅接受 Responses 的 `stream` 声明。回退到旧版前，先停发结构化请求，移除该任务的两项新增能力并重新发布。需要恢复默认文本和文本流时省略 `capabilities`。保留一份旧版可读取的配置备份。
+需要应用侧函数调用时，先用单一别名验证模型能在不携带供应商历史句柄和推理项的情况下接收结果。为该部署显式声明 `tools`。例如 `["stream","tools","jsonSchema"]` 允许同一请求携带函数、指定 JSON Schema 并使用流式返回。模型每次最多提出一个函数调用，应用检查终态、权限和参数后决定是否执行。第二次请求须重新带上函数定义、所需文本和成对的调用与结果。两次分别准入和计量。参见[函数请求和回传示例](../10-developer-api/03-ai-api.md)及[供应商验收清单](./05-providers.md)。
+
+回退前停止新请求使用旧程序不认识的能力，移除相应声明并重新发布。仅支持文本的早期版本只接受 `stream`，已支持结构化回答的版本可能仍需移除 `tools`。需要恢复默认文本和文本流时省略 `capabilities`。等旧流和报告排空后再更换程序，并保留旧版能读取的配置备份。
 
 ## 五、在独立进程验证示例
 

@@ -64,7 +64,8 @@ jobs:
           python3 -B scripts/credits-smoke.py --binary target/debug/gatepine --plugin-dir plugins/target/debug
           python3.12 -m venv "$RUNNER_TEMP/gatepine-fixtures"
           fixtures="$RUNNER_TEMP/gatepine-fixtures/bin/python"
-          "$fixtures" -m pip install --only-binary=:all: h2==4.3.0
+          "$fixtures" -m pip install --only-binary=:all: h2==4.3.0 PyYAML==6.0.3 jsonschema==4.25.1
+          "$fixtures" -B scripts/check-responses.py --binary target/debug/gatepine
           GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" "$fixtures" -B -m unittest discover -s tests
           python3 -B -m unittest discover -s scripts/clients
           python3 -B -m unittest discover -s deploy/plugins

@@ -224,7 +224,7 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 
 `aiTargets[].capabilities` 省略或为 `null` 时使用任务默认值，空数组关闭全部可选能力。可列出 `tools`、`vision`、`jsonObject`、`jsonSchema`、`stream`、`streamUsage`，区分大小写，不允许重复。Chat 默认按协议适配器能力尝试，`streamUsage` 须同时启用 `stream`。Anthropic 不接受 `jsonObject`。向量任务不接受非空声明。
 
-`task=responses` 默认支持普通文本和文本流。显式声明只允许 `stream`、`jsonObject`、`jsonSchema`。业务请求使用 `text.format` 选择 JSON 对象或 JSON Schema 时，部署必须显式包含对应能力。流式请求还须在同一部署声明 `stream`。例如 `["jsonSchema"]` 仅允许非流式普通文本和 JSON Schema。校验不通过的配置不能发布，预览不会查询供应商的模型权限。详见[模型能力筛选](../03-config/04-ai-capabilities.md)。
+`task=responses` 默认支持普通文本和文本流。显式声明只允许 `tools`、`stream`、`jsonObject`、`jsonSchema`。业务请求使用 `text.format` 选择 JSON 对象或 JSON Schema 时，部署必须显式包含对应能力。携带函数定义的请求必须显式匹配 `tools`，包括带历史结果且 `tool_choice=none` 的请求。每轮至多一次调用，函数由应用执行。显式声明后，流式请求还须在同一部署声明 `stream`。例如 `["tools","stream","jsonSchema"]` 允许函数与流式 JSON Schema 组合。校验不通过的配置不能发布，预览不会查询供应商的模型权限。详见[模型能力筛选](../03-config/04-ai-capabilities.md)。
 
 `aiTargets[].tpm` 范围为 0 至 1,000,000,000，默认 0，独立于 `rpm`。两者共用从首个准入请求起算的 60 秒窗口。设置为 0 会关闭对应限制，仍累计窗口数据。成功响应结束并取得完整用量后，网关将输入与输出 Token 之和记入准入窗口。达到或超过上限后，该部署暂停接收新请求。在途请求可继续，跨窗口返回的用量只计入累计值。并发、缺失用量和长流都会影响实际消耗，不能据此保证硬性计费上限。
 
