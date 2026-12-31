@@ -12,14 +12,16 @@
 > - `src/proxy/client.rs`、`src/proxy/http1.rs` — 回源池注册表和空闲连接余量
 > - `src/pool.rs`、`src/pool/dns.rs` — 节点维护、探活、地址切换及在途计数
 > - `src/plugins.rs`、`src/plugins/reports.rs` — 本机插件绑定、授权和完成事件
+> - `src/admin/audit_page.rs`、`src/history/audit.rs` — 审计检索、游标和跨库分页
 > - `src/runtime.rs`、`src/history.rs`、`src/history/operations.rs` — 预览、发布、版本、操作记录与审计
 > - `src/tls.rs`、`src/tls/renewal.rs`、`src/metrics.rs`、`src/metrics/dashboard.rs`、`src/metrics/targets.rs` — 证书、续期回执和统计
+> - `src/metrics/export.rs`、`src/metrics/live.rs`、`src/stream.rs`、`src/proxy.rs`、`src/web/grpc.rs` — 监控导出、会话与 RPC 终态
 > - `src/llm.rs`、`src/llm/usage.rs` — 推理服务的响应与用量统计
 > - `src/ai.rs`、`src/ai/validation.rs`、`src/ai/capabilities.rs`、`src/ai/stats.rs`、`src/ai/stats/decisions.rs` — AI 部署校验、选择与计数
 > - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
 >
 > **维护提示** — 调整路径、权限、字段、默认值或错误处理时，连同同目录的 OpenAPI 定义和控制台调用方一起核对
-> **最后验证** — 2027-01-01，macOS arm64 通过 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误和指标。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
+> **最后验证** — 2027-01-01，macOS arm64 通过 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误、四层会话、WebSocket、gRPC 及 Prometheus 文本与 JSON 指标。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
 
 ## 一、确认管理入口
 
@@ -89,7 +91,7 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 |---|---|---|
 | `metrics:read` | `viewer` | `GET /metrics`、`GET /metrics/prometheus` |
 | `config:read` | `viewer` | `GET /config`、`GET /revisions`、`GET /revisions/{revision}`、`POST /preview`、`POST /simulate`、`POST /simulate/compare`、`GET /certificates` |
-| `audit:read` | `viewer` | `GET /audit` |
+| `audit:read` | `viewer` | `GET /audit`、`GET /audit/page` |
 | `config:write` | `operator` | `POST /publish`、`POST /rollback`、`GET /operations/{operationId}`。可单独授予。发布和回滚成功时返回完整配置，操作查询仅返回状态与版本信息 |
 | `certificates:write` | `admin` | `POST /certificates/import`。启用证书仍须发布配置 |
 
@@ -282,10 +284,22 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 | `GET /metrics` | 返回进程计数、最近 60 个分钟桶、路由统计、最多 100 条近期日志和上游状态。`revision` 是读取资源信息时的配置版本，累计数据可跨版本。`rssBytes` 是进程常驻内存，读取失败或不支持的平台返回 0 |
 | `GET /metrics/prometheus` | 使用管理凭据拉取 Prometheus 0.0.4 文本，可为采集器签发仅含 `metrics:read` 的 `viewer` 访问密钥 |
 | `GET /audit` | 合并配置事件和最近 200 条身份事件，按时间倒序返回最多 300 条。`user.role`、`user.disable`、`user.enable` 分别记录角色变更、停用和启用。变更原因会进入审计，避免填写密钥 |
+| `GET /audit/page` | 按筛选条件跨两库查询，返回本页和翻页位置，适用于超过 300 条的检索 |
 
 启用 `GATEPINE_RENEWAL_DIR` 后，证书条目另带 `renewal`。任务状态 `checking`、`not_due`、`unchanged`、`deployed`、`failed` 依次表示检查中、未到续期时间、无需变更、已发布、失败。报告缺失或无效时仅返回 `{"status":"unavailable"}`，不会因此判定证书失效。未配置目录时省略 `renewal`。
 
 有效报告的 `version=1`、`id`、`attemptedAt` 和 `warning` 均会返回。`not_due`、`unchanged`、`deployed` 必须带检查版本 `revision` 与 `lastSuccessAt`，检查版本可能早于当前配置版本。最近成功检查时间可以来自元数据检查，核对实际握手应单独看 `lastVerifiedAt`。`unchanged` 和 `deployed` 必须有这个字段且与 `lastSuccessAt` 相同。循环模式可有 `nextCheckAt`。时间均为 UTC 秒精度，未取得的可选字段省略。失败时用 `errorCode` 定位阶段，具体取值见[接口定义](./openapi.yaml)。
+
+需要重复核对一段历史时用 `GET /admin/v1/audit/page?category=config&limit=20`。首次响应的 `items` 包含事件、`source` 与 `id`，例如 `config:12`。按 UTC 毫秒降序，同毫秒先列配置库、再列身份库，库内按序号降序。每个来源以首次读取时的序号范围为准，两库不共享事务。新写入的事件即使时间较早也不混入已有翻页结果。
+
+| 参数 | 约束 |
+|---|---|
+| `source`、`category` | 来源为 `config` 或 `identity`。分类 `config` 仅发布，`certificate` 仅证书导入，`user` 为非密钥的身份事件，`key` 为密钥事件，`denied` 为身份库中动作以 `.denied` 结尾的事件 |
+| `actor`、`action`、`q` | 前两者精确匹配，分别最多 512、128 个 UTF-8 字节。`q` 在操作者、动作、详情中匹配字面子串，仅 ASCII 忽略大小写，最多 128 个字符。去掉首尾空白，禁止空串和控制字符。使用查询串编码，不填写任何凭据 |
+| `from`、`until` | RFC 3339 时间，带时区，最多三位秒小数。含起点、不含终点，同时提供时起点须更早 |
+| `limit`、`cursor` | 每页 1 至 100 条，默认 50。首次不带游标，重访使用响应的 `cursor`，下一页使用 `nextCursor`，末页为 `null` |
+
+条件取交集，未选参数省略，拒绝重复与未知参数。每页重新鉴权，继续检索时沿用原管理凭据、条件和每页条数。首屏起最多 10 分钟有效，实例最多保留 1024 个位置。值不合法返回 422，位置失效、筛选条件变化、历史裁剪或实例重启后原游标返回 409，此时从第一页重新查询。每次最多并行两次审计分页读取，繁忙时返回 503，客户端可稍后重试。界面与筛选示例见[审计检索](../11-hosts/10-audit.md)。
 
 ## 六、区分业务并发与请求统计
 
@@ -295,12 +309,13 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 - 单监听上限通过 `config.listeners[].maxConnections` 随配置发布，范围为 0 至 1,000,000。省略或填 0 时，TCP 类入口遵循实例总上限，UDP 每个监听默认最多 1024 个会话。两个上限同时生效，降低上限只限制新连接或新会话。
 - 达到上限后新 TCP 连接被关闭，新 UDP 会话的数据报被丢弃。统计可能记录状态 503，客户端未必收到 HTTP 响应。
 
-进程重启后内存计数重新开始。除 HTTP 请求外，四层会话结束及限流丢弃等事件也进入 `requests`。`errors` 统计记录状态码大于等于 400 的事件。
+进程重启后内存计数重新开始。除 HTTP 请求外，四层会话结束及限流丢弃等事件也进入 `requests`。`errors` 计入记录状态码大于等于 400 的事件和失败的原生 gRPC 调用。同一次调用即使符合两个条件也只加一。`statusCodes.success` 仍是 2xx 数量，可能包含 RPC 失败。
 
 | 字段 | 统计口径 |
 |---|---|
 | `rps` | 最近已结束且完整覆盖的 UTC 自然分钟内事件数除以 60。窗口不足时按启动以来事件数和实际运行秒数折算 |
-| `statusCodes`、`protocols` | 按 2xx、3xx、4xx、5xx 和其他状态码分组。事件方法为 `TCP`、`UDP`、`TLS` 时按该名称归类，其余归为 `HTTP`，含 HTTPS 终止后的 HTTP 请求 |
+| `statusCodes`、`protocols` | 按 2xx、3xx、4xx、5xx 和其他状态码分组。按来源协议区分 `TCP`、`UDP`、`TLS`、`HTTP`。HTTPS 终止后的请求和与四层协议同名的 HTTP 扩展方法均归为 `HTTP` |
+| `bytesIn`、`bytesOut` | 从业务入口看入站和出站。总量及 `series[]` 按传输进度递增。请求数、错误和耗时按结束分钟归属，同一长流可能在多个分钟内有流量、只在最后一分钟有请求数 |
 | `avgMs`、`p50Ms`、`p90Ms`、`p95Ms`、`p99Ms` | 从启动至今全部已记录事件的平均耗时和直方图估算分位值，单位毫秒。`series[].p95Ms` 仅对应该 UTC 分钟 |
 | `latencyBuckets` | `leMs` 为包含在内的区间上界，末桶为 `null`。`count` 是各区间独立计数。Prometheus 的耗时桶改用秒，按上界累计 |
 | `cpuPercent` | 相邻进程采样的 CPU 使用率，100 表示占满一个核心，多核时可超过 100。首次或无法采样时为 `null`，间隔不足 100 毫秒时复用上次结果 |
@@ -309,7 +324,7 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 
 `GET /metrics` 总是返回 `services` 和 `apis` 数组。两者均按累计事件数降序排列，每项带 `requests`、`errors`、`bytesIn`、`bytesOut` 和 `p95Ms`，分位值按合并后的耗时分布估算。聚合维度不保存请求路径或查询参数。
 
-`logs[].revision` 记录 HTTP 请求选路时的配置版本。响应跨越一次发布时，仍归入请求使用的原版本。四层记录及未进入选路的请求使用 0。`logs[].service` 给出实际选择的服务 ID，普通代理因服务来源规则被拒绝时记录拒绝它的服务，未选服务时为空字符串。读取旧版响应时兼容这两个字段缺省的情况。
+`logs[].revision` 记录请求或四层会话使用的配置版本。流量跨越发布时仍归入原版本。未知版本用 0 表示。`logs[].service` 给出实际选择的服务 ID，普通代理因服务来源规则被拒绝时记录拒绝它的服务，未选服务时为空字符串。读取旧版响应时兼容字段缺省或四层版本为 0。
 
 | 字段 | 分组与边界 |
 |---|---|
@@ -331,6 +346,8 @@ HTTP 记录可读取 `logs[].reason`。四层事件可以省略该字段。排�
 | `plugin_denied`、`plugin_unavailable` | 插件拒绝或授权参数无效、插件故障或容量已满。结合 `plugins` 计数判断原因 |
 | `static`、`redirect`、`ai` | 静态资源、重定向或 AI 路由处理。结合状态码判断是否成功 |
 | `internal`、`shutdown` | 内部处理失败、服务停机 |
+| `udp_queue_full`、`udp_session_limit`、`udp_receive_error` | UDP 入站队列或载荷预算已满、会话名额不足、接收失败 |
+| `udp_reply_budget`、`udp_reply_timeout` | UDP 回包等待时载荷预算不足或超时，详见 [UDP 会话](../04-modules/07-udp.md) |
 
 ### 2、区分服务容量与调用方额度
 
@@ -414,6 +431,49 @@ AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出�
 | `busy`、`unavailable` | 前者检查授权并发和报告名额，后者检查插件进程、套接字、超时与协议。两类均导致新授权返回 503 |
 | `reportPending`、`reportCapacity` | 已预留、排队中及投递中的报告数与上限 256。长流结束前可能持续占用预留名额 |
 | `reportAcknowledged`、`reportFailed`、`reportRetries` | 已确认、放弃投递的事件数及额外尝试次数。报告未能送达时核对插件侧持久记录，不能从计数推断所有报告均已完成结算 |
+
+### 7、读取 HTTP 延迟与会话时长
+
+监控客户端升级时先检查 `http` 是否存在。新接口始终返回 `http`、`sessions`、`grpc`，分钟行新增 `httpSamples` 和 `httpP95Ms`。连接旧实例时如需沿用顶层耗时，请将其标为全部事件，避免与纯 HTTP 指标拼成同一条曲线。当前接口的统计窗口均从本次进程启动开始，分钟序列保留最近 60 个 UTC 自然分钟。
+
+| 统计对象 | 字段与样本 |
+|---|---|
+| `http` | `samples` 为已结束 HTTP 请求数。`avgMs` 为这些请求的平均耗时，`p50Ms`、`p90Ms`、`p95Ms`、`p99Ms` 为估算分位值。`latencyBuckets` 结构同顶层，独立桶的计数总和为 `samples` |
+| `series[]` | `httpSamples` 为本分钟结束的 HTTP 请求数。`httpP95Ms` 只计算这些请求。`p95Ms` 继续覆盖全部事件 |
+| `sessions[]` | 按 `protocol` 查找 `TCP`、`TLS`、`UDP`、`WebSocket` 四行。`active` 为当前会话数，`completed` 为累计结束数，含异常结束。`avgMs`、`p95Ms` 仅使用各自已结束的会话 |
+
+没有样本时平均值与分位值均为 0。绘图时先检查样本数，空分钟留空。HTTP 耗时包含 SSE 和 gRPC 在内的完整请求生命周期。WebSocket 只将握手计入 HTTP，升级成功后的隧道独立计时。顶层 `active` 不单列隧道，连接槽位看 `connections.active`。四层连接限额与 UDP 局部丢弃不产生 HTTP 或会话时长样本。
+
+`routes`、`services` 和 `apis` 在事件结束时取得完整字节，WebSocket 隧道释放时另向原握手对象追加隧道字节。升级不会增加第二条日志或第二次请求。存在在途长流时，对象累计流量可落后于顶层。按协议的计量位置见[业务流量处理](../04-modules/01-data-plane.md)。
+
+### 8、判读原生 gRPC 完成结果
+
+`grpc.requests` 和 `grpc.errors` 分别统计已结束及失败的原生 gRPC 调用。它们已包含在所属 HTTP 请求与网关事件中。`grpc.statuses[]` 每行给出 `status` 和 `requests`，只列出现过的状态。无流量时返回空数组。按相同的字符串值关联 `logs[].grpcStatus`，非原生 gRPC 记录省略该字段。
+
+| `grpcStatus` | 解释 |
+|---|---|
+| `"0"` 至 `"16"` | 从仅含终态的响应头或尾部元数据取得的 [gRPC 状态码](https://grpc.io/docs/guides/status-codes/)。记录状态 `status=200` 且 `grpcStatus="0"` 才算成功 |
+| `missing` | 没有取得终态。结合 `status` 和 `reason` 判断是否发生本地拒绝、响应超时或流中断 |
+| `invalid` | 状态重复、位置异常、前导零、越界或非法字符。指标不返回原始异常值 |
+| `cancelled` | 响应结束前传输被取消。上游显式给出的业务取消仍记为字符串 `"1"` |
+
+例如上游返回 200 和 `grpc-status: 14` 时，`statusCodes.success`、`grpc.errors` 和 `errors` 各加一。网关本地服务满载返回 `UNAVAILABLE` 时，日志为 `503`、`service_busy`、`"14"`，错误仍只计一次。按状态码分布推算错误率会漏掉前一种失败，直接使用 `grpc.errors / grpc.requests`，分母为零时留空。`grpcStatus` 仅用于观测，原有请求日志和插件的 `status` 语义不变。
+
+### 9、迁移 Prometheus 采集
+
+`GET /metrics/prometheus` 与 JSON 使用相同管理权限。以下直方图遵循 [Prometheus 文本格式](https://prometheus.io/docs/instrumenting/exposition_formats/)，单位秒，`_bucket` 按 `le` 递增累加，`le="+Inf"` 与 `_count` 相同。不要把各桶相加。全量计数器在重启后重置。
+
+| 指标 | 用途 |
+|---|---|
+| `gatepine_request_duration_seconds` | 原有全部事件直方图，升级后继续保留 |
+| `gatepine_http_request_duration_seconds` | 独立 HTTP 请求耗时直方图 |
+| `gatepine_session_duration_seconds` | 按 `protocol` 区分已结束会话的耗时直方图 |
+| `gatepine_sessions_active` | 每种 `protocol` 当前活跃会话数 |
+| `gatepine_grpc_requests_total` | 按 `status` 分组的原生 gRPC 调用计数，导出全部 20 个固定状态。JSON 的 `grpc.statuses[]` 只列非零行。HTTP 状态需另行核对 |
+
+HTTP 和全部事件的最高有限桶为 120 秒。会话直方图另有 180、300、600、900、1800、3600、7200、21600、43200、86400、604800 秒上界。超过最大有限上界时，JSON 的溢出桶分位值取该组观测最大耗时，[Prometheus 分位数函数](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile)对最高无穷桶返回前一桶上界。数分钟的 SSE 响应可能集中落入 HTTP 溢出桶，应结合原始请求记录与溢出样本量判断。
+
+迁移步骤与隔离复核见[日常运维](../05-maintenance/01-operations.md)。访问日志的请求 ID、原始 URL、gRPC 消息和元数据均不作为导出标签。
 
 ## 七、处理错误与验证契约
 

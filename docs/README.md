@@ -31,6 +31,8 @@
 | 05 | [Docker 发现](./05-maintenance/06-discovery.md) | 主机侧筛选标签、离线预览与按组同步 |
 | 05 | [恢复预检](./05-maintenance/07-recovery.md) | 冷复制、完整性、外部依赖与新目录恢复 |
 | 05 | [固定到达率测试](./05-maintenance/08-fixed-rate.md) | 对比客户端调度、漏发和双方端到端延迟 |
+| 05 | [真实客户端验收](./05-maintenance/09-clients.md) | PostgreSQL、MySQL、Redis 与 SSH 的切换、断开、重连和超时 |
+| 05 | [按站迁移和回切演练](./05-maintenance/10-rehearsal.md) | 离线输入、人工确认、隔离发布、持有流与回退 |
 | 06 | [容器部署](./06-build/01-docker.md) | 构建镜像、容器网络与数据卷 |
 | 07 | [设计借鉴](./07-inspired/00-overview.md) | 外部资料、技术取舍与适用范围 |
 | 08 | [工程进度](./08-progress/00-overview.md) | 已完成验证与尚待核实的能力 |
@@ -50,6 +52,8 @@
 | 11 | [策略与插件](./11-hosts/06-policies.md) | 调用方预算、批量绑定与本机扩展 |
 | 11 | [模型运营](./11-hosts/07-ai-dashboard.md) | 能力筛选、请求轨迹、流状态和延迟 |
 | 11 | [续期状态](./11-hosts/08-renewal.md) | 核对最近检查、失联、发布结果与 TLS 验证 |
+| 11 | [比较并合并草案](./11-hosts/09-merge.md) | 基线、线上版本与本地修改的冲突处理和恢复副本 |
+| 11 | [审计检索](./11-hosts/10-audit.md) | 按账号、事件和时间检索，稳定分页与失效刷新 |
 
 ## 二、核对当前状态
 

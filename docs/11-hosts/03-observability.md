@@ -1,13 +1,14 @@
-# 连接池和请求排障
+# 连接池、长会话与请求排障
 
 > **对应代码**
 > - `web/src/Overview.vue`、`web/src/components/overview/PoolPressure.vue` — 上游节点和回源池
 > - `web/src/components/overview/AccessLog.vue`、`web/src/components/overview/RequestDiagnosis.vue` — 访问记录筛选与单次诊断
 > - `web/src/components/overview/FlowLimits.vue`、`web/src/components/overview/PluginSummary.vue` — 调用方限制与插件状态
+> - `web/src/components/overview/Insights.vue`、`web/src/components/overview/SessionStats.vue`、`web/src/components/overview/GrpcCalls.vue` — HTTP 延迟、长会话与原生 gRPC 状态
 > - `src/proxy/client.rs`、`src/metrics.rs`、`src/web.rs` — 池键统计、日志字段和完成原因
 >
 > **维护提示** — 调整池键、空闲余量、采样时间、状态归因或日志保留范围时同步更新
-> **最后验证** — 2027-01-01，macOS ARM64，Node.js 24 与 Chromium 桌面、窄屏回环。功能核对见第四节
+> **最后验证** — 2027-01-01，macOS ARM64，Node.js 24 与 Chromium 桌面及窄屏回环。覆盖连接池、请求诊断、TCP 会话与原生 gRPC 终态，复核步骤见第五节
 
 ## 一、回源连接池
 
@@ -24,7 +25,7 @@
 
 ## 二、按一次请求定位问题
 
-在「访问日志」中点击状态码打开「请求诊断」。弹窗固定当次记录，列表继续按原刷新设置运行。请求离开最近 100 条后，弹窗仍显示选中的样本。关闭后不再保留选中记录。筛选同类记录会在原筛选条件上补充该条已知的版本、路由、服务与原因，可能没有剩余样本。
+在「访问日志」中点击状态码打开「请求诊断」。弹窗固定当次记录，列表继续按原刷新设置运行。请求离开最近 100 条后，弹窗仍显示选中的样本。关闭后不再保留选中记录。筛选同类记录会在原筛选条件上补充该条已知的版本、路由、服务、原因与 gRPC 状态，可能没有剩余样本。
 
 | 记录 | 如何判断 | 下一步 |
 |---|---|---|
@@ -54,13 +55,34 @@
 
 点击「拒绝」或「名额已满 · 调用失败」定位近期对应授权日志。授权槽或报告名额耗尽时均可能记录插件不可用。完成报告失败无法从业务成功状态推断。遇到失败应核对插件侧已确认事件、重试记录和未完成的预留，勿根据累计数重复扣费。
 
-## 四、复核步骤
+## 四、会话时长和 gRPC 调用
+
+「运行概览」将 HTTP 延迟与会话时长分开。HTTP 耗时分布按已结束请求计算，包含 SSE 和原生 gRPC 的完整传输时间。首个文本增量耗时请查看 [LLM 推理](./07-ai-dashboard.md)。分钟趋势没有 HTTP 样本时留空。流量仍会随传输增加。只运行四层转发时，先查看「会话时长」。
+
+「会话时长」按 TCP、TLS 透传、UDP 和 WebSocket 分组。只有当前活跃或曾结束的协议才会出现。平均值和 P95 仅使用各组已结束的会话。首次四层会话仍在传输且还没有完成事件时，概览默认突出实时流量与活跃会话，暂时隐藏响应状态、协议分组和排行。此时暂无已结束会话的时长样本。
+
+- 查看 SSH 或数据库透传时，先看 TCP 行，再到「访问排行」按实际服务定位。应用类型由操作者对照配置判断。
+- WebSocket 升级成功后，101 日志展示握手耗时，隧道时长单独显示。连接关闭后，隧道字节归入握手使用的路由、服务与接口，不另加一条握手记录。
+- UDP 局部丢弃与连接限额拒绝可以出现在日志和事件总量中，不计为会话时长。对象流量与全局流量的入账时间见[业务流量处理](../04-modules/01-data-plane.md)。
+
+首个原生 gRPC 请求结束后，「gRPC 调用」展示进程启动以来的调用总量、错误、错误率和各状态占比。状态按次数降序排列，超过四种时可展开。在「全部调用」「错误」或某个状态上点击，查看相应的近期日志。较早的样本可能已经离开日志窗口。
+
+1. 「仅错误」包含业务失败。「2xx」只看网关记录的状态码。HTTP 200 和 gRPC 14 会同时符合这两个条件，请结合 RPC 状态判断。
+2. 在「访问日志」选择「仅 gRPC 调用」或某个状态，还可以点击记录中的 gRPC 标签快速筛选。下拉列表保留近期出现和当前选中的状态。选择「不限 gRPC 状态」撤销该条件。查看「请求诊断」中的结果，再对照服务、配置版本和网关原因。「灰度对照」与[站点采样](./02-sites.md)也计入 RPC 失败。
+3. `1` 表示上游给出了取消状态，`cancelled` 表示响应结束前传输被取消。`missing` 和 `invalid` 分别表示没有取得终态和状态异常。具体判定见[管理接口](../10-developer-api/01-management-api.md)。
+
+## 五、复核步骤
 
 先按[仓库约定](../../AGENTS.md)构建嵌入控制台的网关。使用 Node.js 24 和已安装的 Playwright Chromium。在 Linux 或 macOS 仓库根目录执行下面的命令。自备 Chromium 时可设置 `CHROMIUM_PATH`。指定可写的 `GATEPINE_SCREENSHOTS` 目录后，脚本会为桌面与窄屏保留截图，勿将截图提交到仓库。
 
 ```bash
-node --test web/src/components/overview/{limits,diagnosis,poolPressure,logFilter}.test.mjs
+node --test web/src/components/overview/{limits,diagnosis,poolPressure,logFilter,session}.test.mjs \
+  web/src/components/net/SiteInsight.test.mjs
 node scripts/diagnostics-console-smoke.mjs target/debug/gatepine
+node scripts/session-console-smoke.mjs target/debug/gatepine
 ```
 
-脚本使用临时数据目录和回环端口。通过容量为 1 的注册表与两个回源地址验证真实淘汰，保持一个 SSE 响应跨越节点维护发布，检查插件不可用、服务并发满和上游直接返回三类 503。再复制站点，分别核对草案与发布后的路由和共享策略。最后新增 101 次请求，核对记录移出日志窗口后已打开的诊断仍显示原始请求 ID。脚本退出时关闭自建进程并清理临时目录。
+两个浏览器脚本均使用临时数据目录和回环端口，退出时关闭自建进程并清理临时目录。
+
+- `diagnostics-console-smoke.mjs` 通过容量为 1 的注册表与两个回源地址验证真实淘汰，保持一个 SSE 响应跨越节点维护发布，检查插件不可用、服务并发满和上游直接返回三类 503。再复制站点，核对草案与发布后的路由和共享策略。最后新增 101 次请求，核对记录移出日志窗口后已打开的诊断仍显示原始请求 ID。
+- `session-console-smoke.mjs` 用真实 TCP 回环和 HTTP/2 测试上游核对会话开始与结束、无 HTTP 样本时的显示、尾部和仅头终态。筛选 2xx 中的 gRPC 14，打开诊断后复核同类记录与错误数量。打开同一站点详情，核对五条 RPC 样本中有四次错误，最新一条为 gRPC 8。

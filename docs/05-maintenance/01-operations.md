@@ -4,10 +4,11 @@
 > - `src/main.rs` — 单实例锁、数据目录与进程退出
 > - `src/runtime.rs` — 发布准备、资源回收与恢复
 > - `src/admin.rs` — 健康状态、版本与监控接口
+> - `src/metrics.rs`、`src/metrics/export.rs`、`src/web/grpc.rs` — 统计窗口、会话与 gRPC 终态
 > - `tests/test_recovery.py` — 冷备恢复与锁回归
 >
 > **维护提示** — 路径、运行环境、错误码、发布恢复逻辑及指标口径变化时同步更新
-> **最后验证** — 2026-12-31
+> **最后验证** — 2027-01-01，macOS ARM64 回环核对 JSON 与 Prometheus 文本、会话与调用计数。未连接外部 Prometheus 实例，运行验收见[工程进度](../../PROGRESS.md)
 
 ## 一、配置进程
 
@@ -44,6 +45,9 @@
 | 调用方收到 429 | 对比 `consumers` 和 `ai.targets` 的当前窗口，排查策略的每秒速率 | 先确定耗尽的是调用方、路由共享策略还是模型部署额度。重发相同请求仍可能消耗调用方额度 |
 | 返回 503 但上游没有请求 | `service_busy` 或 `no_healthy` | 查 `serviceLimits` 中的在途数、拒绝数和健康状态，排除未结束的长流。只有 `upstream` 且状态 503 表示普通代理确实收到了上游 503 |
 | 客户端只收到部分响应 | `idle_timeout`、`cancelled` 或 `stream_error` | 检查上游心跳间隔、客户端是否取消、`idleTimeouts` 和首个错误发生的配置版本。发送响应头后无法再重写状态 |
+| gRPC 返回 HTTP 200 仍有错误 | 同一条日志的 `grpcStatus` 和 `reason` | `"14"` 表示 UNAVAILABLE。`missing` 或 `invalid` 时先检查是否及时给出唯一有效的尾部状态 |
+| 没有已结束请求但有流量 | `sessions[].active`、`llm.activeStreams`、服务在途与分钟字节 | TCP、SSE、gRPC 等可跨分钟持续传输。先查是否存在在途流，再对照结束后的服务累计量 |
+| HTTP 延迟平稳但原有 P95 告警 | `http.p95Ms` 与 `sessions[].p95Ms` 的样本数和各自耗时 | 确认原告警是否汇总了长连接事件。执行下文的采集迁移步骤 |
 | 502 / 503 / 504 | 建连失败、TLS 校验、健康状态、超时、文件描述符和短连接速率 | 核对上游、SNI、CA、超时和池复用。对齐服务端 keep-alive 时限，并用固定并发复测 |
 | 容器内部可用但宿主不可达 | 监听 IP、TCP/UDP 协议及宿主映射 | 修改 Compose 映射后重建容器，参见[部署说明](../06-build/01-docker.md) |
 
@@ -53,7 +57,43 @@
 
 排查灰度时按配置版本、路由和实际服务筛选近期日志。先确认该版本已发布，再看有回源地址的记录。主服务通过且灰度服务拒绝的请求会记到灰度服务，状态为 403。若需停止灰度，把两个灰度字段一起移除后发布，或恢复历史版本。既有长流继续执行原配置，不会因切回而迁移。
 
-访问日志与分钟指标在内存中有界保留。重启会清空运行时计数。要跨重启留存，可用仅授予 `metrics:read` 的密钥采集 `/admin/v1/metrics/prometheus`。访问日志不存正文和原始 URL，持久化的配置与身份审计独立保存。HTTP 统计覆盖代理响应体，升级后的 WebSocket 字节不计入 HTTP 响应体。
+访问日志与分钟指标在内存中有界保留。重启会清空运行时计数。要跨重启留存，可用仅授予 `metrics:read` 的密钥采集 `/admin/v1/metrics/prometheus`。访问日志不存正文和原始 URL，持久化的配置与身份审计独立保存。WebSocket 升级握手只记一次 HTTP 请求，隧道持续期间全局流量随传输增加，隧道关闭后将字节补入原路由、服务和接口。
+
+### 1、升级监控采集
+
+用已有会话或只读采集密钥，从同一管理入口读取 `/admin/v1/metrics` 与 `/admin/v1/metrics/prometheus`。前者含访问记录，采集和诊断环节均应限制访问。切换前留存原告警规则，先让新查询与旧查询并行观察一个有业务流量的完整窗口。
+
+1. 监控 HTTP 服务时，使用 `http.samples` 判断有无样本，再读 `http.p95Ms` 等耗时。分钟趋势使用 `series[].httpSamples` 和 `httpP95Ms`。旧实例缺少这些字段时保留原有全部事件曲线，分别标明口径。
+2. 对 SSH 和数据库透传，核对对应服务的流量和 TCP 会话。对 WebSocket，分别检查 101 握手、升级后的活跃数、结束后的会话时长。UDP 丢弃记录不能用来计算会话时长。
+3. 对 gRPC，按 `grpc.errors` 与 `grpc.requests` 计算调用错误率，按 `grpc.statuses` 查原因，避免把 2xx 全部归为成功。按进程累计值求区间增量时，跨重启的样本另起基线。每个调用只计一次错误，不将应用错误与全局错误相加。
+4. 回退到旧程序前恢复原告警，确认采集目标与时间标签。新字段缺席表示版本不支持，保留缺值，避免补成零延时或零错误。
+
+下面的 [PromQL 分位数查询](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile)按采集任务和实例计算最近五分钟的 HTTP P95，单位毫秒。请将 `job` 的示例值替换为实际采集任务名。窗口内需要足够的采集点和已结束请求，空窗口应保留缺值。
+
+```promql
+1000 * histogram_quantile(
+  0.95,
+  sum by (job, instance, le) (
+    rate(gatepine_http_request_duration_seconds_bucket{job="gatepine"}[5m])
+  )
+)
+```
+
+要查询每种会话的 P95，将指标替换为 `gatepine_session_duration_seconds_bucket`，同时在 `by` 中保留 `protocol`。不要直接平均多个实例的 P95。控制台显示的进程累计分位值与上面的滑动时间窗、估算方法不同。详见[指标字段和直方图边界](../10-developer-api/01-management-api.md)。
+
+### 2、在隔离环境复核
+
+准备 Rust、Python 3、OpenSSL 与 uv，在仓库根目录运行。协议脚本首次运行需要获取锁定的测试依赖。全部操作使用临时数据目录与回环地址，不加载当前实例的管理凭据或业务配置。
+
+```bash
+cargo build --locked
+cargo test --locked metrics::
+GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" GATEPINE_TEST_LIVE_MINUTES=1 \
+  python3 -B -m unittest discover -s tests -p 'test_*_metrics.py' -v
+uv run --script scripts/protocols.py --binary target/debug/gatepine --reloads 3
+```
+
+`GATEPINE_TEST_LIVE_MINUTES=1` 启用约两分钟的真实传输，省略时跳过此项。检查跨分钟流量没有在结束时重复增加，同一请求的 HTTP 握手与隧道各自计时。协议脚本还会在换版中保持既有连接，检查新的流使用当前目标、RPC 尾部状态可读、取消可传至上游。自建采集对照时先让流量稳定，再对比直方图 `_count` 与对应 JSON 样本数，避免两次读取之间的新请求影响结果。
 
 ## 三、备份、升级和还原
 

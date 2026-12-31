@@ -559,12 +559,51 @@ paths:
           content: {application/json: {schema: {type: array, maxItems: 300, items: {$ref: '#/components/schemas/Event'}}}}
         '403': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
+  /admin/v1/audit/page:
+    get:
+      operationId: listAuditPage
+      security: *sessionOrKey
+      x-access-key-scope: audit:read
+      summary: 按来源、时间和内容分页查询审计事件
+      description: |
+        所有筛选条件取交集。文本去除首尾空白，不可为空或含控制字符，未指定的条件直接省略。
+        首次查询按来源记录序号范围，合并时按 UTC 毫秒、来源和序号倒序，同毫秒配置事件在前。
+        翻页和重访须携带相同筛选与页长，并继续使用原管理凭据。新事件在重新查询首页后出现。
+        位置在首屏后最多保留 10 分钟，全实例最多 1024 个。过期、被淘汰或历史已裁剪时从首页重新开始。
+      parameters:
+        - {name: source, in: query, schema: {type: string, enum: [config, identity]}}
+        - name: category
+          in: query
+          description: 配置发布、证书导入、非密钥身份事件、密钥事件或身份拒绝。拒绝事件可能与其他类别重叠
+          schema: {type: string, enum: [config, certificate, user, key, denied]}
+        - {name: actor, in: query, description: 操作者精确值，最多 512 个 UTF-8 字节, schema: {type: string, minLength: 1, maxLength: 512}}
+        - {name: action, in: query, description: 动作精确值，最多 128 个 UTF-8 字节, schema: {type: string, minLength: 1, maxLength: 128}}
+        - {name: q, in: query, description: 操作者、动作或详情的字面子串，ASCII 忽略大小写, schema: {type: string, minLength: 1, maxLength: 128}}
+        - {name: from, in: query, description: 含此时刻，带时区且至多三位小数, schema: {$ref: '#/components/schemas/Time'}}
+        - {name: until, in: query, description: 不含此时刻，须晚于 from，带时区且至多三位小数, schema: {$ref: '#/components/schemas/Time'}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+        - {name: cursor, in: query, description: 首次省略，重访用 cursor，翻页用 nextCursor, schema: {$ref: '#/components/schemas/AuditCursor'}}
+      responses:
+        '200':
+          description: 当前页与可重访的位置，末页 nextCursor 为 null
+          headers: *headers
+          content: {application/json: {schema: {$ref: '#/components/schemas/AuditPage'}}}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
   /admin/v1/metrics:
     get:
       operationId: metrics
       security: *sessionOrKey
       x-access-key-scope: metrics:read
       summary: 获取当前进程的统计、日志和上游状态
+      description: |
+        顶层耗时统计覆盖全部已记录事件。HTTP 延迟看 http，长连接时长看 sessions，原生 gRPC 业务状态看 grpc。
+        顶层和分钟流量按传输进度累计。请求、错误、各对象流量及访问日志在事件完成后入账，WebSocket 隧道关闭时另补流量。
+        原生 gRPC 仅在记录状态为 200 且 grpcStatus 为字符串 0 时成功。业务错误可以同时计入 2xx 和 errors。
       responses:
         '200':
           description: 内存统计快照
@@ -578,6 +617,10 @@ paths:
       security: *sessionOrKey
       x-access-key-scope: metrics:read
       summary: 导出 Prometheus 指标
+      description: |
+        gatepine_request_duration_seconds 为全部事件直方图，gatepine_http_request_duration_seconds 为 HTTP 直方图。
+        gatepine_session_duration_seconds 和 gatepine_sessions_active 按 protocol 区分会话耗时与当前会话数。
+        gatepine_grpc_requests_total 按 status 区分原生 gRPC 完成状态。
       responses:
         '200':
           description: Prometheus 文本格式 0.0.4，UTF-8 编码
@@ -825,6 +868,29 @@ components:
         action: {type: string}
         detail: {type: string}
         createdAt: {$ref: '#/components/schemas/Time'}
+    AuditCursor:
+      type: string
+      pattern: '^[0-9a-f]{32}$'
+    AuditPage:
+      type: object
+      required: [items, cursor, nextCursor]
+      properties:
+        cursor: {$ref: '#/components/schemas/AuditCursor'}
+        nextCursor:
+          oneOf:
+            - {$ref: '#/components/schemas/AuditCursor'}
+            - {type: 'null'}
+        items:
+          type: array
+          maxItems: 100
+          items:
+            allOf:
+              - {$ref: '#/components/schemas/Event'}
+              - type: object
+                required: [source, id]
+                properties:
+                  source: {type: string, enum: [config, identity]}
+                  id: {type: string, pattern: '^(config|identity):[0-9]+$'}
     SimulationSample:
       type: object
       additionalProperties: false
@@ -1458,12 +1524,64 @@ components:
         idleLimit: {type: integer, minimum: 1, maximum: 256, description: 每池基础空闲连接上限，默认 32}
         reserveCapacity: {$ref: '#/components/schemas/UInt', description: 明文 HTTP/1.1 共享空闲余量，默认 256，显式设置 GATEPINE_POOL_IDLE 后为 0}
         reserveInUse: {$ref: '#/components/schemas/UInt', description: 各池当前借用的共享空闲名额总数}
+    LatencyBuckets:
+      type: array
+      description: 从低到高排列，count 为各区间独立计数。每个样本只计入一个桶
+      items:
+        type: object
+        required: [leMs, count]
+        properties:
+          leMs: {type: [number, 'null'], minimum: 0, description: 含上界，单位毫秒，末桶无上限时为 null}
+          count: {$ref: '#/components/schemas/UInt'}
+    HttpMetrics:
+      type: object
+      description: 已结束的 HTTP 请求。含 SSE、原生 gRPC 和 WebSocket 升级握手，不含隧道时长。没有样本时平均值与分位值均为 0
+      required: [samples, avgMs, p50Ms, p90Ms, p95Ms, p99Ms, latencyBuckets]
+      properties:
+        samples: {$ref: '#/components/schemas/UInt', description: HTTP 耗时样本数，也是平均耗时的分母}
+        avgMs: {type: number, minimum: 0}
+        p50Ms: {type: number, minimum: 0}
+        p90Ms: {type: number, minimum: 0}
+        p95Ms: {type: number, minimum: 0}
+        p99Ms: {type: number, minimum: 0}
+        latencyBuckets: {$ref: '#/components/schemas/LatencyBuckets'}
+    SessionMetrics:
+      type: object
+      description: 每个协议单独计时。丢包和连接限额拒绝不记会话时长。没有已结束会话时平均值与 P95 均为 0
+      required: [protocol, active, completed, avgMs, p95Ms]
+      properties:
+        protocol: {type: string, enum: [TCP, TLS, UDP, WebSocket], description: TLS 指透传。WebSocket 指升级后的隧道}
+        active: {$ref: '#/components/schemas/UInt', description: 当前未结束的会话数}
+        completed: {$ref: '#/components/schemas/UInt', description: 进程累计已结束的会话数，含异常结束}
+        avgMs: {type: number, minimum: 0}
+        p95Ms: {type: number, minimum: 0}
+    GrpcStatus:
+      type: string
+      enum: ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', missing, invalid, cancelled]
+      description: 原生 gRPC 终态。数字字符串来自 grpc-status。missing 表示缺失，invalid 表示值异常，cancelled 表示传输被取消
+    GrpcMetrics:
+      type: object
+      required: [requests, errors, statuses]
+      properties:
+        requests: {$ref: '#/components/schemas/UInt', description: 已结束的原生 gRPC 请求数，已包含在 HTTP 样本数中}
+        errors: {$ref: '#/components/schemas/UInt', description: 记录状态不为 200 或 grpcStatus 不为字符串 0 的请求数，单次请求最多计一次}
+        statuses:
+          type: array
+          maxItems: 20
+          description: 只列已出现过的状态，无样本时为空数组
+          items:
+            type: object
+            required: [status, requests]
+            properties:
+              status: {$ref: '#/components/schemas/GrpcStatus'}
+              requests: {type: integer, minimum: 1}
     Metrics:
       allOf:
         - {$ref: '#/components/schemas/Traffic'}
         - type: object
           required: [ready, revision, active, startedAt, uptimeSeconds, p50Ms, p90Ms, p95Ms, p99Ms, avgMs, rssBytes, cpuPercent,
-            connections, upstreamPools, serviceLimits, consumers, rps, statusCodes, protocols, latencyBuckets, series, routes, services, apis, logs, health]
+            connections, upstreamPools, serviceLimits, consumers, rps, statusCodes, protocols, latencyBuckets, http, sessions, grpc,
+            series, routes, services, apis, logs, health]
           properties:
             ready: {type: boolean}
             revision: {$ref: '#/components/schemas/UInt', description: 读取当前资源时的配置版本，累计计数和日志可以跨版本}
@@ -1513,26 +1631,29 @@ components:
                 properties:
                   name: {type: string, enum: [HTTP, TCP, UDP, TLS]}
                   requests: {$ref: '#/components/schemas/UInt'}
-            latencyBuckets:
+            latencyBuckets: {$ref: '#/components/schemas/LatencyBuckets', description: 含四层和限额拒绝等事件。仅 HTTP 的直方图见 http.latencyBuckets}
+            http: {$ref: '#/components/schemas/HttpMetrics'}
+            sessions:
               type: array
-              description: 按耗时从低到高排列，count 为各区间独立计数
-              items:
-                type: object
-                required: [leMs, count]
-                properties:
-                  leMs: {type: [number, 'null'], minimum: 0, description: 含上界，单位毫秒，末桶无上限时为 null}
-                  count: {$ref: '#/components/schemas/UInt'}
+              minItems: 4
+              maxItems: 4
+              description: TCP、TLS、UDP、WebSocket 各一行。用 protocol 关联，不依赖数组顺序
+              items: {$ref: '#/components/schemas/SessionMetrics'}
+            grpc: {$ref: '#/components/schemas/GrpcMetrics'}
             series:
               type: array
               maxItems: 60
+              description: UTC 自然分钟。请求与耗时按结束时刻统计，长流的字节可分布在多个分钟
               items:
                 allOf:
                   - {$ref: '#/components/schemas/Traffic'}
                   - type: object
-                    required: [time, p95Ms]
+                    required: [time, p95Ms, httpSamples, httpP95Ms]
                     properties:
                       time: {$ref: '#/components/schemas/Time'}
-                      p95Ms: {type: number, minimum: 0}
+                      p95Ms: {type: number, minimum: 0, description: 本分钟全部已记录事件的估算 P95}
+                      httpSamples: {$ref: '#/components/schemas/UInt', description: 本分钟结束的 HTTP 请求数}
+                      httpP95Ms: {type: number, minimum: 0, description: 本分钟 HTTP 请求的估算 P95，无样本时为 0}
             routes:
               type: array
               items:
@@ -1593,15 +1714,17 @@ components:
                   time: {$ref: '#/components/schemas/Time'}
                   route: {type: string}
                   service: {type: string, description: 实际选择的服务 ID。来源受限时记录拒绝请求的服务，无服务时为空}
-                  revision: {$ref: '#/components/schemas/UInt', description: HTTP 请求选路时的配置版本，未知时为 0}
+                  revision: {$ref: '#/components/schemas/UInt', description: 请求或会话选路时的配置版本，未知时为 0}
                   requestId: {type: string, format: uuid, description: 仅命中启用 requestId 的 HTTP 路由时出现}
                   canary: {type: boolean, description: 记录启用灰度时的选路结果。true 为灰度服务，false 为主服务}
                   reason:
                     type: string
-                    description: HTTP 处理结果。upstream 表示收到上游响应，service_busy 表示本地服务并发已满，no_healthy 表示无可用节点
+                    description: HTTP 处理结果或 UDP 丢弃原因。upstream 表示收到上游响应，service_busy 表示本地服务并发已满，no_healthy 表示无可用节点
                     enum: [upstream, idle_timeout, service_busy, no_healthy, upstream_timeout, upstream_error, shutdown, plugin_denied, plugin_unavailable,
                       invalid_request, body_limit, forbidden, unmatched, policy, preflight, static, redirect, ai, cancelled,
-                      internal, invalid_source, stream_error]
+                      internal, invalid_source, stream_error, udp_queue_full, udp_session_limit, udp_receive_error,
+                      udp_reply_budget, udp_reply_timeout]
+                  grpcStatus: {$ref: '#/components/schemas/GrpcStatus', description: 仅原生 gRPC 调用出现，与 status 和 reason 同时判读}
                   method: {type: string}
                   status: {type: integer, description: 结束状态。客户端取消可记 499，流错误可记 502，正文空闲超时可记 504，可能与先前发送的响应头不同}
                   durationMs: {type: number}
