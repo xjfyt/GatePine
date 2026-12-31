@@ -1,6 +1,6 @@
 import type { Config, Context, Policy, Preview, Route } from '../../types'
 
-type Rules = Pick<typeof import('./PolicyRules'), 'authConflict'|'pluginConflict'|'policyOrigins'|'corsConflict'>
+type Rules = Pick<typeof import('./PolicyRules'), 'aggregatePolicyIssue'|'authConflict'|'pluginConflict'|'policyOrigins'|'corsConflict'>
 export type Mode = 'append' | 'remove'
 export const bindingLimit = 16
 type Change = {
@@ -23,6 +23,10 @@ export function routeOptions(config:Config) {
     const { id, listenerId, note, host, pathPrefix, serviceId, canaryServiceId } = route
     const terms = [id,listenerId,note,`${host || '*'}${pathPrefix}`,serviceId,services.get(serviceId),
       canaryServiceId,services.get(canaryServiceId ?? ''),...(deployments.get(id) ?? [])]
+    if (route.aggregate) {
+      terms.push('JSON 聚合')
+      for (const s of route.aggregate.sources) terms.push(s.name,s.path,s.serviceId,services.get(s.serviceId))
+    }
     return {route, terms:terms.filter((term):term is string=>!!term)}
   })
 }
@@ -43,6 +47,10 @@ function chainError(route:Route, ids:string[], policies:Map<string,Policy>, rule
   for (const id of ids) {
     const p = policies.get(id)
     if (!p) return '找不到策略 '+id
+    if (route.action==='aggregate') {
+      const issue = rules.aggregatePolicyIssue(p, route.aggregate?.timeoutMs)
+      if (issue) return id+' · '+issue
+    }
     if (p.apiKeyEnv || p.consumers?.length) {
       if (key && rules.authConflict(p,key)) return `${key.id} 与 ${id} 的业务鉴权冲突`
       key = p
@@ -59,6 +67,7 @@ function chainError(route:Route, ids:string[], policies:Map<string,Policy>, rule
   }
   if (route.affinity?.source==='consumer' && !key?.consumers?.length)
     return '按调用方保持节点时必须保留一项含业务调用方的策略'
+  if (route.action==='aggregate' && !key) return 'JSON 聚合路由必须保留 API Key 或业务调用方'
   return route.action==='ai' && !key ? 'AI 路由必须保留 API Key 或业务调用方' : ''
 }
 

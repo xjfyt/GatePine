@@ -13,15 +13,29 @@ export function authConflict(a: Auth, b: Auth) {
 
 // Only prevent the loss of an existing binding. A draft route that is still
 // being assembled remains editable until server-side publish validation.
-export function removesAiKey(
+export function removesRequiredAuth(
   route:Pick<Route,'action'|'policyIds'>,
   policies:ReadonlyMap<string,Auth>,
   next:Auth & {id:string},
   bound:boolean,
 ) {
-  return route.action==='ai' && authenticated(policies.get(next.id)) &&
+  return (route.action==='ai' || route.action==='aggregate') && authenticated(policies.get(next.id)) &&
     route.policyIds.includes(next.id) && (!bound || !authenticated(next)) &&
     !route.policyIds.some(id=>id!==next.id && authenticated(policies.get(id)))
+}
+
+const aggregateHeaders = new Set(['content-type','cache-control','content-length','content-encoding','transfer-encoding'])
+
+// The route editor, a shared policy edit and batch binding must agree.
+export function aggregatePolicyIssue(policy:Policy, timeoutMs = 1000) {
+  if (Object.keys(policy.requestHeaders ?? {}).length || policy.removeRequestHeaders?.length)
+    return 'JSON 聚合不支持设置或删除请求头。'
+  const headers = [...Object.keys(policy.responseHeaders ?? {}), ...(policy.removeResponseHeaders ?? [])]
+  const blocked = headers.find(name => aggregateHeaders.has(name.toLowerCase()))
+  if (blocked) return 'JSON 聚合不能设置或删除响应头 ' + blocked + '。'
+  if (policy.plugin && (policy.plugin.timeoutMs || 500) >= timeoutMs)
+    return '插件超时必须小于聚合总时限 ' + timeoutMs + ' 毫秒。'
+  return ''
 }
 
 // A single shared API key has no per-caller identity. Check the edited policy

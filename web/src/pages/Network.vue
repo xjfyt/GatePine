@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import {
   ArrowDown, ArrowRight, ArrowRightLeft, ArrowUp, ArrowUpDown, BrainCircuit, ChevronLeft, ChevronRight,
-  CirclePlay, CopyPlus, CornerUpRight, Files, Globe2, Layers3, Network, Pencil, ShieldCheck,
+  CirclePlay, CopyPlus, CornerUpRight, Files, GitMerge, Globe2, Layers3, Network, Pencil, ShieldCheck,
   Plus, Route as RouteIcon, Search, Server, Trash2, X,
 } from 'lucide-vue-next'
 import type { AiTarget, Config, Context, Listener, Policy, Route, Service } from '../types'
@@ -10,6 +10,7 @@ import ListenerForm from '../components/net/ListenerForm.vue'
 import ServiceForm from '../components/net/ServiceForm.vue'
 import RouteForm from '../components/net/RouteForm.vue'
 import SimForm from '../components/net/SimForm.vue'
+import SourceList from '../components/net/SourceList.vue'
 import TrafficSplit from '../components/net/TrafficSplit.vue'
 import SiteWizard from '../components/net/SiteWizard.vue'
 import SiteInsight from '../components/net/SiteInsight.vue'
@@ -44,6 +45,7 @@ interface Row {
   note?:string
   llm?:boolean
   limits?:string
+  paths?:string[]
   protected?:boolean
   trusted?:boolean
   targetNote?:string
@@ -57,8 +59,8 @@ interface Row {
   routes:Route[]
   targets:AiTarget[]
 }
-const actionName: Record<string,string> = {proxy:'代理', static:'静态目录', redirect:'重定向', ai:'AI 网关'}
-const actionIcon: Record<string,typeof Globe2> = {proxy:ArrowRightLeft, static:Files, redirect:CornerUpRight, ai:BrainCircuit}
+const actionName: Record<string,string> = {proxy:'代理', static:'静态目录', redirect:'重定向', ai:'AI 网关', aggregate:'JSON 聚合'}
+const actionIcon: Record<string,typeof Globe2> = {proxy:ArrowRightLeft, static:Files, redirect:CornerUpRight, ai:BrainCircuit, aggregate:GitMerge}
 const page = computed(() => props.ctx.page as Page)
 const meta = computed(() => section[page.value])
 const config = computed(() => props.ctx.config)
@@ -139,7 +141,7 @@ const rows = computed<Row[]>(() => {
         llm:serviceLookup.value.get(r.serviceId)?.llm || serviceLookup.value.get(r.canaryServiceId || '')?.llm,
         label:http ? (r.host || '*') + (r.pathPrefix || '/') : protocol === 'tls' ? 'SNI ' + (r.host || '*') : '按端口',
         sublabel:http ? (r.exactPath ? '精确路径 · ' : '路径前缀 · ') + (r.methods.join(' · ') || '所有方法') + (conditions ? ' · ' + conditions + ' 个条件' : '') : '',
-        end:describeTarget(r), endHint:r.action !== 'ai' ? routeBehavior(r)
+        end:r.aggregate ? routeBehavior(r) : describeTarget(r), endHint:r.aggregate ? describeTarget(r) : r.action !== 'ai' ? routeBehavior(r)
           : targets.length ? new Set(targets.map(t => t.alias)).size + ' 个模型 · ' + targets.length + ' 个部署' : '待添加模型部署',
         routes:[r], targets
       }
@@ -148,9 +150,10 @@ const rows = computed<Row[]>(() => {
   if (page.value === 'services') return services.map(s => ({
     id:s.id, name:s.id, note:s.note?.trim(), llm:s.llm, protocol:s.protocol, firstHint:s.endpoints.length + ' 个节点', secondHint:s.serverName,
     limits:[s.allowIps?.length && '白名单 ' + s.allowIps.length, s.denyIps?.length && '黑名单 ' + s.denyIps.length].filter(Boolean).join(' · '),
-    label:s.endpoints.map(e => address(e.host,e.port)).join(' · '),
+    label:s.endpoints.map(e => address(e.host,e.port)).join(' · '), paths:s.aggregatePaths,
     protected:!!(s.maxInFlight || s.responseIdleMs),
-    sublabel:[s.endpoints.some(e=>e.drain) && '节点维护', s.maxInFlight && '并发 ' + s.maxInFlight, s.responseIdleMs && '空闲 ' + s.responseIdleMs + ' ms',
+    sublabel:[s.aggregatePaths?.length && '聚合许可 ' + s.aggregatePaths.length + ' 项', s.endpoints.some(e=>e.drain) && '节点维护',
+      s.maxInFlight && '并发 ' + s.maxInFlight, s.responseIdleMs && '空闲 ' + s.responseIdleMs + ' ms',
       s.healthPath && '探活 ' + s.healthPath].filter(Boolean).join(' · '),
     targets:links.byService.get(s.id) || [],
     ...uses([...(links.perService.get(s.id) || [])])
@@ -168,11 +171,14 @@ const matches = computed(() => {
   return rows.value.filter(r => (!protocol.value || r.protocol === protocol.value)
     && (!q || [r.name, r.note, r.targetNote, r.protocol, r.llm ? '推理服务 LLM' : '', r.limits, r.firstHint, r.secondHint,
       r.label, r.sublabel, r.end, r.endHint].some(v => v?.toLowerCase().includes(q))
+      || r.paths?.some(path => path.toLowerCase().includes(q))
       || r.targets.some(t => [t.id,t.model,t.alias,t.provider,t.serviceId,serviceLookup.value.get(t.serviceId)?.note]
         .some(v => v?.toLowerCase().includes(q)))
       || r.routes.some(rule => [rule.id, rule.note, rule.host, rule.pathPrefix, ...rule.policyIds, describeTarget(rule), serviceLookup.value.get(rule.serviceId)?.note,
         rule.canaryServiceId && '灰度分流', serviceLookup.value.get(rule.canaryServiceId || '')?.note]
-        .some(v => v?.toLowerCase().includes(q)))))
+        .some(v => v?.toLowerCase().includes(q))
+        || rule.aggregate?.sources.some(s => [s.path,s.serviceId,serviceLookup.value.get(s.serviceId)?.note]
+          .some(v => v?.toLowerCase().includes(q))))))
 })
 function inScope(row: Row, key: string) {
   if (!key) return true
@@ -180,6 +186,7 @@ function inScope(row: Row, key: string) {
   if (key === 'unused') return !row.routes.length
   if (key === 'restricted') return !!row.limits
   if (key === 'protected') return row.protected
+  if (key === 'permitted') return !!row.paths?.length
   if (key === 'trusted') return row.trusted
   if (key === 'inference') return row.llm || !!row.targets.length
   if (key === 'canary') return row.routes.some(r => !!r.canaryServiceId)
@@ -193,11 +200,13 @@ const tabs = computed(() => {
     if (page.value === 'services') {
       if (rows.value.some(r=>r.limits)) names.restricted = 'IP 限制'
       if (rows.value.some(r=>r.protected)) names.protected = '服务保护'
+      if (rows.value.some(r=>r.paths?.length)) names.permitted = '聚合许可'
       if (rows.value.some(r=>inScope(r,'inference'))) names.inference = '推理'
     } else if (rows.value.some(r=>r.trusted)) names.trusted = '可信代理'
   } else {
     Object.assign(names,actionName)
     if (!rows.value.some(r=>inScope(r,'ai'))) delete names.ai
+    if (!rows.value.some(r=>inScope(r,'aggregate'))) delete names.aggregate
   }
   if (rows.value.some(r=>inScope(r,'canary'))) names.canary = '灰度分流'
   return Object.entries(names).map(([key,title]) => ({key,title,count:matches.value.filter(r=>inScope(r,key)).length}))
@@ -456,6 +465,10 @@ function remove() {
           <span v-if="selected.llm">推理服务</span>
         </div>
         <div v-if="page==='services' && service" class="net-refs">
+          <div v-if="service.aggregatePaths?.length" class="net-ip-detail">
+            <strong>聚合许可 · {{ service.aggregatePaths.length }} 条精确路径</strong>
+            <code v-for="path in service.aggregatePaths" :key="path">{{ path }}</code>
+          </div>
           <div v-if="service.healthPath || service.attemptTimeoutMs" class="net-ip-detail">
             <strong>探活与超时</strong>
             <div v-if="service.healthPath">探活路径　{{ service.healthPath }}</div>
@@ -509,6 +522,7 @@ function remove() {
               <button v-if="allowed" class="net-icon" type="button" title="编辑路由" aria-label="编辑路由" @click="open('routes',selected,r)"><Pencil :size="15"/></button>
             </div>
             <TrafficSplit v-if="r.canaryServiceId && r.canaryPercent" :primary="r.serviceId" :canary="r.canaryServiceId" :percent="r.canaryPercent"/>
+            <SourceList v-if="r.aggregate" :value="r.aggregate"/>
           </div>
         </div>
         <div class="net-foot">
@@ -523,7 +537,7 @@ function remove() {
         </div>
         <div v-else-if="blocked">
           <b>{{ selected.name }}</b> 仍被 {{ selected.routes.length }} 条路由使用，请先解除关联。
-          <p class="net-note">{{ selected.routes.map(r => r.id + (page === 'services' && r.canaryServiceId === selected?.id ? '（灰度服务）' : '')).join('、') }}</p>
+          <p class="net-note">{{ selected.routes.map(r => r.id + (r.aggregate ? '（JSON 聚合）' : page === 'services' && r.canaryServiceId === selected?.id ? '（灰度服务）' : '')).join('、') }}</p>
         </div>
         <template v-else>
           <div>确认从草案中移除 <strong>{{ selected.name }}</strong>？</div>
@@ -641,6 +655,7 @@ function remove() {
 .kind-static { color:#23667f;border-color:#dbeef6;background:#eef8fc }
 .kind-redirect { color:#856526;border-color:#f5ead4;background:#fff9ee }
 .kind-ai { color:#604db6;border-color:#e7e1fb;background:#f6f3ff }
+.kind-aggregate { color:#12776d;border-color:#cfeee8;background:#eaf8f3 }
 .net-link:hover { color:var(--net-accent);text-decoration:underline;text-underline-offset:3px }
 .net-protocol {
   display:inline-block;

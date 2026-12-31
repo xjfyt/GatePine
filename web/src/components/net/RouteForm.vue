@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue'
-import { ArrowRightLeft, BrainCircuit, ChevronDown, CornerUpRight, Files, GitFork, KeyRound, Network, Route as RouteIcon, ShieldCheck, SlidersHorizontal } from 'lucide-vue-next'
+import { computed, defineAsyncComponent, reactive, ref } from 'vue'
+import { ArrowRightLeft, BrainCircuit, ChevronDown, CornerUpRight, Files, GitFork, GitMerge, KeyRound, Network, Route as RouteIcon, ShieldCheck, SlidersHorizontal } from 'lucide-vue-next'
 import type { Context, Policy, Route } from '../../types'
 import { address, affinityIssue, aiApiPath, checkId, checkNote, consumerPolicies, httpService, prepareRoutePolicy, routeOptions, validSite } from './resources'
 import { affinityLabel } from './affinity'
+import { aggregateHostIssue, aggregateOptions, aggregatePathIssue, blankAggregate } from './Aggregate'
+import { aggregatePolicyIssue } from '../ops/PolicyRules'
 import TrafficSplit from './TrafficSplit.vue'
 import RouteAffinity from './RouteAffinity.vue'
 import { tasks, operations } from '../ai/targets'
@@ -11,6 +13,7 @@ import {
   checkPrefix, exampleRewrite, readPairs, redirectIssue, redirectOptions, writePairs, type PrefixMode
 } from './pairs'
 
+const AggregateForm = defineAsyncComponent(() => import('./AggregateForm.vue'))
 const props = defineProps<{ ctx: Context, initial?: Route, site?: Route }>()
 const emit = defineEmits<{ save: [value: Route, policy?: Policy], cancel: [] }>()
 const config = computed(() => props.ctx.config)
@@ -20,6 +23,7 @@ const blank = (): Route => ({
   note: '', rewritePrefix: '', redirectCode: 0, stripPrefix: false, mount: '', spa: false, redirect: '', policyIds: [], idleSeconds: 0
 })
 const draft = reactive<Route>(props.initial ? JSON.parse(JSON.stringify(props.initial)) : blank())
+if (draft.action === 'aggregate') draft.aggregate ??= blankAggregate()
 const rollout = ref(Boolean(draft.canaryServiceId))
 draft.canaryServiceId ||= ''
 draft.canaryPercent ||= 10
@@ -27,7 +31,6 @@ const note = ref(draft.note || '')
 const rewrite = ref(draft.rewritePrefix || '')
 const mode = ref<PrefixMode>(rewrite.value ? 'replace' : draft.stripPrefix ? 'strip' : 'keep')
 const code = ref(draft.redirectCode ?? 0)
-const prefixIssue = computed(() => checkPrefix(draft.pathPrefix))
 const rewriteIssue = computed(() => mode.value === 'replace' ? checkPrefix(rewrite.value) : '')
 const noteIssue = computed(() => checkNote(note.value))
 const methods = ref(draft.methods.join(', '))
@@ -44,9 +47,16 @@ const services = computed(() => config.value.services.filter(s => http.value
   : s.protocol === (tls.value ? 'tcp' : protocol.value)))
 const target = computed(() => services.value.find(s => s.id === draft.serviceId))
 const action = computed(() => http.value ? draft.action : 'proxy')
+const aggregating = computed(() => action.value === 'aggregate')
+const detached = computed(() => !aggregating.value && !!draft.aggregate &&
+  (!!props.initial?.aggregate || draft.aggregate.sources.some(s => s.name || s.serviceId || s.path)))
+const hostIssue = computed(() => aggregating.value ? aggregateHostIssue(draft.host, validSite) : '')
+const prefixIssue = computed(() => aggregating.value ? aggregatePathIssue(draft.pathPrefix) : checkPrefix(draft.pathPrefix))
+const incompatibleMatch = computed(() => aggregating.value && Boolean(headers.value.trim() || query.value.trim() ||
+  (methods.value.trim() && methods.value.trim().toUpperCase() !== 'GET')))
 const consumers = computed(() => consumerPolicies(config.value))
 const groupingIssue = computed(() => affinityIssue(draft, http.value, rollout.value, consumers.value))
-const exact = computed(() => http.value && action.value !== 'ai' && !!draft.exactPath)
+const exact = computed(() => aggregating.value || (http.value && action.value !== 'ai' && !!draft.exactPath))
 const candidates = computed(() => services.value.filter(s => s.id !== draft.serviceId))
 const canary = computed(() => candidates.value.find(s => s.id === draft.canaryServiceId))
 const validSplit = computed(() => !!target.value && !!canary.value && Number.isInteger(draft.canaryPercent)
@@ -54,6 +64,7 @@ const validSplit = computed(() => !!target.value && !!canary.value && Number.isI
 const options = {
   proxy: { name:'反向代理', icon:ArrowRightLeft }, static: { name:'静态文件', icon:Files },
   redirect: { name:'重定向', icon:CornerUpRight }, ai: { name:'AI 网关', icon:BrainCircuit },
+  aggregate: { name:'JSON 聚合', icon:GitMerge },
 }
 const targets = computed(() => config.value.aiTargets?.filter(t => t.routeId === props.initial?.id) || [])
 const aiPaths = computed(() => {
@@ -66,23 +77,56 @@ const aiPaths = computed(() => {
   }
   return paths
 })
-const newPolicy = reactive({id:'ai-client', apiKeyEnv:''})
-const needsPolicy = computed(() => action.value === 'ai' && !config.value.policies.some(p => p.apiKeyEnv || p.consumers?.length))
+const aiPolicy = reactive({id:'ai-client', apiKeyEnv:''})
+const aggregatePolicy = reactive({id:'aggregate-client', apiKeyEnv:''})
+const newPolicy = computed(() => aggregating.value ? aggregatePolicy : aiPolicy)
+const needsAuth = computed(() => aggregating.value || action.value === 'ai')
+const needsPolicy = computed(() => needsAuth.value && !config.value.policies.some(p => p.apiKeyEnv || p.consumers?.length))
+const policyIssue = computed(() => {
+  if (!aggregating.value) return ''
+  for (const policy of config.value.policies) {
+    if (!draft.policyIds.includes(policy.id)) continue
+    const issue = aggregatePolicyIssue(policy, draft.aggregate?.timeoutMs)
+    if (issue) return policy.id + ' · ' + issue
+  }
+  return ''
+})
 const upstream = computed(() => {
   if (action.value === 'static') return draft.mount ? 'sites/' + draft.mount : '待填写目录'
   if (action.value === 'redirect') return draft.redirect || '待填写地址'
   if (action.value === 'ai') return targets.value.length ? targets.value.length + ' 个模型部署' : '保存后添加模型部署'
+  if (aggregating.value) return (draft.aggregate?.sources.length ?? 0) + ' 个源 · ' + (draft.aggregate?.timeoutMs ?? 1000) + ' 毫秒'
   return target.value?.id || '待选择服务'
 })
+
+function selectAction(key: string) {
+  draft.action = key
+  if (key === 'aggregate') draft.aggregate ??= blankAggregate()
+  error.value = ''
+}
+function removeAggregate() {
+  draft.aggregate = undefined
+  selectAction(action.value)
+}
+function resetMatch() {
+  methods.value = 'GET'
+  headers.value = ''
+  query.value = ''
+  error.value = ''
+}
 
 function build(): Route {
   const issue = checkId(draft.id, config.value.routes, props.initial?.id) || noteIssue.value
   if (issue) throw new Error(issue)
   if (!protocol.value) throw new Error('请先创建监听器。')
+  if (detached.value) throw new Error('请切回 JSON 聚合，或移除聚合设置。')
+  if (incompatibleMatch.value) throw new Error('请清除冲突的匹配条件。')
+  if (policyIssue.value) throw new Error(policyIssue.value)
   // Rebuild instead of saving hidden fields after a protocol or action change.
   const route = { ...blank(), host:'', id: draft.id, note: note.value, listenerId: draft.listenerId, action: action.value }
   Object.assign(route, routeOptions(draft, http.value, rollout.value, config.value.services, consumers.value))
   if (http.value || tls.value) {
+    if (hostIssue.value) throw new Error(hostIssue.value)
     route.host = draft.host.toLowerCase().replace(/\.$/, '')
     if (!validSite(route.host))
       throw new Error('请输入完整域名、*.example.com 或 *，不含协议和端口。')
@@ -91,13 +135,17 @@ function build(): Route {
     if (prefixIssue.value) throw new Error('匹配路径 · ' + prefixIssue.value)
     route.pathPrefix = draft.pathPrefix
     route.priority = draft.priority
-    route.methods = [...new Set(methods.value.toUpperCase().split(/[,，\s]+/).filter(Boolean))]
-    if (route.methods.some(m => !/^[A-Z][A-Z0-9_-]*$/.test(m))) throw new Error('请用逗号分隔 HTTP 方法。')
-    route.headers = readPairs(headers.value, 'header')
-    route.query = readPairs(query.value, 'query')
-    if (route.methods.length > 32 || route.methods.some(m => m.length > 32) ||
-      Object.keys(route.headers).length > 32 || Object.keys(route.query).length > 32)
-      throw new Error('方法、请求头与查询条件各限 32 个，方法名限 32 字符。')
+    if (aggregating.value) {
+      Object.assign(route, aggregateOptions(draft.aggregate, config.value.services))
+    } else {
+      route.methods = [...new Set(methods.value.toUpperCase().split(/[,，\s]+/).filter(Boolean))]
+      if (route.methods.some(m => !/^[A-Z][A-Z0-9_-]*$/.test(m))) throw new Error('请用逗号分隔 HTTP 方法。')
+      route.headers = readPairs(headers.value, 'header')
+      route.query = readPairs(query.value, 'query')
+      if (route.methods.length > 32 || route.methods.some(m => m.length > 32) ||
+        Object.keys(route.headers).length > 32 || Object.keys(route.query).length > 32)
+        throw new Error('方法、请求头与查询条件各限 32 个，方法名限 32 字符。')
+    }
     route.policyIds = [...draft.policyIds]
   } else {
     route.pathPrefix = ''
@@ -129,7 +177,7 @@ function build(): Route {
 function submit() {
   try {
     const candidate = build()
-    const policy = prepareRoutePolicy(config.value, candidate, needsPolicy.value ? newPolicy : undefined)
+    const policy = prepareRoutePolicy(config.value, candidate, needsPolicy.value ? newPolicy.value : undefined)
     if (policy) candidate.policyIds.push(policy.id)
     emit('save', candidate, policy)
   } catch (err) {
@@ -164,10 +212,11 @@ function submit() {
       <template v-else>
         <div v-if="http || tls" :class="{ 'net-grid': http }">
           <label>{{ tls ? 'SNI 域名' : '域名' }}
-            <input v-model.trim="draft.host" placeholder="api.example.com" required maxlength="253">
+            <input v-model.trim="draft.host" placeholder="api.example.com" required maxlength="253" :aria-invalid="!!draft.host && !!hostIssue">
           </label>
           <div v-if="http" class="path-field">
-            <div v-if="action !== 'ai'" role="group" aria-label="路径匹配方式" class="match-options">
+            <span v-if="aggregating">精确路径 · GET</span>
+            <div v-else-if="action !== 'ai'" role="group" aria-label="路径匹配方式" class="match-options">
               <button type="button" :aria-pressed="!exact" @click="draft.exactPath=false">路径前缀</button>
               <button type="button" :aria-pressed="exact" @click="draft.exactPath=true">精确路径</button>
             </div>
@@ -175,37 +224,41 @@ function submit() {
             <input v-model.trim="draft.pathPrefix" :aria-label="exact ? '精确路径' : '路径前缀'" required placeholder="/api">
           </div>
         </div>
-        <p v-if="http || tls" class="net-note">
+        <p v-if="aggregating" class="net-note">只接受精确域名或 IP。GET 请求须使用精确路径，不能带查询串或正文。</p>
+        <p v-else-if="http || tls" class="net-note">
           *.example.com 匹配一级子域名，* 接收任意域名。
           {{ tls ? 'TLS 透传由后端终止加密。' : exact ? '精确路径 /api 仅匹配 /api，查询参数可另设条件。' : '前缀 /api 匹配 /api 和 /api/orders，不匹配 /apix。' }}
         </p>
+        <p v-if="draft.host && hostIssue" class="net-error">{{ hostIssue }}</p>
         <p v-if="http && prefixIssue" class="net-error">{{ prefixIssue }}</p>
         <template v-if="http">
           <details :open="advanced" @toggle="advanced = ($event.target as HTMLDetailsElement).open">
-            <summary><SlidersHorizontal :size="15"/>高级匹配条件与优先级<ChevronDown :size="15"/></summary>
+            <summary><SlidersHorizontal :size="15"/>{{ aggregating ? '请求方法与优先级' : '高级匹配条件与优先级' }}<ChevronDown :size="15"/></summary>
             <div class="net-grid conditions">
               <label>请求方法
-                <input v-model="methods" placeholder="GET, POST · 留空不限">
+                <input v-if="aggregating" value="GET" readonly>
+                <input v-else v-model="methods" placeholder="GET, POST · 留空不限">
               </label>
               <label>优先级
                 <input v-model.number="draft.priority" type="number" min="-2147483648" max="2147483647" required>
               </label>
-              <label>请求头 · 每行一项
+              <label v-if="!aggregating">请求头 · 每行一项
                 <textarea v-model="headers" rows="3" placeholder="X-Region: cn" spellcheck="false"></textarea>
               </label>
-              <label>查询参数 · 每行一项
+              <label v-if="!aggregating">查询参数 · 每行一项
                 <textarea v-model="query" rows="3" placeholder="version=2" spellcheck="false"></textarea>
               </label>
             </div>
           </details>
           <div class="trace">
             <label class="net-check"><input v-model="draft.requestId" type="checkbox" aria-describedby="trace-hint">生成请求 ID</label>
-            <p id="trace-hint" class="net-note">网关生成 X-Request-ID，写入回源请求、响应和访问日志，便于排查同一次请求。</p>
+            <p v-if="aggregating" id="trace-hint" class="net-note">X-Request-ID 用于聚合响应和访问日志，不发给各源。</p>
+            <p v-else id="trace-hint" class="net-note">网关生成 X-Request-ID，写入回源请求、响应和访问日志，便于排查同一次请求。</p>
           </div>
           <h3 class="net-subtitle"><GitFork :size="16"/>流量去向</h3>
           <div class="choice" role="group" aria-label="路由动作">
             <button v-for="(item, key) in options" :key="key" type="button"
-              :aria-pressed="key === draft.action" @click="draft.action = key; error=''">
+              :aria-pressed="key === draft.action" @click="selectAction(key)">
               <component :is="item.icon" :size="15" aria-hidden="true"/>{{ item.name }}
             </button>
           </div>
@@ -213,6 +266,14 @@ function submit() {
         <div v-if="draft.affinity && (!http || action !== 'proxy')" class="net-error incompatible" role="alert">
           <span>{{ groupingIssue }}切回原设置，或移除分组后再保存。</span>
           <button type="button" class="btn" @click="draft.affinity = undefined; error = ''">移除分组设置</button>
+        </div>
+        <div v-if="detached" class="net-error incompatible" role="alert">
+          <span>当前动作不支持聚合。请切回原设置，或移除聚合设置后再保存。</span>
+          <button type="button" class="btn" @click="removeAggregate">移除聚合设置</button>
+        </div>
+        <div v-if="incompatibleMatch" class="net-error incompatible" role="alert">
+          <span>聚合只匹配 GET。请移除原请求头、查询条件及其他方法，或切回原动作。</span>
+          <button type="button" class="btn" @click="resetMatch">清除冲突条件</button>
         </div>
         <template v-if="action === 'proxy'">
           <label>上游服务
@@ -277,18 +338,11 @@ function submit() {
           <label class="net-check"><input v-model="draft.spa" type="checkbox">HTML 导航未命中时回退到 index.html</label>
           <label class="net-check"><input v-model="draft.stripPrefix" type="checkbox">查找文件时去掉匹配的路径前缀</label>
         </template>
+        <template v-else-if="aggregating">
+          <AggregateForm v-if="draft.aggregate" v-model="draft.aggregate" :services="services"/>
+        </template>
         <template v-else-if="action === 'ai'">
           <p class="net-note">通过 OpenAI 兼容接口接入模型。绑定业务调用方或单密钥策略，并在「AI 网关」中配置至少一个模型部署后统一发布。</p>
-          <template v-if="needsPolicy">
-            <h3 class="net-subtitle"><KeyRound :size="16"/>同步创建调用方密钥策略</h3>
-            <div class="net-grid">
-              <label>策略标识<input v-model.trim="newPolicy.id" required maxlength="64" spellcheck="false"></label>
-              <label>调用密钥环境变量名
-                <input v-model.trim="newPolicy.apiKeyEnv" required maxlength="128" placeholder="GATEPINE_KEY_CHAT" autocomplete="off" spellcheck="false">
-              </label>
-            </div>
-            <p class="net-note">仅填写网关进程读取的变量名。调用方通过 Bearer 或 X-API-Key 提交密钥，供应商凭据另在模型部署中配置。</p>
-          </template>
         </template>
         <template v-else>
           <label>重定向地址
@@ -301,9 +355,20 @@ function submit() {
           </label>
           <p v-if="code === 301 || code === 308" class="net-note">永久跳转可能被浏览器长期缓存，正式切换前可用临时状态码验证。</p>
         </template>
+        <template v-if="needsPolicy">
+          <h3 class="net-subtitle"><KeyRound :size="16"/>同步创建调用方密钥策略</h3>
+          <div class="net-grid">
+            <label>策略标识<input v-model.trim="newPolicy.id" required maxlength="64" spellcheck="false"></label>
+            <label>调用密钥环境变量名
+              <input v-model.trim="newPolicy.apiKeyEnv" required maxlength="128" :placeholder="aggregating ? 'GATEPINE_KEY_SHOP' : 'GATEPINE_KEY_CHAT'" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+          <p v-if="aggregating" class="net-note">仅填写网关进程读取的变量名。调用方通过 X-API-Key 提交密钥，网关不会把密钥发给聚合源。</p>
+          <p v-else class="net-note">仅填写网关进程读取的变量名。调用方通过 Bearer 或 X-API-Key 提交密钥，供应商凭据另在模型部署中配置。</p>
+        </template>
         <template v-if="http && config.policies.length">
           <h3 class="net-subtitle"><ShieldCheck :size="16"/>绑定策略</h3>
-          <p v-if="action === 'ai' && !needsPolicy" class="net-note">请选择带密钥图标的策略。业务调用方与单密钥策略不能混用。</p>
+          <p v-if="needsAuth && !needsPolicy" class="net-note">请选择带密钥图标的策略。业务调用方与单密钥策略不能混用。</p>
           <p v-if="action === 'proxy' && draft.affinity?.source === 'consumer'" class="net-note">
             按调用方保持节点需要绑定一项标有调用方数量的策略。
           </p>
@@ -314,6 +379,7 @@ function submit() {
               <small v-if="p.consumers?.length">{{ p.consumers.length }} 个调用方</small>
             </label>
           </div>
+          <p v-if="policyIssue" class="net-error">{{ policyIssue }}</p>
         </template>
       </template>
     </div>
@@ -329,7 +395,7 @@ function submit() {
         <li>
           <span>{{ http ? '域名与路径' : tls ? 'SNI 域名' : '匹配方式' }}</span>
           <b>{{ http || tls ? (draft.host || '待填写域名') + (http ? draft.pathPrefix : '') : '按端口' }}</b>
-          <small v-if="http">{{ exact ? '精确路径' : '路径前缀' }} · {{ methods.trim().toUpperCase() || '所有方法' }} · 优先级 {{ draft.priority }}</small>
+          <small v-if="http">{{ exact ? '精确路径' : '路径前缀' }} · {{ aggregating ? 'GET' : methods.trim().toUpperCase() || '所有方法' }} · 优先级 {{ draft.priority }}</small>
           <small v-if="http && draft.requestId">关联 X-Request-ID</small>
         </li>
         <li>
@@ -346,6 +412,16 @@ function submit() {
           <small v-if="draft.affinity && !groupingIssue" class="grouping">{{ affinityLabel(draft.affinity, rollout) }}</small>
         </li>
       </ol>
+      <template v-if="aggregating && draft.aggregate">
+        <div class="rewrite-sample">
+          <span>响应字段与读取路径</span>
+          <code v-for="(s,i) in draft.aggregate.sources" :key="i">
+            {{ s.name || '源 ' + (i+1) }} · {{ s.required === false ? '可选' : '必需' }}<br>
+            {{ s.serviceId || '待选择服务' }}{{ s.path }}
+          </code>
+        </div>
+        <p class="net-note">所有源均需通过服务 IP 访问控制，包括可选源。网关只向各源发送固定路径的 GET，不转发调用方凭据。</p>
+      </template>
       <template v-if="http && action === 'proxy'">
         <div v-if="!prefixIssue && !rewriteIssue" class="rewrite-sample">
           <span>路径示例 · 保留查询参数</span>
@@ -364,7 +440,7 @@ function submit() {
     <div class="net-foot">
       <div v-if="error" class="net-error" role="alert">{{ error }}</div>
       <button type="button" class="btn" @click="emit('cancel')">取消</button>
-      <button type="submit" class="btn primary" :disabled="!protocol || !!groupingIssue || (action === 'proxy' && !services.length)">保存到草案</button>
+      <button type="submit" class="btn primary" :disabled="!protocol || !!groupingIssue || detached || incompatibleMatch || (action === 'proxy' && !services.length)">保存到草案</button>
     </div>
   </form>
 </template>
@@ -409,8 +485,9 @@ textarea{font:13px/1.6 ui-monospace,monospace;resize:vertical}
 .policies .net-check{padding:7px 9px;border-radius:8px;background:var(--hover)}
 .policies svg,.policies .net-check:has(:checked){color:var(--blue)}
 .policies .net-check:has(:checked){background:var(--net-tone)}
-@media(max-width:520px){
-  .choice{display:grid;grid-template-columns:1fr 1fr}
+@media(max-width:560px){
+  .choice{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .choice button:last-child{grid-column:1/-1}
   .net-foot .net-error{flex-basis:100%}
 }
 </style>

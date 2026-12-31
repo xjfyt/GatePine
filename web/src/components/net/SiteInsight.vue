@@ -11,6 +11,7 @@ import { requestNavigation } from '../overview/requestFocus'
 import { address, collectSites, describeTarget, routeBehavior, type Site } from './resources'
 import { siteCoverage, siteReadings, siteResources, type CertificateInfo } from './siteInsight'
 import SiteCopy from './SiteCopy.vue'
+import SourceList from './SourceList.vue'
 import TrafficSplit from './TrafficSplit.vue'
 
 const props = defineProps<{ ctx: Context, site: Site, published?: Config, copying: boolean }>()
@@ -156,6 +157,7 @@ watch([() => props.site.id, () => props.ctx.revision, request], async (_, __, on
           </div>
           <div>{{ r.id }} <span v-if="r.note" class="rule-note">· {{ r.note }}</span></div>
           <p>{{ routeBehavior(r) }} → {{ target(r) }}</p>
+          <SourceList v-if="r.aggregate" :value="r.aggregate"/>
           <p v-if="r.requestId || r.policyIds.length">
             {{ r.requestId ? '生成请求 ID　' : '' }}{{ r.policyIds.length ? '策略　' + r.policyIds.join(' → ') : '' }}
           </p>

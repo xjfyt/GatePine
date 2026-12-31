@@ -78,6 +78,22 @@ test('site resource references separate AI deployments from the copy preview', (
   assert.deepEqual(planned.targets,[])
 })
 
+test('aggregate site copies retain shared services with independent source paths and live node data', () => {
+  const sources = [{name:'items',serviceId:'api',path:'/items'},{name:'news',serviceId:'trial',path:'/news',required:false}]
+  const rule = {id:'shop',host:route.host,listenerId:'web',action:'aggregate',aggregate:{sources},policyIds:['team']}
+  const config = {...cfg,routes:[rule]}
+  const [site] = collectSites(config)
+  assert.deepEqual([...siteResources(site.routes,config,false).services],['api','trial'])
+  const copy = copySiteDraft(config,site,'other.example.org',true)
+  copy.routes[1].aggregate.sources[0].path='/later'
+  assert.equal(rule.aggregate.sources[0].path,'/items')
+  assert.equal(copy.services,config.services)
+  const health = [{service:'trial',healthy:true},{service:'api',healthy:false},{service:'models',healthy:true}]
+  const readings = siteReadings(site,config,1,{revision:1,logs:[],health},failed)
+  assert.equal(readings.serving,1)
+  assert.deepEqual(readings.nodes,health.slice(0,2))
+})
+
 test('receipt samples and service scheduling reflect only the selected published site and revision', () => {
   const metrics = {
     revision:8,

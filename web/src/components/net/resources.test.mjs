@@ -215,6 +215,37 @@ test('service usage deduplicates routed deployments while keeping each deletion 
   assert.equal(resourceLinks(config).byRoute.size, 0)
 })
 
+test('all aggregate sources block deletion and multiple paths on one service count once', () => {
+  const aggregate = {sources:[
+    {name:'catalog',serviceId:'stable',path:'/items'},
+    {name:'notice',serviceId:'stable',path:'/notice',required:false},
+    {name:'extra',serviceId:'more',path:'/extra',required:false},
+  ]}
+  const route = {id:'home',action:'aggregate',listenerId:'web',aggregate,policyIds:[]}
+  const cfg = {...config,routes:[route,split]}
+  const links = resourceLinks(cfg)
+  assert.deepEqual([...links.perService.get('stable')],[route,split])
+  assert.deepEqual([...links.perService.get('more')],[route])
+  assert.deepEqual(links.perListener.get('web'),[route,split])
+  assert.equal(describeTarget(route),'catalog + notice + extra')
+  assert.match(routeBehavior(route),/JSON 聚合.*3/)
+  assert.throws(()=>prepareRoutePolicy(cfg,route),/JSON 聚合.*API Key/)
+  const key = {id:'readers',apiKeyEnv:'GATEPINE_KEY_SHOP'}
+  assert.equal(prepareRoutePolicy(cfg,route,key).apiKeyEnv,key.apiKeyEnv)
+  for (const policy of [key,{id:'readers',consumers:[{id:'shop'}]}])
+    assert.equal(prepareRoutePolicy({...cfg,policies:[policy]}, {...route,policyIds:['readers']}),undefined)
+})
+
+test('opted-in source ports conflict with every TCP listener but allow UDP and ordinary services', () => {
+  const service = {...live,aggregatePaths:['/items'],endpoints:[{host:'192.0.2.8',port:8001}]}
+  const draft = {...config,services:[service]}
+  const candidate = {...listener,id:'other',port:8001,bind:'127.0.0.1'}
+  for (const protocol of ['http','https','tls','tcp'])
+    assert.match(checkListener({...candidate,protocol},draft), /聚合服务 stable/)
+  assert.equal(checkListener({...candidate,protocol:'udp'},draft), '')
+  assert.equal(checkListener(candidate,{...draft,services:[{...service,aggregatePaths:[]}]}), '')
+})
+
 test('consumer policies protect AI routes and conflict with other key sources on every route', () => {
   const policies = [
     {id:'alpha',consumers:[{id:'a'}]},

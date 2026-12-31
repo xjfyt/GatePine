@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef } from 'vue'
-import { Activity, ArrowDownUp, ChevronDown, Gauge, GitFork, Plus, RefreshCw, Route, Server, ShieldCheck, Trash2 } from 'lucide-vue-next'
+import { Activity, ArrowDownUp, ChevronDown, Gauge, GitFork, GitMerge, Plus, RefreshCw, Route, Server, ShieldCheck, Trash2 } from 'lucide-vue-next'
 import type { Config, Context, GatewayMetrics, Service } from '../../types'
 import { serviceIssue } from '../ai/targets'
-import { address, checkService, httpService, parseIpList } from './resources'
+import { address, checkService, httpService, parseIpList, validAddress } from './resources'
+import { aggregateServiceIssue, withAggregatePaths } from './Aggregate'
 import { allocation, publishedHealth, serviceDraft, type Sample } from './ServiceLifecycle'
 
 const props = defineProps<{ config: Config, initial?: Service, published?: Config, ctx?: Context }>()
@@ -14,6 +15,8 @@ const value = ref<Service>(props.initial ? JSON.parse(JSON.stringify(props.initi
 })
 const allowInput = ref(value.value.allowIps?.join('\n') ?? '')
 const denyInput = ref(value.value.denyIps?.join('\n') ?? '')
+const pathInput = ref(value.value.aggregatePaths?.join('\n') ?? '')
+const permissions = ref<HTMLDetailsElement>()
 value.value.maxInFlight ??= 0
 value.value.responseIdleMs ??= 0
 value.value.attemptTimeoutMs ??= 0
@@ -27,7 +30,9 @@ const submitted = ref(false)
 const deployments = computed(() => (props.config.aiTargets ?? []).filter(t => t.serviceId === value.value.id))
 const linked = computed(() => {
   const ids = new Set(deployments.value.map(t => t.routeId))
-  return props.config.routes.filter(r => (value.value.id && (r.serviceId === value.value.id || r.canaryServiceId === value.value.id)) || ids.has(r.id))
+  const id = value.value.id
+  return props.config.routes.filter(r => ids.has(r.id) || (id && (r.serviceId === id || r.canaryServiceId === id ||
+    r.aggregate?.sources.some(s => s.serviceId === id))))
 })
 const protocolHelp: Record<string,string> = {
   http:'支持网站、API、WebSocket 和 SSE。gRPC 回源请选择 H2C 或支持 HTTP/2 的 HTTPS。',
@@ -39,13 +44,14 @@ const protocolHelp: Record<string,string> = {
 const http = computed(() => httpService(value.value))
 const noteSize = computed(() => [...(value.value.note ?? '')].length)
 const singleNode = computed(() => deployments.value.some(t => t.keyEnv))
-const draft = computed(() => serviceDraft({
+const draft = computed(() => withAggregatePaths(serviceDraft({
   ...value.value, note:value.value.note ?? '', allowIps:allow.value, denyIps:deny.value,
-}, webPath.value, tcpPath.value))
+}, webPath.value, tcpPath.value),pathInput.value))
+const permissionIssue = computed(() => aggregateServiceIssue(draft.value, props.config.listeners, linked.value, validAddress))
 const budget = computed(() => value.value.timeoutMs || 30000)
 const error = computed(() => {
   if (!submitted.value) return ''
-  const issue = checkService(draft.value, props.config, props.initial?.id)
+  const issue = checkService(draft.value, props.config, props.initial?.id) || permissionIssue.value
   if (issue) return issue
   for (const target of deployments.value) {
     const reason = serviceIssue(draft.value, target.keyEnv)
@@ -113,6 +119,7 @@ function changeProtocol() {
 function save() {
   submitted.value = true
   if (acl.value && /^(黑|白)名单/.test(error.value)) acl.value.open = true
+  if (permissions.value && permissionIssue.value) permissions.value.open = true
   if (!error.value) emit('save', draft.value)
 }
 </script>
@@ -248,7 +255,22 @@ function save() {
         </div>
         <p v-if="value.maxInFlight || value.responseIdleMs" class="net-note">填 0 关闭对应限制。WebSocket 升级后仅占用并发名额。</p>
       </section>
-      <details ref="acl" class="acl" :open="!!(initial?.allowIps?.length || initial?.denyIps?.length)">
+      <details v-if="['http','https'].includes(value.protocol) || pathInput || initial?.aggregatePaths?.length"
+        ref="permissions" class="accordion permissions" :open="!!initial?.aggregatePaths?.length">
+        <summary>
+          <GitMerge :size="16" aria-hidden="true"/>聚合读取许可
+          <span>{{ draft.aggregatePaths?.length ? draft.aggregatePaths.length + ' / 16 条路径' : '未开放' }}</span>
+          <ChevronDown :size="15" aria-hidden="true"/>
+        </summary>
+        <label>允许聚合读取的路径
+          <textarea v-model="pathInput" rows="3" spellcheck="false" autocapitalize="off" aria-label="允许聚合读取的路径"
+            placeholder="/v1/catalog&#10;/notice" aria-describedby="permission-guide"></textarea>
+        </label>
+        <p id="permission-guide" class="net-note">每行一条精确路径，每条最多 256 字节。留空关闭。聚合只执行入口路由的认证，请确认调用方可读取完整响应。</p>
+        <p class="net-note">请使用固定单播 IP，避开管理端口及所有 TCP 监听端口。关闭重试、原始 Host 转发和推理标记。HTTPS 还需填写回源 TLS 校验名。</p>
+        <p v-if="permissionIssue && !submitted" class="net-error">{{ permissionIssue }}</p>
+      </details>
+      <details ref="acl" class="acl accordion" :open="!!(initial?.allowIps?.length || initial?.denyIps?.length)">
         <summary>
           <ShieldCheck :size="16" aria-hidden="true"/> 服务 IP 访问控制
           <span>白名单 {{ allow.length }} · 黑名单 {{ deny.length }}</span>
@@ -284,7 +306,7 @@ function save() {
       <div v-if="linked.length" class="impact">
         <strong>{{ linked.length }} 条路由</strong>
         <div v-for="r in linked.slice(0,3)" :key="r.id" :title="r.note ? r.id + ' · ' + r.note : r.id">
-          {{ r.note || r.id }}<template v-if="r.canaryServiceId === value.id"> · 灰度 {{ r.canaryPercent }}%</template>
+          {{ r.note || r.id }}<template v-if="r.aggregate"> · JSON 聚合</template><template v-else-if="r.canaryServiceId === value.id"> · 灰度 {{ r.canaryPercent }}%</template>
         </div>
         <small v-if="linked.length > 3">另有 {{ linked.length - 3 }} 条</small>
       </div>
@@ -308,9 +330,9 @@ function save() {
 </template>
 
 <style scoped>
-.note-label,.net-node-heading,.service-flags,.acl summary{display:flex;align-items:center;gap:8px}
+.note-label,.net-node-heading,.service-flags,.accordion summary{display:flex;align-items:center;gap:8px}
 .note-label,.net-node-heading{justify-content:space-between}
-.note-label span,.acl summary span{font-size:12px;font-weight:450;color:var(--net-muted)}
+.note-label span,.accordion summary span{font-size:12px;font-weight:450;color:var(--net-muted)}
 .net-nodes{border-block:1px solid var(--subline);padding:14px 0 16px;display:grid;gap:10px}
 .net-node-heading{flex-wrap:wrap}
 .net-node-heading h3 span{border-radius:6px;padding:1px 7px;font-size:12px;background:var(--net-tone);color:var(--net-accent)}
@@ -340,16 +362,16 @@ function save() {
 .isolation h3 span,.isolation small,.isolation .net-note{color:var(--net-muted);font-weight:400;font-size:12px;line-height:1.55}
 .isolation h3 span{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--net-accent)}
 .isolation small{display:block;margin-top:6px}
-.acl{border:1px solid var(--net-stroke);border-radius:10px;padding:12px 14px}
-.acl summary{font-size:13px;font-weight:550;cursor:pointer;list-style:none}
-.acl summary::-webkit-details-marker{display:none}
-.acl summary svg{color:var(--net-accent)}
-.acl summary svg:last-child{transition:transform .18s;color:var(--net-muted)}
-.acl summary span{margin-left:auto}
-.acl[open] summary{margin-bottom:12px}
-.acl[open] summary svg:last-child{transform:rotate(180deg)}
-.acl textarea{font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;resize:vertical}
-.acl p{margin-top:8px;font-size:12px}
+.accordion{border:1px solid var(--net-stroke);border-radius:10px;padding:12px 14px}
+.accordion summary{font-size:13px;font-weight:550;cursor:pointer;list-style:none}
+.accordion summary::-webkit-details-marker{display:none}
+.accordion summary svg{color:var(--net-accent)}
+.accordion summary svg:last-child{transition:transform .18s;color:var(--net-muted)}
+.accordion summary span{margin-left:auto}
+.accordion[open] summary{margin-bottom:12px}
+.accordion[open] summary svg:last-child{transform:rotate(180deg)}
+.accordion textarea{font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;resize:vertical}
+.accordion p{margin-top:8px;font-size:12px}
 .net-rail{gap:12px}
 .net-rail .net-subtitle{margin-top:6px;padding-top:16px;border-color:#dde6f5}
 .allocation{padding:12px 13px;border:1px solid var(--net-stroke);border-radius:11px;background:white;box-shadow:var(--shadow)}
@@ -381,8 +403,8 @@ function save() {
 }
 @media(max-width:420px){
   .read-nodes{order:1;flex-basis:100%;justify-content:center;min-height:34px;background:var(--net-tone)}
-  .acl summary{flex-wrap:wrap}
-  .acl summary span{order:1;margin-left:24px;width:100%}
-  .acl summary svg:last-child{margin-left:auto}
+  .accordion summary{flex-wrap:wrap}
+  .accordion summary span{order:1;margin-left:24px;width:100%}
+  .accordion summary svg:last-child{margin-left:auto}
 }
 </style>

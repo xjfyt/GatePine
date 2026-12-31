@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { actions, outcomes, sources, type Simulation } from './samples'
 import { affinityLabel } from '../net/affinity'
+import SourceList from '../net/SourceList.vue'
 defineProps<{ result:Simulation, compare?:boolean }>()
 </script>
 
@@ -10,9 +11,9 @@ defineProps<{ result:Simulation, compare?:boolean }>()
       <b>{{ result.routeId || '未匹配路由' }}</b>
       <p v-if="result.routeId">
         {{ actions[result.action] || result.action }} {{ result.redirectCode || '' }}
-        <code v-if="!result.canaryPercent">{{ result.target }}</code>
+        <code v-if="!result.canaryPercent && !result.aggregate">{{ result.target }}</code>
       </p>
-      <p v-if="result.path && result.action!=='redirect'">最终路径 <code>{{ result.path }}</code></p>
+      <p v-if="result.path && result.action!=='redirect'">{{ result.aggregate ? '入口路径' : '最终路径' }} <code>{{ result.path }}</code></p>
     </template>
     <p v-if="result.peerSource || result.policyIds?.length" class="source">
       {{ sources[result.peerSource] }}
@@ -25,10 +26,12 @@ defineProps<{ result:Simulation, compare?:boolean }>()
       <p v-else-if="result.canaryServiceId">未确定候选服务。请核对样例 IP、转发链和主服务访问规则。</p>
       <p v-if="result.affinity.sticky && result.affinity.source !== 'consumer'">节点由在线健康状态和权重决定。</p>
     </div>
+    <SourceList v-if="result.aggregate" :value="result.aggregate"/>
     <div v-for="(branch,i) in result.branches" :key="i" class="branch"
       :class="{ candidate:branch.serviceId === result.affinity?.candidateServiceId && !!branch.serviceId }">
       <div class="status">
-        <span v-if="result.branches.length>1">{{ i?'灰度':'主服务' }} {{ branch.serviceId }} · {{ branch.percent }}%</span>
+        <span v-if="result.aggregate">父请求</span>
+        <span v-else-if="result.branches.length>1">{{ i?'灰度':'主服务' }} {{ branch.serviceId }} · {{ branch.percent }}%</span>
         <span class="badge" :class="{'bad':branch.outcome==='deny','warn':branch.outcome==='unknown','ok':branch.outcome==='pass'}">
           {{ branch.status || '' }} {{ outcomes[branch.outcome] || branch.outcome }}
         </span>

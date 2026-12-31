@@ -81,6 +81,7 @@ export function copySiteDraft(config: Config, source: Site, input: string, confi
 }
 
 export function describeTarget(route: Route) {
+  if (route.aggregate) return route.aggregate.sources.map(s => s.name).join(' + ')
   if (route.action === 'ai') return 'AI 网关'
   if (route.action === 'static') return route.mount
   if (route.action === 'redirect') return route.redirect
@@ -182,6 +183,7 @@ function checkIpList(entries: string[], label: string) {
 }
 
 export function routeBehavior(r: Route) {
+  if (r.aggregate) return 'JSON 聚合 · ' + r.aggregate.sources.length + ' 个来源'
   if (r.action === 'ai') return '按模型别名分配'
   if (r.action === 'redirect') return '重定向 ' + (r.redirectCode || 307)
   const type = r.action === 'static' ? '静态目录' : '代理'
@@ -274,6 +276,10 @@ export function checkListener(value: Listener, config: Config, original?: string
   }
   if (!validAddress(value.bind)) return '请填写有效的 IPv4 或 IPv6 监听地址，不含端口。'
   if (!inRange(value.port, 1)) return '监听端口须在 1–65535 之间。'
+  if (value.protocol !== 'udp') {
+    const source = config.services.find(s => s.aggregatePaths?.length && s.endpoints.some(e => e.port === value.port))
+    if (source) return '端口与聚合服务 ' + source.id + ' 的节点相同，请更换监听端口。'
+  }
   if (!inRange(value.maxConnections, 0, 1000000)) return '连接上限应为 0–1,000,000 的整数。'
   if (value.protocol === 'https' && !value.certificateIds.length) return '请至少绑定一张证书。'
   if (value.protocol === 'https' && value.certificateIds.some(id => !config.certificates.some(c => c.id === id))) {
@@ -346,7 +352,7 @@ export function aiApiPath(prefix: string, operation = 'chat/completions') {
   return (prefix === '/' ? '' : prefix) + '/v1/' + operation
 }
 
-/** An empty gateway can create its first consumer policy with its first AI route. */
+/** A new AI or aggregate route can create its first consumer policy inline. */
 export function prepareRoutePolicy(config: Config, route: Route, create?: Pick<Policy,'id'|'apiKeyEnv'>): Policy | undefined {
   if (route.action !== 'ai' && config.aiTargets?.some(t => t.routeId === route.id))
     throw new Error('该路由仍有模型部署，请先在 AI 网关中解除关联。')
@@ -361,12 +367,14 @@ export function prepareRoutePolicy(config: Config, route: Route, create?: Pick<P
   if (groups.length > 1 || (groups.length && (keys.size || create)))
     throw new Error('同一路由只能绑定一项业务调用方策略，且不可与单密钥策略混用。')
   if (keys.size > 1) throw new Error('同一路由只能绑定一种调用密钥。')
-  if (route.action !== 'ai') return
-  if (Object.keys(route.query).length) throw new Error('AI 接口不接受查询参数，请清空高级匹配中的查询条件。')
-  if (route.methods.length && !route.methods.some(m => m === 'GET' || m === 'POST'))
-    throw new Error('AI 接口需要允许 GET 或 POST，请检查高级匹配中的请求方法。')
+  if (route.action !== 'ai' && route.action !== 'aggregate') return
+  if (route.action === 'ai') {
+    if (Object.keys(route.query).length) throw new Error('AI 接口不接受查询参数，请清空高级匹配中的查询条件。')
+    if (route.methods.length && !route.methods.some(m => m === 'GET' || m === 'POST'))
+      throw new Error('AI 接口需要允许 GET 或 POST，请检查高级匹配中的请求方法。')
+  }
   if (keys.size || groups.length) return
-  if (!create) throw new Error('请为 AI 路由绑定业务调用方或 API Key 策略。')
+  if (!create) throw new Error('请为 ' + (route.action === 'ai' ? 'AI' : 'JSON 聚合') + ' 路由绑定业务调用方或 API Key 策略。')
   const issue = checkId(create.id, config.policies)
   if (issue) throw new Error('调用策略 · ' + issue)
   if (!/^GATEPINE_KEY_[A-Z0-9_]{1,115}$/.test(create.apiKeyEnv))
@@ -377,7 +385,7 @@ export function prepareRoutePolicy(config: Config, route: Route, create?: Pick<P
   }
 }
 
-/** Resolve indirect AI references once. Several deployments may share one service and route. */
+/** Several deployments or source paths may share one service and route. */
 export function resourceLinks(config: Config) {
   const routes = new Map(config.routes.map(r => [r.id, r]))
   const perService = new Map<string, Set<Route>>()
@@ -389,6 +397,7 @@ export function resourceLinks(config: Config) {
   for (const route of config.routes) {
     if (route.serviceId) add(route.serviceId, route)
     if (route.canaryServiceId) add(route.canaryServiceId, route)
+    if (route.aggregate) for (const source of route.aggregate.sources) add(source.serviceId, route)
     if (!perListener.has(route.listenerId)) perListener.set(route.listenerId, [])
     perListener.get(route.listenerId)!.push(route)
   }

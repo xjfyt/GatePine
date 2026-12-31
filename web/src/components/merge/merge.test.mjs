@@ -111,6 +111,26 @@ test('dangling canary, policy, listener, certificate, AI route and service refer
     ['路由 · home → 策略 · log','路由 · second → 策略 · log'])
 })
 
+test('combining a new aggregate reader with removal of its service or path fails closed',()=>{
+  const service={...origin,aggregatePaths:['/items','/news']}
+  const base={...initial,services:[service],routes:[]}
+  const sources=[{name:'items',serviceId:'api',path:'/items'},{name:'news',serviceId:'api',path:'/news',required:false}]
+  const draft={...base,routes:[{...route,serviceId:'',action:'aggregate',aggregate:{sources}}]}
+  for (const services of [[],[{...service,aggregatePaths:['/items']}],[origin]]) {
+    const result=compare(base,draft,{...base,services})(pick())
+    assert.equal(result.config,undefined)
+    assert.match(result.problem,/home.*api/)
+  }
+  const live={...base,services:[{...service,maxInFlight:20}]}
+  const plan=compare(base,draft,live)(pick())
+  assert.deepEqual(plan.review,['路由 · home → 服务 · api'])
+  assert.deepEqual(plan.config.routes,draft.routes)
+  for (const aggregate of [null,{}, {sources:[{}]}, {sources:[null]}]) {
+    const malformed={...draft,routes:[{...draft.routes[0],aggregate}]}
+    assert.match(compare(base,malformed,live)(pick()).problem,/聚合/)
+  }
+})
+
 test('reject duplicate, unknown, malformed and deeply nested input; retain literal object keys safely',()=>{
   for (const invalid of [
     {...initial,policies:[{id:'a'},{id:'a'}]}, {...initial,listeners:undefined}, {...initial,unknown:[]},

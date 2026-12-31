@@ -5,7 +5,7 @@ import { address, aiApiPath, validAddress } from './resources'
 import { readPairs, writePairs } from './pairs'
 import TrafficSplit from './TrafficSplit.vue'
 import { tasks, operations } from '../ai/targets'
-import { actions, type Sample, type Simulation } from '../simulation/samples'
+import { actions, sampleTarget, type Sample, type Simulation } from '../simulation/samples'
 import ComparePanel from '../simulation/ComparePanel.vue'
 import Decision from '../simulation/Decision.vue'
 
@@ -54,26 +54,12 @@ function example():Sample {
     listenerId:input.listenerId,
     host:http.value || tls.value ? input.host : '',
     method:http.value ? input.method.toUpperCase() : '',
-    path:http.value ? input.path : '/',
+    ...sampleTarget(http.value ? input.path : '/', http.value ? readPairs(input.query,'query') : {}),
     headers:http.value ? readPairs(input.headers,'header') : {},
-    query:http.value ? readPairs(input.query,'query') : {},
   }
   if (input.peerIp) {
     if (!validAddress(input.peerIp)) throw new Error('请填写有效的直连 IP，不带端口或网段。')
     sample.peerIp = input.peerIp
-  }
-  if (!sample.path.startsWith('/') || /[\s#]/.test(sample.path))
-    throw new Error('路径应以 / 开头，不含空格与片段。')
-  const mark = sample.path.indexOf('?')
-  if (mark !== -1) {
-    const params = new URLSearchParams(sample.path.slice(mark + 1))
-    const entries = new Map(Object.entries(sample.query))
-    params.forEach((value,key) => {
-      if (entries.has(key)) throw new Error('重复的查询参数 ' + key)
-      entries.set(key,value)
-    })
-    sample.path = sample.path.slice(0,mark)
-    sample.query = Object.fromEntries(entries)
   }
   return sample
 }
@@ -169,9 +155,9 @@ async function simulate() {
           <dd><TrafficSplit :primary="result.target" :canary="result.canaryServiceId" :percent="result.canaryPercent"/></dd>
           <template v-if="canary?.note"><dt>灰度备注</dt><dd>{{ canary.note }}</dd></template>
         </template>
-        <template v-else><dt>目标</dt><dd>{{ result.target }}</dd></template>
+        <template v-else-if="!result.aggregate"><dt>目标</dt><dd>{{ result.target }}</dd></template>
         <template v-if="service?.note"><dt>{{ canary ? '主服务备注' : '服务备注' }}</dt><dd>{{ service.note }}</dd></template>
-        <template v-if="http && result.path && result.action !== 'redirect'"><dt>最终路径</dt><dd>{{ result.path }}</dd></template>
+        <template v-if="http && result.path && result.action !== 'redirect'"><dt>{{ result.aggregate ? '入口路径' : '最终路径' }}</dt><dd>{{ result.path }}</dd></template>
       </dl>
       <Decision :result="result" class="decision-detail"/>
       <ol v-if="result.reasons?.length">

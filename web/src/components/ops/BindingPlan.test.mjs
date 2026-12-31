@@ -154,6 +154,21 @@ test('AI needs a credential independently of local plugin limits',()=>{
   assert.equal(plan(cfg,['a']).blocked,0)
 })
 
+test('batch edits search every source and check required authentication, headers and plugin timeouts',()=>{
+  const cfg=sample()
+  const sources=[{name:'sales',serviceId:'store',path:'/sale'},{name:'extra',serviceId:'gray',path:'/v2',required:false}]
+  cfg.routes[0]=rule('orders',['base'],{serviceId:'',action:'aggregate',aggregate:{sources,timeoutMs:500}})
+  cfg.policies[0].apiKeyEnv='GATEPINE_KEY_SHOP'
+  cfg.policies.push(policy('set',{requestHeaders:{'x-a':'one'}}),policy('check',{plugin:{timeoutMs:0}}))
+  const terms=routeOptions(cfg)[0].terms
+  for (const term of ['JSON 聚合','extra','/sale','/v2','gray','灰度','商品服务']) assert.ok(terms.includes(term))
+  assert.match(plan(cfg,['base'],['orders'],'remove').rows[0].conflict,/保留/)
+  assert.match(plan(cfg,['set']).rows[0].conflict,/请求头/)
+  assert.match(plan(cfg,['check']).rows[0].conflict,/插件超时/)
+  assert.equal(plan(cfg,['quota']).blocked,0)
+  assert.equal(plan(cfg,['set','check'],['private']).blocked,0)
+})
+
 test('server validation uses the full draft and returns warnings without replacing unrelated fields',async()=>{
   const ctx=owner()
   const original=ctx.config.routes[1]

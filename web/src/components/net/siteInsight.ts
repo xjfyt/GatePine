@@ -17,6 +17,7 @@ export function siteResources(routes: Route[], config: Config, withDeployments =
   for (const r of routes) {
     if (r.serviceId) services.add(r.serviceId)
     if (r.canaryServiceId) services.add(r.canaryServiceId)
+    if (r.aggregate) for (const source of r.aggregate.sources) services.add(source.serviceId)
     if (r.mount) folders.add(r.mount)
     for (const id of r.policyIds) policies.add(id)
   }

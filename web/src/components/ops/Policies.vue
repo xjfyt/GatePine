@@ -14,7 +14,7 @@ import {
   authConflict, bindingChanges, consumerRows, consumerFields, ConsumerIssue, type ConsumerRow,
   corsConflict, corsDraft, corsFields, headerFields, headerRows, parseAddresses,
   pluginConflict, pluginDraft, pluginFields,
-  policyOrder, policyOrigins, policyTerms, removesAffinityIdentity, removesAiKey, selectBindings, type HeaderRow,
+  aggregatePolicyIssue, policyOrder, policyOrigins, policyTerms, removesAffinityIdentity, removesRequiredAuth, selectBindings, type HeaderRow,
 } from './PolicyRules'
 import { checkNote } from '../net/resources'
 import { usePage, matches, message } from './shared'
@@ -113,7 +113,8 @@ const aliases = computed(() => {
 const options = computed(() => {
   const selected=onlyBound.value ? chosen.value : undefined
   return eligible.value.filter(r => (!selected || selected.has(r.id)) &&
-    matches(routeFilter.value, r.id, r.note ?? '', r.host, r.pathPrefix, r.listenerId))
+    matches(routeFilter.value, r.id, r.note ?? '', r.host, r.pathPrefix, r.listenerId,
+      ...(r.aggregate?.sources.flatMap(s => [s.name,s.serviceId,s.path]) ?? []), r.aggregate ? 'JSON 聚合' : ''))
 })
 const bindings = computed(() => bindingChanges(routesByPolicy.value.get(sourceId.value) ?? [], bound.value))
 const displayed = computed(() => options.value.slice(0, shownRoutes.value))
@@ -208,11 +209,16 @@ function save() {
         if (selected.has(route.id)) tab='consumers'
         throw Error('路由 '+route.id+' 按调用方保持节点。请保留业务调用方，或先在路由中调整绑定。')
       }
-      if (removesAiKey(route,policies,p,selected.has(route.id))) {
+      if (removesRequiredAuth(route,policies,p,selected.has(route.id))) {
         if (selected.has(route.id)) tab='access'
-        throw Error('AI 路由 '+route.id+' 需要 API Key 或业务调用方。请保留鉴权规则或调整路由绑定。')
+        const type = route.action==='ai' ? 'AI' : 'JSON 聚合'
+        throw Error(type+' 路由 '+route.id+' 需要 API Key 或业务调用方。请保留鉴权规则或调整路由绑定。')
       }
       if (!selected.has(route.id)) continue
+      if (route.action==='aggregate') {
+        const issue = aggregatePolicyIssue(p, route.aggregate?.timeoutMs)
+        if (issue) throw Error('路由 ' + route.id + ' · ' + issue)
+      }
       const existing = route.policyIds.filter(id => id !== p.id)
       if (existing.length >= 16) throw Error('路由 ' + route.id + ' 最多可绑定 16 项策略')
       for (const id of existing) {
@@ -382,6 +388,7 @@ const { page, visible } = usePage(keyword, group)
             <small v-if="order.length || change">绑定顺序 · {{ order.join(' → ') || '无' }}</small>
           </span>
           <b class="op-tag" v-if="r.action==='ai'">AI</b>
+          <b class="op-tag" v-else-if="r.action==='aggregate'">JSON 聚合</b>
         </label>
         <button v-if="shownRoutes < options.length" type="button" class="op-btn compact" @click="shownRoutes += 50">
           继续显示 · 还有 {{ options.length - shownRoutes }} 条

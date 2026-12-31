@@ -5,7 +5,7 @@ import type { Context } from '../../types'
 import Dialog from './Dialog.vue'
 import Pager from './Pager.vue'
 import { usePage, matches, message } from './shared'
-import { authConflict, pluginConflict, corsConflict, policyOrigins } from './PolicyRules'
+import { aggregatePolicyIssue, authConflict, pluginConflict, corsConflict, policyOrigins } from './PolicyRules'
 import { bindingLimit, reviewBindings, routeOptions, togglePage, type Mode } from './BindingPlan'
 
 const props = defineProps<{ctx:Context}>()
@@ -64,7 +64,7 @@ async function submit() {
   try {
     if (step.value===1) {
       review.value = reviewBindings(props.ctx,chosen.value,targets.value,mode.value,
-        {authConflict,pluginConflict,corsConflict,policyOrigins})
+        {aggregatePolicyIssue,authConflict,pluginConflict,corsConflict,policyOrigins})
       filter.value = review.value.blocked ? 'blocked' : ''
       resultPage.value = 1
       go(2)
@@ -141,7 +141,7 @@ async function submit() {
           <input type="checkbox" :checked="targets.has(r.id)" :aria-label="'选择路由 '+r.id"
             @change="targets=togglePage(targets,[{route:r}],!targets.has(r.id))">
           <span><strong>{{ r.id }} <em v-if="r.note">{{ r.note }}</em></strong>
-            <small>{{ r.listenerId }} · {{ r.host || '*' }}{{ r.pathPrefix }} · {{ r.serviceId || r.action }}</small>
+            <small>{{ r.listenerId }} · {{ r.host || '*' }}{{ r.pathPrefix }} · {{ r.aggregate ? 'JSON 聚合' : r.serviceId || r.action }}</small>
             <small v-if="r.policyIds.length">已绑定 {{ r.policyIds.join(' → ') }}</small>
           </span>
         </label>

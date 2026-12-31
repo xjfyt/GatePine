@@ -74,7 +74,7 @@ function extend(primary:string[],other:string[]) {
   return primary.flatMap(id=>(before.get(id)??[]).concat(id)).concat(pending)
 }
 
-function references(group:Group,row:Row) {
+function references(group:Group,row:Row,services:Table) {
   const result:string[] = []
   function link(group:Group,id:unknown) {
     if (!valid(id)) throw new Error('资源引用格式不正确，请返回检查草案。')
@@ -90,6 +90,18 @@ function references(group:Group,row:Row) {
     link('listeners',row.listenerId)
     if (row.serviceId) link('services',row.serviceId)
     if (row.canaryServiceId) link('services',row.canaryServiceId)
+    if (row.action==='aggregate' || row.aggregate!==undefined) {
+      if (row.action!=='aggregate' || !record(row.aggregate) || !Array.isArray(row.aggregate.sources))
+        throw new Error('路由 '+row.id+' 的聚合设置与动作不符，请返回检查草案。')
+      for (const source of row.aggregate.sources) {
+        if (!record(source) || !valid(source.serviceId) || typeof source.path!=='string')
+          throw new Error('路由 '+row.id+' 的聚合来源格式不正确，请返回检查草案。')
+        link('services',source.serviceId)
+        const service = services.get(source.serviceId)
+        if (service && (!Array.isArray(service.aggregatePaths) || !service.aggregatePaths.includes(source.path)))
+          throw new Error('聚合路由 '+row.id+' 引用的服务 '+source.serviceId+' 未许可路径 '+source.path+'。请调整选择或返回修改。')
+      }
+    }
     many('policies',row.policyIds)
   }
   if (group==='aiTargets') {
@@ -107,7 +119,7 @@ function inspect(tables:Map<Group,Table>,draft:Set<string>,live:Set<string>) {
     for (const [id,row] of rows) {
       const key = resource(group,id)
       present.add(key)
-      for (const target of references(group,row)) {
+      for (const target of references(group,row,tables.get('services')!)) {
         if (!dependents.has(target)) dependents.set(target,new Set())
         dependents.get(target)!.add(key)
       }

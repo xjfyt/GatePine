@@ -1,4 +1,4 @@
-import type { Affinity } from '../../types'
+import type { Affinity, AggregateSource } from '../../types'
 
 // Samples are synthetic routing inputs. They never carry an HTTP body or an
 // arbitrary request object. Keep their portable representation deliberately small.
@@ -13,6 +13,7 @@ export interface Sample {
 }
 
 type Outcome = 'pass' | 'deny' | 'preflight' | 'redirect' | 'unknown' | 'noMatch'
+export type SourceAccess = 'allow' | 'deny' | 'unknown'
 interface Branch {
   serviceId: string
   percent: number
@@ -28,6 +29,7 @@ export interface Simulation {
   canaryServiceId?: string
   canaryPercent?: number
   affinity?: Required<Affinity> & { candidateServiceId?: string }
+  aggregate?: { timeoutMs:number; sources:Array<AggregateSource & {access:SourceAccess}> }
   target: string
   path: string
   reasons: string[]
@@ -45,7 +47,7 @@ export const outcomes: Record<Outcome, string> = {
 }
 export const sources = {direct:'直连地址', forwarded:'转发链', invalid:'来源无效', unknown:'未判定来源'}
 export const actions: Record<string,string> = {
-  proxy:'反向代理', static:'静态文件', redirect:'重定向', ai:'AI 网关', noMatch:'未匹配',
+  proxy:'反向代理', static:'静态文件', redirect:'重定向', ai:'AI 网关', aggregate:'JSON 聚合', noMatch:'未匹配',
 }
 export const sampleLimit = 32
 export const fileLimit = 1024 * 1024
@@ -57,6 +59,20 @@ const bytes = new TextEncoder()
 
 function record(value: unknown): value is Record<string,unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+// An empty query is still a query for aggregate GET. Preserve just the
+// delimiter in that case. Named values always use the separate query map.
+export function sampleTarget(path:string, query:Sample['query']) {
+  if (!path.startsWith('/') || /[\s#]/.test(path)) throw new Error('路径应以 / 开头，不含空格与片段。')
+  const mark = path.indexOf('?')
+  if (mark === -1) return {path,query}
+  const entries = new Map(Object.entries(query))
+  new URLSearchParams(path.slice(mark+1)).forEach((value,key) => {
+    if (entries.has(key)) throw new Error('重复的查询参数 ' + key)
+    entries.set(key,value)
+  })
+  return {path:path.slice(0,mark) + (entries.size ? '' : '?'),query:Object.fromEntries(entries)}
 }
 
 function checkedPairs(input: unknown, header: boolean) {
@@ -92,10 +108,11 @@ function checkedSample(raw: unknown): Sample {
   if (typeof host !== 'string' || !/^[a-z0-9.[\]:_-]{0,260}$/i.test(host) || (method && !host))
     throw new Error('样例域名不应包含协议、路径或用户信息。')
   if (typeof peerIp !== 'string' || !/^[0-9a-f.:]{0,45}$/i.test(peerIp)) throw new Error('请核对样例使用的直连 IP。')
-  if (typeof path !== 'string' || !path.startsWith('/') || /[^!-~]|[?#\\@]|\/\//.test(path))
+  if (typeof path !== 'string' || !path.startsWith('/') || /[^!-~]|[#\\@]|\/\/|\?./.test(path))
     throw new Error('请填写脱敏路径，查询参数请单独指定。')
   const headers = checkedPairs(raw.headers===undefined ? {} : raw.headers, true)
   const query = checkedPairs(raw.query===undefined ? {} : raw.query, false)
+  if (path.endsWith('?') && Object.keys(query).length) throw new Error('另有查询参数时，请移除路径末尾的问号。')
   if (!method && (path !== '/' || Object.keys(headers).length || Object.keys(query).length))
     throw new Error('仅 HTTP 样例可填写路径、请求头或查询条件。')
   const sample: Sample = {listenerId, host, method, path, headers, query}

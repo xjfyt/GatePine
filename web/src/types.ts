@@ -1,8 +1,10 @@
 export interface Listener {trustedProxies?:string[];id:string;bind:string;port:number;protocol:string;certificateIds:string[];maxConnections:number}
 export interface Endpoint {drain?:boolean;host:string;port:number;weight:number;backup:boolean}
-export interface Service {healthHost?:string;attemptTimeoutMs?:number;maxInFlight?:number;responseIdleMs?:number;note?:string;allowIps?:string[];denyIps?:string[];llm?:boolean;id:string;protocol:string;endpoints:Endpoint[];healthPath:string;timeoutMs:number;retries:number;preserveHost:boolean;serverName:string}
+export interface Service {aggregatePaths?:string[];healthHost?:string;attemptTimeoutMs?:number;maxInFlight?:number;responseIdleMs?:number;note?:string;allowIps?:string[];denyIps?:string[];llm?:boolean;id:string;protocol:string;endpoints:Endpoint[];healthPath:string;timeoutMs:number;retries:number;preserveHost:boolean;serverName:string}
 export interface Affinity {source:'clientIp'|'consumer';sticky?:boolean}
-export interface Route {affinity?:Affinity;requestId?:boolean;exactPath?:boolean;canaryServiceId?:string;canaryPercent?:number;note?:string;rewritePrefix?:string;redirectCode?:number;id:string;listenerId:string;host:string;pathPrefix:string;methods:string[];headers:Record<string,string>;query:Record<string,string>;priority:number;action:string;serviceId:string;stripPrefix:boolean;mount:string;spa:boolean;redirect:string;policyIds:string[];idleSeconds:number}
+export interface AggregateSource {name:string;serviceId:string;path:string;required?:boolean}
+export interface Aggregate {timeoutMs?:number;sources:AggregateSource[]}
+export interface Route {aggregate?:Aggregate;affinity?:Affinity;requestId?:boolean;exactPath?:boolean;canaryServiceId?:string;canaryPercent?:number;note?:string;rewritePrefix?:string;redirectCode?:number;id:string;listenerId:string;host:string;pathPrefix:string;methods:string[];headers:Record<string,string>;query:Record<string,string>;priority:number;action:string;serviceId:string;stripPrefix:boolean;mount:string;spa:boolean;redirect:string;policyIds:string[];idleSeconds:number}
 export interface Certificate {id:string;certFile:string;keyFile:string}
 export interface Consumer {maxConcurrency?:number;tpm?:number;id:string;note?:string;keyEnvs:string[];models:string[];rpm:number}
 export interface PluginBinding {id:string;timeoutMs:number;credential:string;report:boolean}
@@ -58,6 +60,10 @@ export interface PluginMetrics {
   concurrencyLimit:number; inFlight:number; allowed:number; denied:number; unavailable:number; busy:number
   reportCapacity:number; reportPending:number; reportAcknowledged:number; reportFailed:number; reportRetries:number
 }
+export interface AggregateMetrics {
+  limit:number; inUse:number; complete:number; partial:number; failed:number; cancelled:number; rejected:number
+  sources:{ok:number;timeout:number;busy:number;unavailable:number;upstream:number;invalid_json:number;too_large:number}
+}
 export interface SessionMetrics {
   protocol:'TCP'|'TLS'|'UDP'|'WebSocket'; active:number; completed:number; avgMs:number; p95Ms:number
 }
@@ -73,6 +79,7 @@ export interface HourlyStatus {
   updatedAt:string|null; writeFailures:number; droppedMinutes:number; clockSkews:number
 }
 export interface GatewayMetrics extends Counters {
+  aggregate?:AggregateMetrics
   hourly?:HourlyStatus
   http?:HttpMetrics
   sessions?:SessionMetrics[]

@@ -1,12 +1,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { exportSamples, importSamples, mergeSamples, site } from './samples.ts'
+import { exportSamples, importSamples, mergeSamples, sampleTarget, site } from './samples.ts'
 import { clearSamples, useSamples } from './session.ts'
 
 const sample = {
   listenerId:'web', host:'portal.example.com', method:'GET', path:'/api/orders',
   peerIp:'192.0.2.10', headers:{'x-region':'cn'}, query:{page:'2'},
 }
+
+test('aggregate comparison preserves the difference between /home and /home? without saving raw query values',()=>{
+  const paths=['/home','/home?','/home?&&']
+  const rows=mergeSamples([],paths.map(path=>({...sample,...sampleTarget(path,{})})))
+  assert.deepEqual(rows.map(row=>row.path),['/home','/home?'])
+  assert.deepEqual(importSamples([],exportSamples(rows)),rows)
+  assert.deepEqual(sampleTarget('/home?page=1',{lang:'zh'}),{path:'/home',query:{lang:'zh',page:'1'}})
+  assert.throws(()=>sampleTarget('/home?page=1',{page:'2'}),/重复/)
+  for (const path of ['/home??','/home?token=secret','/home?x?','/home?#'])
+    assert.throws(()=>mergeSamples([],[{...sample,path,query:{}}]),/路径/)
+  assert.throws(()=>mergeSamples([],[{...sample,path:'/home?'}]),/问号/)
+})
 
 test('keeps distinct routing conditions under one site and deduplicates identical imports',()=>{
   const list = mergeSamples([],[

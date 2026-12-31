@@ -1,20 +1,20 @@
 // Run from web/ with Node 24 using node --test src/components/ops/PolicyRules.test.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { parseAddresses, corsDraft, corsFields, corsConflict, removesAiKey, headerRows, headerFields, policyTerms,
+import { parseAddresses, corsDraft, corsFields, corsConflict, removesRequiredAuth, headerRows, headerFields, policyTerms,
   authConflict, consumerRows, consumerFields, ConsumerIssue, pluginDraft, pluginFields, pluginConflict,
-  selectBindings, bindingChanges, policyOrder } from './PolicyRules.ts'
+  selectBindings, bindingChanges, policyOrder, aggregatePolicyIssue } from './PolicyRules.ts'
 
 test('an authenticated AI route retains a keyed policy after edits or unbinding', () => {
   const next={id:'key',apiKeyEnv:'GATEPINE_KEY_CHAT'}
   const policies=new Map([['key',next],['secondary',next],['limits',{apiKeyEnv:''}]])
   const ai={action:'ai',policyIds:['key','limits']}
-  assert.equal(removesAiKey(ai,policies,next,false),true)
-  assert.equal(removesAiKey(ai,policies,{...next,apiKeyEnv:''},true),true)
-  assert.equal(removesAiKey(ai,policies,next,true),false)
-  assert.equal(removesAiKey({...ai,policyIds:['key','secondary']},policies,next,false),false)
-  assert.equal(removesAiKey({...ai,action:'proxy'},policies,next,false),false)
-  assert.equal(removesAiKey({...ai,policyIds:['limits']},policies,{id:'limits',apiKeyEnv:''},false),false)
+  assert.equal(removesRequiredAuth(ai,policies,next,false),true)
+  assert.equal(removesRequiredAuth(ai,policies,{...next,apiKeyEnv:''},true),true)
+  assert.equal(removesRequiredAuth(ai,policies,next,true),false)
+  assert.equal(removesRequiredAuth({...ai,policyIds:['key','secondary']},policies,next,false),false)
+  assert.equal(removesRequiredAuth({...ai,action:'proxy'},policies,next,false),false)
+  assert.equal(removesRequiredAuth({...ai,policyIds:['limits']},policies,{id:'limits',apiKeyEnv:''},false),false)
 })
 
 const spa = 'https://app.example.org'
@@ -28,6 +28,26 @@ const validation = { name: 'Error', message: /\p{Script=Han}/u }
 const customer = {id:'orders',note:'订单',keyEnvs:['GATEPINE_KEY_APP','GATEPINE_KEY_APP_V2'],rpm:60,models:['team/model:1']}
 const callerPolicy = {id:'teams',apiKeyEnv:'',consumers:[customer]}
 const caller = consumerRows([customer])[0]
+
+test('shared policy edits preserve aggregate credentials, immutable headers and plugin budget', () => {
+  const route={action:'aggregate',policyIds:['teams']}
+  const policies=new Map([['teams',callerPolicy]])
+  assert.equal(removesRequiredAuth(route,policies,callerPolicy,false),true)
+  assert.equal(removesRequiredAuth(route,policies,{id:'teams'},true),true)
+  assert.equal(removesRequiredAuth(route,policies,{id:'teams',apiKeyEnv:'GATEPINE_KEY_SHOP'},true),false)
+  for (const name of ['Content-Type','CONTENT-encoding','Cache-Control','content-Length','Transfer-Encoding']) {
+    assert.match(aggregatePolicyIssue({responseHeaders:{[name]:'value'}}), /响应头/)
+    assert.match(aggregatePolicyIssue({removeResponseHeaders:[name]}), /响应头/)
+  }
+  assert.match(aggregatePolicyIssue({requestHeaders:{'x-env':'test'}}),/请求头/)
+  assert.match(aggregatePolicyIssue({removeRequestHeaders:['x-env']}),/请求头/)
+  assert.equal(aggregatePolicyIssue({responseHeaders:{'x-env':'test'},removeResponseHeaders:['x-other']}),'')
+  for (const plugin of [{},{timeoutMs:0},{timeoutMs:500}]) {
+    assert.match(aggregatePolicyIssue({plugin},500),/小于/)
+    assert.equal(aggregatePolicyIssue({plugin},501),'')
+  }
+  assert.match(aggregatePolicyIssue({plugin:{timeoutMs:1000}}),/1000/)
+})
 
 test('plugin binding defaults to no credentials and edits cannot mutate the source policy', () => {
   const off = pluginDraft()
@@ -55,7 +75,7 @@ test('bearer opt-in requires a non-AI route, and a second plugin is rejected eve
   assert.equal(pluginConflict(auth, callerPolicy), false)
   assert.equal(pluginConflict(callerPolicy, auth), false)
   const ai = {action:'ai',policyIds:['teams']}
-  assert.equal(removesAiKey(ai, new Map([['teams',callerPolicy]]), {...auth,id:'teams'},true),true)
+  assert.equal(removesRequiredAuth(ai, new Map([['teams',callerPolicy]]), {...auth,id:'teams'},true),true)
 })
 
 test('plugin form rejects paths, ambiguous credentials, malformed switches and invalid deadlines', () => {
@@ -123,11 +143,11 @@ test('caller groups and single-key policies cannot share a route or leave an AI 
     assert.equal(authConflict(a,b),conflict)
     assert.equal(authConflict(b,a),conflict)
   }
-  assert.equal(removesAiKey(ai,new Map([['teams',key]]),callerPolicy,true),false)
+  assert.equal(removesRequiredAuth(ai,new Map([['teams',key]]),callerPolicy,true),false)
   const map = new Map([['teams',callerPolicy]])
-  assert.equal(removesAiKey(ai,map,key,true),false)
-  assert.equal(removesAiKey(ai,map,callerPolicy,false),true)
-  assert.equal(removesAiKey(ai,map,blank,true),true)
+  assert.equal(removesRequiredAuth(ai,map,key,true),false)
+  assert.equal(removesRequiredAuth(ai,map,callerPolicy,false),true)
+  assert.equal(removesRequiredAuth(ai,map,blank,true),true)
   assert.throws(() => consumerFields([caller], key.apiKeyEnv,0),validation)
 })
 
