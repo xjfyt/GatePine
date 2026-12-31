@@ -67,7 +67,12 @@ export interface HttpMetrics {
   samples:number; avgMs:number; p50Ms:number; p90Ms:number; p95Ms:number; p99Ms:number
   latencyBuckets:Array<{leMs:number|null;count:number}>
 }
+export interface HourlyStatus {
+  enabled:boolean; retentionHours:number; status:'disabled'|'starting'|'ready'|'degraded'
+  updatedAt:string|null; writeFailures:number; droppedMinutes:number; clockSkews:number
+}
 export interface GatewayMetrics extends Counters {
+  hourly?:HourlyStatus
   http?:HttpMetrics
   sessions?:SessionMetrics[]
   grpc?:GrpcMetrics

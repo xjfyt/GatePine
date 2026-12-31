@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, h, ref, watch } from 'vue'
 import {
   ArrowRight, ChevronRight, CircleAlert, FileBadge, Layers3, LoaderCircle,
   Network, Route, Server, ServerOff,
@@ -32,6 +32,16 @@ const props = defineProps<{
   error: string
 }>()
 const emit = defineEmits<{ refresh: [] }>()
+const HourlyPanel = defineAsyncComponent({
+  loader: () => import('./components/overview/HourlyPanel.vue'),
+  loadingComponent: { render: () => h('p', {class:'muted', role:'status'}, '正在加载小时历史…') },
+  errorComponent: { render: () => h('p', {class:'gp-editing failed', role:'alert'}, '无法加载小时历史，请保留未发布的草案后刷新页面。') },
+})
+const historyOpen = ref(false)
+const archive = computed(() => props.ctx.page === 'overview' && props.metrics?.hourly?.enabled
+  ? props.metrics.hourly : undefined)
+watch([() => props.ctx.page, () => props.ctx.username, () => props.ctx.role,
+  () => props.metrics?.startedAt, () => archive.value?.retentionHours], () => { historyOpen.value = false })
 const series = computed(() => props.metrics ? visibleSeries(props.metrics) : [])
 const sessions = computed(() => props.metrics?.sessions?.filter(row => row.active || row.completed) ?? [])
 const sessionOnly = computed(() => sessions.value.length > 0 && props.metrics?.http?.samples === 0)
@@ -70,7 +80,15 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
       <button class="btn small" :disabled="pending" @click="emit('refresh')">重试</button>
     </div>
     <div v-if="!metrics && !error" class="panel blank" role="status"><LoaderCircle class="gp-spin" :size="18" />正在读取运行指标</div>
+    <div v-if="archive" class="period">
+      <div role="group" aria-label="统计时段">
+        <button :aria-pressed="!historyOpen" @click="historyOpen=false">实时概览</button>
+        <button :aria-pressed="historyOpen" @click="historyOpen=true">小时历史</button>
+      </div>
+      <span v-if="archive.status==='degraded'" class="maintenance"><CircleAlert :size="14"/>归档异常</span>
+    </div>
     <AccessLog v-if="metrics && ctx.page === 'logs'" :metrics="metrics" :published="published" :initial="logScope" :revision="ctx.revision" />
+    <HourlyPanel v-else-if="archive && historyOpen" :status="archive" :api="ctx.api" />
     <div v-else-if="metrics" class="dashboard">
       <Summary v-model="kind" :metrics="metrics" :series="series" :interactive="!firstRoute" />
       <div v-if="firstRoute" class="split">
@@ -140,6 +158,12 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
 
 <style scoped>
 .overview { min-width:0; container:overview / inline-size; --gap:16px; font-variant-numeric:tabular-nums }
+.period,.period > * { display:flex; gap:5px; align-items:center }
+.period { margin-bottom:14px; gap:12px; flex-wrap:wrap; font-size:12px }
+.period > div { background:#e8eef8; border-radius:10px; padding:4px }
+.period button { height:30px; padding:0 14px; font-size:13px; font-weight:550; color:#526683; border-radius:7px }
+.period button:hover { color:var(--blue) }
+.period button[aria-pressed=true] { color:var(--blue); background:white; box-shadow:0 1px 4px #243e791e }
 .overview h2 { font-size:15px; letter-spacing:.01em }
 .overview header,.endpoints footer,.blank,.alert,.nodes > div,.nodes > div > span { display:flex;align-items:center }
 .overview header,.endpoints footer { justify-content:space-between; gap:8px }

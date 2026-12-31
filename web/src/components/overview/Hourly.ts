@@ -1,0 +1,85 @@
+import type { HourlyStatus } from '../../types'
+
+export interface HourSummary {
+  requests:number; errors:number; bytesIn:number; bytesOut:number; httpSamples:number
+  httpAvgMs:number|null; httpP95Ms:number|null; httpP99Ms:number|null
+}
+export interface Hour {
+  time:string; state:'complete'|'partial'|'missing'
+  observedMinutes:number; completeMinutes:number
+  summary:HourSummary|null
+}
+export interface HourlyReport extends HourlyStatus {series:Hour[]}
+
+export const windows = (retention:number) => [24,168].filter(n => n < retention).concat(retention)
+export const coverage = {complete:'完整',partial:'部分',missing:'缺口'}
+export const kinds = {
+  请求量: [['requests','请求','#2968e1'],['errors','错误','#d36048']],
+  流量: [['bytesIn','入站','#188981'],['bytesOut','出站','#2968e1']],
+  'HTTP 延迟': [['httpP95Ms','P95','#2968e1'],['httpP99Ms','P99','#8262d8']],
+} as const
+export type HourView = keyof typeof kinds
+export const utc = (date:string) => new Date(date).toISOString().slice(0,16).replace('T',' ')
+
+// Reject incomplete responses instead of drawing unknown hours as idle or
+// joining non-adjacent hours. This also catches a retention change during GET.
+export function checked(report:HourlyReport, retention:number, hours:number) {
+  const valid = (n:number) => Number.isInteger(n) && n >= 0
+  if (!report?.enabled || report.retentionHours !== retention ||
+      !['starting','ready','degraded'].includes(report.status) ||
+      ![report.clockSkews,report.writeFailures,report.droppedMinutes].every(valid) ||
+      !Array.isArray(report.series) ||
+      report.series.length !== (report.updatedAt === null ? 0 : Math.min(hours,retention)) ||
+      (report.updatedAt !== null && !Number.isFinite(Date.parse(report.updatedAt)))) return false
+  let last = NaN
+  for (const row of report.series) {
+    const epoch = Date.parse(row?.time)
+    if (!Number.isFinite(epoch) || epoch % 3600000 || (Number.isFinite(last) && epoch-last !== 3600000)) return false
+    last = epoch
+    const {observedMinutes:n,completeMinutes:c,state,summary:s} = row
+    if (!valid(n) || !valid(c) || c > n || n > 60) return false
+    if (state !== (n === 0 ? 'missing' : c === 60 ? 'complete' : 'partial')) return false
+    if (n === 0 && s === null) continue
+    if (!n || !s || ![s.requests,s.errors,s.bytesIn,s.bytesOut,s.httpSamples].every(valid)) return false
+    if (![s.httpAvgMs,s.httpP95Ms,s.httpP99Ms].every(ms => s.httpSamples
+      ? ms !== null && Number.isFinite(ms) && ms >= 0 : ms === null)) return false
+  }
+  return true
+}
+
+export function summarize(rows:Hour[]) {
+  const hours = {complete:0,partial:0,missing:0}
+  let requests=0, errors=0, bytesIn=0, bytesOut=0, httpSamples=0
+  for (const {state,summary:s} of rows) {
+    hours[state]++
+    if (s) {
+      requests += s.requests
+      errors += s.errors
+      bytesIn += s.bytesIn
+      bytesOut += s.bytesOut
+      httpSamples += s.httpSamples
+    }
+  }
+  return {...hours,observed:hours.complete+hours.partial,requests,errors,bytesIn,bytesOut,httpSamples}
+}
+
+export function selection(rows:Hour[], stamp?:string) {
+  const chosen = stamp ? rows.findIndex(row => row.time === stamp) : -1
+  if (chosen !== -1) return chosen
+  // The current UTC hour can be missing before the first minute is flushed.
+  for (let i=rows.length-1; i>=0; --i) if (rows[i].summary) return i
+  return rows.length-1
+}
+
+export function spans(rows:Hour[]) {
+  // Align coverage with the nearest line sample. The first and last
+  // observations sit at the plot edges and take half the usual space.
+  const runs:Array<{state:Hour['state']; width:number}> = []
+  for (const [i,{state}] of rows.entries()) {
+    const width = rows.length>1 && (i===0 || i===rows.length-1) ? .5 : 1
+    const last = runs.at(-1)
+    if (last?.state === state) last.width += width
+    else runs.push({state,width})
+  }
+  return runs
+}
