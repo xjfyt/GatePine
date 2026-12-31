@@ -863,6 +863,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "libc",
+ "memchr",
  "mime_guess",
  "openidconnect",
  "percent-encoding",

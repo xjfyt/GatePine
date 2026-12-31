@@ -1,7 +1,7 @@
 //! A demand-driven SSE translator. No producer task, queue, or whole-stream
 //! buffer. A downstream cancellation drops the upstream body immediately.
 use super::{Event, TIMEOUT, anthropic, completion_id, gemini, openai};
-use crate::model::AiTarget;
+use crate::{model::AiTarget, sse};
 use anyhow::{Result, bail, ensure};
 use axum::body::{Body, BodyDataStream, Bytes};
 use futures_util::{StreamExt, stream};
@@ -69,11 +69,15 @@ impl Parser {
         pending: &mut Bytes,
         decode: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<Option<(T, OutputBuffer)>> {
-        for (index, &byte) in pending.iter().enumerate() {
-            if self.push(byte)? {
+        let mut rest = pending.as_ref();
+        while let Some(part) = sse::next(&mut rest, &mut self.after_cr) {
+            self.count += part.bytes.len() + usize::from(part.end.is_some());
+            ensure!(self.count <= EVENT_LIMIT, "event too large");
+            sse::append(&mut self.data, part.bytes);
+            if part.end.is_some() && self.end_line()? {
                 // Detach a small remainder once as we cross the threshold.
                 // Repeatedly copying the tail of a batch would be quadratic.
-                let start = index + 1;
+                let start = pending.len() - rest.len();
                 *pending = if start == pending.len() {
                     Bytes::new()
                 } else if pending.len() > REUSE_LIMIT && pending.len() - start <= REUSE_LIMIT {
@@ -103,18 +107,7 @@ impl Parser {
         OutputBuffer { bytes, hint }
     }
 
-    fn push(&mut self, byte: u8) -> Result<bool> {
-        let cr = self.after_cr;
-        self.after_cr = byte == b'\r';
-        if cr && byte == b'\n' {
-            return Ok(false);
-        }
-        self.count += 1;
-        ensure!(self.count <= EVENT_LIMIT, "event too large");
-        if !matches!(byte, b'\r' | b'\n') {
-            self.data.push(byte);
-            return Ok(false);
-        }
+    fn end_line(&mut self) -> Result<bool> {
         let mut line = &self.data[self.line..];
         if !self.first_line_read {
             self.first_line_read = true;

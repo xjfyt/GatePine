@@ -18,6 +18,7 @@ mod pool;
 mod proxy;
 mod routing;
 mod runtime;
+mod sse;
 mod stream;
 mod tls;
 mod web;

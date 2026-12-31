@@ -1,5 +1,6 @@
 //! Retain at most one small JSON document or SSE event. The event buffer also
 //! holds joined SSE data lines. Unknown JSON fields are skipped by serde.
+use crate::sse;
 use serde::Deserialize;
 
 pub(super) const DOCUMENT: usize = 64 * 1024;
@@ -69,37 +70,48 @@ impl Observer {
         if self.total > STREAM {
             return false;
         }
-        for &byte in bytes {
-            let cr = self.after_cr;
-            self.after_cr = byte == b'\r';
-            if cr && byte == b'\n' {
-                continue;
-            }
-            if matches!(byte, b'\n' | b'\r') && self.line == self.buffer.len() {
+        let mut rest = bytes;
+        while let Some(part) = sse::next(&mut rest, &mut self.after_cr) {
+            if part.end.is_some() && part.bytes.is_empty() && self.line == self.buffer.len() {
                 if !self.buffer.is_empty() {
-                    self.dispatch();
+                    self.dispatch(Self::parse(&self.buffer));
                 }
-                self.event_len = 0;
-                if self.buffer.capacity() > SSE_REUSE_LIMIT {
-                    self.buffer = Vec::new();
-                } else {
-                    self.buffer.clear();
-                }
-                self.first_line_read = true;
-                self.line = 0;
+                self.reset();
                 continue;
             }
-            self.event_len += 1;
+            self.event_len += part.bytes.len() + usize::from(part.end.is_some());
             if self.event_len > DOCUMENT {
                 return false;
             }
-            if matches!(byte, b'\n' | b'\r') {
+            // A complete data-only LF event can be read directly while the
+            // upstream chunk is borrowed. Never keep the slice between polls.
+            if part.end == Some(b'\n')
+                && rest.starts_with(b"\n")
+                && self.buffer.is_empty()
+                && let Some(data) = part.bytes.strip_prefix(b"data:")
+            {
+                self.dispatch(Self::parse(data.strip_prefix(b" ").unwrap_or(data)));
+                self.reset();
+                rest = &rest[1..];
+                continue;
+            }
+            sse::append(&mut self.buffer, part.bytes);
+            if part.end.is_some() {
                 self.end_line();
-            } else {
-                self.buffer.push(byte);
             }
         }
         true
+    }
+
+    fn reset(&mut self) {
+        self.event_len = 0;
+        if self.buffer.capacity() > SSE_REUSE_LIMIT {
+            self.buffer = Vec::new();
+        } else {
+            self.buffer.clear();
+        }
+        self.first_line_read = true;
+        self.line = 0;
     }
 
     fn end_line(&mut self) {
@@ -125,11 +137,15 @@ impl Observer {
         }
     }
 
-    fn dispatch(&mut self) {
-        if self.buffer.starts_with(b"[DONE]") {
-            return;
+    fn parse(data: &[u8]) -> Option<Report> {
+        if data.starts_with(b"[DONE]") {
+            return None;
         }
-        let Ok(report) = serde_json::from_slice::<Report>(&self.buffer) else {
+        serde_json::from_slice(data).ok()
+    }
+
+    fn dispatch(&mut self, report: Option<Report>) {
+        let Some(report) = report else {
             return;
         };
         // Anthropic reports input in message_start and cumulative output in
@@ -156,7 +172,7 @@ impl Observer {
 
     pub(super) fn finish(mut self, stream: bool) -> Option<Pair> {
         if !stream {
-            self.dispatch();
+            self.dispatch(Self::parse(&self.buffer));
         }
         self.pair
     }
@@ -189,5 +205,44 @@ mod tests {
             true
         ));
         assert_eq!(observer.finish(true), Some((1, 2)));
+    }
+
+    #[test]
+    fn complete_single_line_does_not_allocate_event_scratch() {
+        let mut observer = Observer::default();
+        let head = format!(
+            "data: {{\"delta\":\"{}\",\"usage\":{{\"prompt_tokens\":3,\"completion_tokens\":0}}}}\n\n",
+            "x".repeat(60 * 1024)
+        );
+        assert!(observer.feed(head.as_bytes(), true));
+        assert_eq!(observer.buffer.capacity(), 0);
+        assert_eq!(observer.pair, Some((3, 0)));
+        assert!(observer.feed(b"data:[DONE]\n\n", true));
+        assert_eq!(observer.finish(true), Some((3, 0)));
+
+        let mut too_large = Observer::default();
+        let event = format!("data:{}\n\n", "x".repeat(DOCUMENT - 5));
+        assert!(!too_large.feed(event.as_bytes(), true));
+        assert_eq!(too_large.buffer.capacity(), 0);
+    }
+
+    #[test]
+    fn borrowed_and_split_readers_agree_on_terminal_usage_and_empty_lines() {
+        let first =
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11}}}";
+        let last = "data:{\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3}}";
+        for separator in ["\n\n", "\r\r", "\r\n\r\n", "\n\r\n"] {
+            for prefix in ["", "\u{feff}", ":note\r\n"] {
+                let stream = format!("{prefix}{first}{separator}{last}{separator}data: [DONE]\n\n");
+                for split in 0..=stream.len() {
+                    let mut observer = Observer::default();
+                    let (a, b) = stream.as_bytes().split_at(split);
+                    for chunk in [a, b"", b] {
+                        assert!(observer.feed(chunk, true));
+                    }
+                    assert_eq!(observer.finish(true), Some((11, 3)));
+                }
+            }
+        }
     }
 }
