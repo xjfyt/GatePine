@@ -18,6 +18,15 @@ export function minuteLatency(point:GatewayMetrics['series'][number], http:boole
   return point.requests ? point.p95Ms ?? null : null
 }
 
+// Keep the small-response readout in ms. A long stream can finish
+// hours later, so the tile scales the value without changing the graph.
+export function tileLatency(ms:number, completed:number) {
+  if (!completed) return {value:'—', unit:''}
+  if (ms < 1000) return {value:precise(ms), unit:'ms'}
+  const [value, unit] = sessionDuration(ms, completed).split(' ')
+  return {value, unit}
+}
+
 export function sessionDuration(ms:number, completed:number) {
   if (!completed) return '—'
   if (ms >= 86400000) return precise(ms / 86400000) + ' 天'

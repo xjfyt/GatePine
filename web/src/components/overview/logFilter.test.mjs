@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { branch, branchLabel, filterLogs, reasonLabel, rollouts } from './logFilter.ts'
+import { branch, branchLabel, filterLogs, minuteInWindow, minuteSample, reasonLabel, rollouts } from './logFilter.ts'
 
 const entry = { method:'GET', route:'catalog', status:200, durationMs:0.7, upstream:'svc.local:80' }
 const rows = [
@@ -12,6 +12,53 @@ const rows = [
 const notes = new Map([['catalog', '华东 · 商品 API']])
 const all = { query:'', status:'all', method:'', minimumMs:0, slowestFirst:false }
 const filtered = options => filterLogs(rows, notes, { ...all, ...options })
+
+test('minute snapshots join by completion in an absolute half-open interval, independent of local date', () => {
+  const point = {time:'2027-01-01T00:00:00.000Z',errors:17}
+  const logs = [
+    { ...entry, time:'2027-01-01T00:01:00.000Z',status:503 },
+    { ...entry, time:'2027-01-01T08:00:59.999+08:00',grpcStatus:'14' },
+    { ...entry, time:'2026-12-31T19:00:50-05:00',reason:'aggregate_partial' },
+    { ...entry, time:'2027-01-01T00:00:10Z',status:503,grpcStatus:'14' },
+    { ...entry, time:'2027-01-01T00:00:00.000Z',status:499,durationMs:180000 },
+    { ...entry, time:'2026-12-31T23:59:59.999Z',status:404 },
+    { ...entry, time:'invalid',status:500 },
+  ]
+  const snapshot = minuteSample(point,logs,false)
+  assert.deepEqual(snapshot,{ start:Date.parse(point.time),current:false,errors:17,retained:3,rows:logs.slice(1,5) })
+  assert.deepEqual(filterLogs(snapshot.rows,notes,{...all,status:'error'}),[logs[1],logs[3],logs[4]])
+  assert.equal(minuteInWindow(snapshot,[{time:'2027-01-01T08:00:00+08:00'}]),true)
+  assert.equal(minuteInWindow(snapshot,[{time:'2027-01-01T00:01:00Z'}]),false)
+  assert.equal(minuteInWindow(snapshot,[]),false)
+  logs.length=0
+  assert.equal(snapshot.rows.length,4)
+})
+
+test('upstream matching includes the port and preserves all other exact filters', () => {
+  const source = {...entry,status:503,service:'ledger',revision:7,reason:'upstream'}
+  const entries = [source, {...source,upstream:'svc.local:8080'}, {...source,service:'other'},
+    {...source,upstream:'[2001:db8::1]:80'}, {...source,upstream:'-'}, {...source,upstream:''},
+    {...source,status:200}, {...source,revision:6}, {...source,reason:'service_busy'}]
+  const match = upstream => filterLogs(entries,notes,{...all,upstream,service:'ledger',revision:'7',reason:'upstream',status:'error'})
+  assert.deepEqual(match('svc.local:80'),[entries[0]])
+  assert.deepEqual(match('[2001:db8::1]:80'),[entries[3]])
+  assert.deepEqual(match('svc.local'),[])
+  assert.deepEqual(match('-'),[])
+  assert.deepEqual(match(''),entries.slice(0,2).concat(entries.slice(3,6)))
+})
+
+test('an evicted event stays unavailable and an invalid point cannot widen scope', () => {
+  const point = {time:'2027-01-01T00:00:00Z',errors:1}
+  const live = Array.from({length:100},()=>({...entry,time:'2027-01-01T00:01:23Z'}))
+  live.push({...entry,time:point.time,status:503})
+  assert.deepEqual(minuteSample(point,live,false),{
+    start:Date.parse(point.time),current:false,errors:1,retained:0,rows:[],
+  })
+  assert.equal(minuteSample(point,live.slice(-1),true).current,true)
+  assert.equal(minuteSample({...point,time:'2027-01-01T00:00:01Z'},live,true),undefined)
+  assert.equal(minuteSample({...point,time:'invalid'},live,true),undefined)
+  assert.equal(minuteSample({...point,errors:-1},live,true),undefined)
+})
 
 test('access logs use current notes without including configuration data in the export', () => {
   assert.deepEqual(filtered({ query:' 商品 api ', method:'POST' }), [rows[1]])

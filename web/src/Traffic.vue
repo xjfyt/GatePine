@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
-import { Activity, ChartColumn, ChartSpline, ChevronDown, Pin } from 'lucide-vue-next'
+import { Activity, ArrowUpRight, ChartColumn, ChartSpline, ChevronDown, Pin } from 'lucide-vue-next'
 import { axisStep, minuteTicks, position, sampleAt } from './components/overview/chart'
+import { minuteSample, type MinuteSample } from './components/overview/logFilter'
 import type { GatewayMetrics } from './types'
 import { bytes, compact, count, curves, minuteLatency, precise, type TrendKind } from './components/overview/display'
 
-const props = defineProps<{ series: GatewayMetrics['series']; http?:boolean }>()
+const props = defineProps<{ points:GatewayMetrics['series']; logs:GatewayMetrics['logs']; http?:boolean; pending?:number }>()
+const emit = defineEmits<{ minute:[sample:MinuteSample] }>()
 const fields = {
   请求量: [{ field: 'requests', name: '请求', color: '#2667ef' }, { field: 'errors', name: '错误', color: '#e98438' }],
   流量: [{ field: 'bytesIn', name: '入站', color: '#745be1' }, { field: 'bytesOut', name: '出站', color: '#2271f8' }],
@@ -16,10 +18,10 @@ const mode = ref<'line' | 'bar' | null>(null)
 const hidden = ref<string>()
 const pinned = ref<string>()
 const bars = computed(() => mode.value ? mode.value === 'bar' : points.value.length < 4)
-const minutes = ref(60)
+const minutes = defineModel<number>('minutes', { required:true })
 const hover = ref<number | null>(null)
 const gradient = useId()
-const points = computed(() => props.series.slice(-minutes.value))
+const points = computed(() => props.points)
 watch(kind, () => { hidden.value = undefined; clear() })
 watch(points, series => {
   if (pinned.value && !series.some(p => p.time === pinned.value)) clear()
@@ -30,6 +32,13 @@ const selected = computed(() => {
   return index < 0 ? Math.min(last.value, hover.value ?? last.value) : index
 })
 const focused = computed(() => hover.value !== null || !!pinned.value)
+// Hover never scans the log window. A pinned minute is located by its
+// timestamp so a poll crossing a minute boundary cannot silently retarget it.
+const sample = computed(() => {
+  if (kind.value !== '请求量' || !pinned.value || hidden.value === 'errors') return
+  const point = points.value.find(p => p.time === pinned.value)
+  if (point) return minuteSample(point, props.logs, point === points.value.at(-1))
+})
 const columns = computed(() => fields[kind.value].map(c => {
   const values = points.value.map(p => c.field === 'p95Ms' ? minuteLatency(p, !!props.http) : p[c.field])
   const name = c.field === 'p95Ms' && props.http ? 'HTTP P95 峰值' : c.name
@@ -38,6 +47,7 @@ const columns = computed(() => fields[kind.value].map(c => {
 const visible = computed(() => columns.value.filter(c => c.field !== hidden.value))
 function toggle(field: string) {
   hidden.value = hidden.value === field ? undefined : field
+  if (hidden.value === 'errors') clear()
 }
 const peak = computed(() => Math.max(0, ...visible.value.flatMap(c => c.values.map(n => n ?? 0))))
 const hasSamples = computed(() => peak.value > 0 || (kind.value === '延迟' && columns.value[0]?.values.some(n => n != null)))
@@ -54,10 +64,12 @@ const barLines = computed(() => lines.value.filter(line => line.total || line.fi
 const empty = computed(() => {
   if (kind.value === '延迟' && props.http) return '暂无 HTTP 耗时样本'
   if (!points.value.length || kind.value === '延迟') return '暂无采样数据'
+  if (props.pending && kind.value === '请求量') return '等待请求结束'
   if (visible.value.length === 1) return '暂无' + visible.value[0].name + (kind.value === '流量' ? '流量' : '')
   return kind.value === '流量' ? '暂无流量' : '暂无请求'
 })
 const plot = ref<HTMLElement>()
+const slider = ref<HTMLElement>()
 const width = ref(320)
 let observer: ResizeObserver | undefined
 onMounted(() => {
@@ -85,8 +97,15 @@ function track(event: MouseEvent) {
 }
 function pin(event?: MouseEvent) {
   if (event) track(event)
-  const time = points.value[hover.value ?? selected.value]?.time
+  const time = points.value[event && hover.value !== null ? hover.value : selected.value]?.time
   pinned.value = time === pinned.value ? undefined : time
+}
+function unpin() {
+  slider.value?.focus({preventScroll:true})
+  clear()
+}
+function inspectMinute() {
+  if (sample.value?.retained) emit('minute',sample.value)
 }
 function clear() {
   pinned.value = undefined
@@ -166,9 +185,9 @@ const description = computed(() => [clock(selected.value), ...lines.value.map(c 
             <i v-if="!bars && segment.dot" class="single" :style="{ ...segment.dot, background: line.color }" />
           </template>
         </template>
-        <div class="target" tabindex="0" role="slider" aria-label="按分钟查看流量"
+        <div ref="slider" class="target" tabindex="0" role="slider" aria-label="按分钟查看流量"
              :aria-valuemin="0" :aria-valuemax="last" :aria-valuenow="selected" :aria-valuetext="description"
-             @pointermove="track" @pointerdown="track" @pointerleave="leave" @blur="clear" @click="pin"
+             @pointermove="track" @pointerdown="track" @pointerleave="leave" @blur="hover=null" @click="pin"
              @focus="hover ??= last" @keydown.left.prevent="move(-1)" @keydown.right.prevent="move(1)"
              @keydown.home.prevent="move(-last)" @keydown.end.prevent="move(last)" @keydown.esc="clear"
              @keydown.enter.prevent="pin()" @keydown.space.prevent="pin()">
@@ -185,6 +204,22 @@ const description = computed(() => [clock(selected.value), ...lines.value.map(c 
           </div>
         </div>
       </template>
+    </div>
+    <section v-if="sample" class="detail" aria-label="分钟错误样本" @keydown.esc.prevent="unpin">
+      <div aria-live="polite">
+        <strong>{{ clock(selected) }}</strong>
+        <span v-if="sample.current">截至本次采样</span>
+        <span :class="{fault:sample.errors}">错误 {{ count(sample.errors) }} 次</span>
+        <span v-if="sample.retained">留存 {{ count(sample.retained) }} 条</span>
+        <span v-else-if="sample.errors">最近 100 条未保留本分钟错误</span>
+      </div>
+      <button v-if="sample.retained" type="button" aria-label="查看本分钟错误样本" @click="inspectMinute">
+        查看样本<ArrowUpRight :size="14" aria-hidden="true"/>
+      </button>
+    </section>
+    <div v-else-if="pending" class="detail" :class="{past:focused && selected!==last}">
+      <div><strong>当前处理中 {{ count(pending) }}</strong><span>暂无已结束记录</span></div>
+      <span>流量随传输更新，耗时与错误在结束时统计。</span>
     </div>
   </section>
 </template>
@@ -216,6 +251,14 @@ const description = computed(() => [clock(selected.value), ...lines.value.map(c 
 .key strong { color:var(--text); font-weight:600 }
 .key small { margin-left:auto; font-size:12px }
 .traffic i { display:block; border-radius:50%; width:7px; height:7px; flex:none }
+.detail,.detail > div { display:flex; align-items:center; flex-wrap:wrap; gap:4px 12px }
+.detail { margin-top:12px; padding-top:10px; border-top:1px solid var(--subline); color:var(--muted); font-size:12px; line-height:1.6; justify-content:space-between }
+.detail.past { visibility:hidden }
+.detail strong { font-weight:600; color:var(--text) }
+.detail .fault { color:var(--danger) }
+.detail button { color:var(--blue); font-size:12px; font-weight:560; min-height:30px; gap:4px; padding:3px 9px; border-radius:7px; background:var(--soft) }
+.detail button:hover { background:#e1ecff }
+.traffic:has(.detail) .plot { min-height:154px }
 .plot { position:relative; flex:1; margin:22px 16px 27px 45px; color:var(--muted); font-size:11px }
 .plot.wide { margin-left:66px }
 .plot.unsampled { margin-left:16px }

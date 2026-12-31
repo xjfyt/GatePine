@@ -6,7 +6,7 @@ import {
   Route, Search, Server, ShieldCheck, SlidersHorizontal, Undo2, UsersRound, X, CornerDownLeft,
   BrainCircuit, ChevronDown, PanelLeftClose, PanelLeftOpen, SearchX, ArrowUp, ArrowDown,
 } from 'lucide-vue-next'
-import { createClient } from './client'
+import { ApiError, createClient } from './client'
 import { createRequestNavigation, requestNavigation } from './components/overview/requestFocus'
 import type { Config, Context, GatewayMetrics, Revision, Session, Status } from './types'
 import { ownsDraft, pauseDraft, reconcileDraft, type DraftIdentity, type PausedDraft } from './components/ops/DraftRecovery'
@@ -334,7 +334,13 @@ async function refresh() {
     metrics.value=data
     seen.value=new Date().toLocaleTimeString('zh-CN',{hour12:false})
     metricError.value=''
-  } catch(e) {if (epoch===sessionEpoch) metricError.value=(e as Error).message}
+  } catch(e) {
+    if (epoch!==sessionEpoch) return
+    // A forbidden read also invalidates paused logs and open diagnostics.
+    // Keep the previous sample for transient network failures only.
+    if (e instanceof ApiError && (e.status===401 || e.status===403)) metrics.value=null
+    metricError.value=(e as Error).message
+  }
   finally {if (epoch===sessionEpoch) fetching.value=false}
 }
 function scheduleRefresh(){

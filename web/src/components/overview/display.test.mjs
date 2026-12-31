@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { curves, percent, visibleSeries } from './display.ts'
+import { curves, percent, tileLatency, visibleSeries } from './display.ts'
+
+test('latency tiles keep subsecond units and shorten long completions', () => {
+  for (const [ms,count,value,unit] of [[0,0,'—',''],[0,5,'0','ms'],[.005,1,'< 0.01','ms'],
+    [999.49,1,'999.49','ms'],[1044.42,1,'1.04','s'],[225000,1,'3.75','min'],
+    [3600000,2,'1','h'],[172800000,1,'2','天']])
+    assert.deepEqual(tileLatency(ms,count),{value,unit})
+})
 
 const series = Array.from({length:60}, (_,i)=>({
   time: new Date(Date.UTC(2026, 11, 31, 1, i)).toISOString(),

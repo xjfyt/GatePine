@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, h, ref, useId, watch } from 'vue'
+import { computed, defineAsyncComponent, h, onBeforeUnmount, onMounted, ref, shallowRef, useId, watch } from 'vue'
 import {
   ArrowRight, ChevronRight, CircleAlert, FileBadge, Layers3, LoaderCircle,
   Network, Route, Server, ServerOff,
@@ -11,7 +11,8 @@ import PoolPressure from './components/overview/PoolPressure.vue'
 import PluginSummary from './components/overview/PluginSummary.vue'
 import AggregateSummary from './components/overview/AggregateSummary.vue'
 import { nodeSummary } from './components/overview/poolPressure'
-import type { LogScope } from './components/overview/logFilter'
+import { minuteInWindow, type LogScope, type MinuteSample } from './components/overview/logFilter'
+import { trendActivity } from './components/overview/dashboard'
 import AccessLog from './components/overview/AccessLog.vue'
 import Summary from './components/overview/Summary.vue'
 import DashboardLinks from './components/overview/DashboardLinks.vue'
@@ -46,15 +47,19 @@ const archive = computed(() => props.ctx.page === 'overview' && props.metrics?.h
 watch([() => props.ctx.page, () => props.ctx.username, () => props.ctx.role,
   () => props.metrics?.startedAt, () => archive.value?.retentionHours], () => { historyOpen.value = false })
 const series = computed(() => props.metrics ? visibleSeries(props.metrics) : [])
+const minutes = ref(60)
+const points = computed(() => series.value.slice(-minutes.value))
+const activity = computed(() => props.metrics && trendActivity(props.metrics, points.value))
 const sessions = computed(() => props.metrics?.sessions?.filter(row => row.active || row.completed) ?? [])
 const sessionOnly = computed(() => sessions.value.length > 0 && props.metrics?.http?.samples === 0)
-const activeOnly = computed(() => sessionOnly.value && !props.metrics?.requests)
+const sessionPending = computed(() => sessionOnly.value && !props.metrics?.requests)
+const activeOnly = computed(() => sessionPending.value || activity.value?.firstPending)
 const preference = ref<TrendKind>()
 const kind = computed({
-  get:() => preference.value ?? (activeOnly.value ? '流量' : '请求量'),
+  get:() => preference.value ?? (sessionPending.value || activity.value?.preferTraffic ? '流量' : '请求量'),
   set:(value:TrendKind) => { preference.value = value },
 })
-const firstRoute = computed(() => !props.published.routes.length && !props.published.listeners.length && !props.metrics?.requests && !sessions.value.length)
+const firstRoute = computed(() => !props.published.routes.length && !props.published.listeners.length && !props.metrics?.requests && !sessions.value.length && !activeOnly.value)
 const resources = computed(() => [
   { name: '监听器', icon: Network, page: 'listeners', total: props.published.listeners.length },
   { name: '服务', icon: Server, page: 'services', total: props.published.services.length },
@@ -68,11 +73,45 @@ const matching = computed(() => props.metrics?.revision == null || props.metrics
 // Pass dashboard drill-down only for this navigation. A later visit via
 // the sidebar starts with all records, including after a browser back action.
 const logScope = ref<LogScope>({})
+const minute = shallowRef<MinuteSample>()
+const logView = ref(0)
+let timeout:number|undefined
+function releaseMinute() {
+  window.clearTimeout(timeout)
+  minute.value = undefined
+}
+function resetLogs() {
+  releaseMinute()
+  logScope.value = {}
+  // Drop any open diagnosis or manually paused list with the old sample.
+  logView.value++
+}
+function expireMinute() {
+  if (minute.value) resetLogs()
+}
 function openLogs(scope:string | LogScope) {
   logScope.value = typeof scope === 'string' ? {status:scope} : scope
   props.ctx.navigate('logs')
 }
-watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} })
+function openMinute(sample:MinuteSample) {
+  if (!sample.retained || !props.metrics || !minuteInWindow(sample, props.metrics.series)) return
+  releaseMinute()
+  minute.value = sample
+  timeout = window.setTimeout(expireMinute, 60 * 60 * 1000)
+  openLogs('error')
+}
+watch(() => props.ctx.page, page => { if (page !== 'logs') resetLogs() })
+watch([() => props.ctx.username, () => props.ctx.role], resetLogs)
+watch(() => props.metrics, (next, previous) => {
+  if (!next || (previous && (previous.startedAt !== next.startedAt || next.uptimeSeconds < previous.uptimeSeconds))) {
+    resetLogs()
+  } else if (minute.value && !minuteInWindow(minute.value, next.series)) expireMinute()
+})
+onMounted(() => window.addEventListener('pagehide', expireMinute))
+onBeforeUnmount(() => {
+  window.removeEventListener('pagehide', expireMinute)
+  releaseMinute()
+})
 </script>
 
 <template>
@@ -90,7 +129,8 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
       </div>
       <span v-if="archive.status==='degraded'" class="maintenance"><CircleAlert :size="14"/>归档异常</span>
     </div>
-    <AccessLog v-if="metrics && ctx.page === 'logs'" :metrics="metrics" :published="published" :initial="logScope" :revision="ctx.revision" />
+    <AccessLog v-if="metrics && ctx.page === 'logs'" :key="logView" :metrics="metrics" :published="published"
+               :initial="logScope" :minute="minute" :revision="ctx.revision" @release="releaseMinute" />
     <HourlyPanel v-else-if="archive && historyOpen" :status="archive" :api="ctx.api" />
     <div v-else-if="metrics" class="dashboard">
       <Summary v-model="kind" :metrics="metrics" :series="series" :interactive="!firstRoute">
@@ -103,10 +143,11 @@ watch(() => props.ctx.page, page => { if (page !== 'logs') logScope.value = {} }
       </div>
       <template v-else>
         <div class="split" :class="{solo:activeOnly}">
-          <Traffic v-model="kind" :series="series" :http="!!metrics.http" />
+          <Traffic :key="logView" v-model="kind" v-model:minutes="minutes" :points="points" :http="!!metrics.http"
+                   :logs="metrics.logs" :pending="activity?.pending" @minute="openMinute" />
           <Responses v-if="!activeOnly" :metrics="metrics" @logs="openLogs" />
         </div>
-        <div :class="activeOnly ? 'split' : 'insights'">
+        <div :class="activeOnly ? ['split',{solo:!sessionOnly}] : 'insights'">
           <SessionStats v-if="sessionOnly" :sessions="sessions" :id="panelId+'sessions'" tabindex="-1" />
           <Insights v-if="!activeOnly" :metrics="metrics" :session-only="sessionOnly" />
           <Process :metrics="metrics" :id="panelId+'process'" tabindex="-1" aria-label="网关进程" />

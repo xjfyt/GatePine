@@ -5,12 +5,13 @@ import type { AiDecision, Config, GatewayMetrics, LogEntry } from '../../types'
 import RequestDiagnosis from './RequestDiagnosis.vue'
 import { decisionFor } from './diagnosis'
 import { precise } from './display'
-import { branchLabel, failed, filterLogs, grpcLabel, matchingRevision, reasonLabel, version, type LogScope } from './logFilter'
+import { branchLabel, failed, filterLogs, grpcLabel, hasUpstream, matchingRevision, reasonLabel, version, type LogScope, type MinuteSample } from './logFilter'
 import { label } from './ranking'
 import { matchesRequest, requestNavigation } from './requestFocus'
 
-const props = defineProps<{ metrics: GatewayMetrics; published: Config; revision:number; initial:LogScope }>()
-const defaults = { query:'', status:'all', grpcStatus:'', method:'', service:'', revision:'', route:'', reason:'', withUpstream:false, minimumMs:0 }
+const props = defineProps<{ metrics: GatewayMetrics; published: Config; revision:number; initial:LogScope; minute?:MinuteSample }>()
+const emit = defineEmits<{ release:[] }>()
+const defaults = { query:'', status:'all', grpcStatus:'', method:'', service:'', revision:'', route:'', reason:'', withUpstream:false, upstream:'', minimumMs:0 }
 const filters = reactive({ ...defaults, ...props.initial, slowestFirst:false })
 const requests = inject(requestNavigation)
 const target = shallowRef(requests?.take())
@@ -31,14 +32,29 @@ const tags = computed(() => ([
   { key:'minimumMs', value:filters.minimumMs && '≥ ' + duration(filters.minimumMs) },
   { key:'grpcStatus', value:filters.grpcStatus && (filters.grpcStatus === 'all' ? '仅 gRPC 调用' : 'gRPC ' + grpcLabel(filters.grpcStatus)) },
 ] as const).filter(tag => tag.value))
-const filterCount = computed(() => tags.value.length + Number(!!filters.route) + Number(filters.withUpstream))
-const hasFilters = computed(() => target.value || filters.query || filters.status === 'error' || filterCount.value)
+const filterCount = computed(() => tags.value.length + Number(!!filters.route) + Number(filters.withUpstream) + Number(!!filters.upstream))
+const hasFilters = computed(() => props.minute || target.value || filters.query || filters.status === 'error' || filterCount.value)
 function dismiss(key:keyof typeof defaults) {
   Object.assign(filters, { [key]:defaults[key] })
 }
 function toggleErrors() { filters.status = filters.status === 'error' ? 'all' : 'error' }
-const frozen = shallowRef<LogEntry[] | null>(null)
+const paused = shallowRef<LogEntry[] | null>(null)
+const frozen = computed(() => props.minute?.rows ?? paused.value)
 const logs = computed(() => frozen.value ?? props.metrics.logs)
+const capture = ref<HTMLElement>()
+const localMinute = new Intl.DateTimeFormat('zh-CN', {
+  month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23', timeZoneName:'shortOffset',
+})
+function release() {
+  if (!props.minute) return
+  clearTarget()
+  copied.value = ''
+  emit('release')
+}
+function togglePause() {
+  if (props.minute) release()
+  else paused.value = paused.value ? null : logs.value.slice()
+}
 const matches = computed(() => target.value?.requestId ? matchesRequest(logs.value,target.value) : logs.value)
 const grpcStatuses = computed(() => [...new Set([...logs.value.map(row => row.grpcStatus ?? ''), filters.grpcStatus])]
   .filter(code => code && code !== 'all').sort((a,b) => a.localeCompare(b,'en',{numeric:true})))
@@ -90,13 +106,17 @@ async function locate() {
   if (wanted === target.value && wanted.requestId && !frozen.value && !selected.value && matches.value.length === 1)
     inspect(matches.value[0])
 }
-onMounted(locate)
+onMounted(() => {
+  if (props.minute) capture.value?.focus({preventScroll:true})
+  else void locate()
+})
 function clearTarget() {
   target.value = undefined
   manualCopy.value = ''
 }
 function clearFilters() {
   clearTarget()
+  release()
   Object.assign(filters, defaults)
 }
 function similar(scope:LogScope) {
@@ -145,6 +165,17 @@ function download() {
 
 <template>
   <section class="panel log-panel" :class="{expanded}" aria-label="访问记录">
+    <section v-if="minute" ref="capture" class="snapshot" tabindex="-1" aria-label="分钟快照">
+      <div>
+        <strong>分钟快照</strong>
+        <time :datetime="new Date(minute.start).toISOString()">{{ localMinute.format(minute.start) }}</time>
+        <span v-if="minute.current">截至本次采样</span>
+      </div>
+      <div>
+        <b>留存错误 {{ minute.retained }} / {{ minute.errors }}</b>
+        <button type="button" aria-label="移除分钟筛选" @click="release">移除分钟筛选<X :size="13" aria-hidden="true"/></button>
+      </div>
+    </section>
     <section v-if="target?.requestId" class="request" aria-label="请求定位">
       <div>
         <b>v{{ target.revision }} · {{ target.route }}</b>
@@ -223,7 +254,7 @@ function download() {
         <ChevronDown :size="14" />
       </label>
       <div class="actions">
-        <button class="btn" :aria-pressed="!!frozen" @click="frozen = frozen ? null : logs.slice()">
+        <button class="btn" :aria-pressed="!!frozen" @click="togglePause">
           <Play v-if="frozen" :size="14" /><Pause v-else :size="14" />{{ frozen ? '恢复刷新' : '暂停刷新' }}
         </button>
         <button class="btn" :disabled="!rows.length" title="导出当前列表的原始记录，不含路由备注" @click="download"><Download :size="15" />导出 JSON</button>
@@ -234,9 +265,12 @@ function download() {
       <input id="manual-request-id" ref="copyField" class="mono" readonly :value="manualCopy" @focus="copyField?.select()">
       <button class="icon-btn" aria-label="关闭手动复制" @click="manualCopy=''"><X :size="14"/></button>
     </div>
-    <div v-if="filterCount" class="constraints" :class="{'tags-only':!filters.route && !filters.withUpstream}">
+    <div v-if="filterCount" class="constraints" :class="{'tags-only':!filters.route && !filters.withUpstream && !filters.upstream}">
       <button v-if="filters.route" @click="filters.route=''">路由 {{ label(filters.route) }} <X :size="13" /></button>
       <button v-if="filters.withUpstream" @click="filters.withUpstream=false">有上游地址 <X :size="13" /></button>
+      <button v-if="filters.upstream" :aria-label="'移除上游地址 '+filters.upstream" @click="filters.upstream=''">
+        <span>上游 {{ filters.upstream }}</span><X :size="13" aria-hidden="true"/>
+      </button>
       <button v-for="tag in tags" :key="tag.key" class="compact-tag" :aria-label="'移除 '+tag.value" @click="dismiss(tag.key)">
         {{ tag.value }} <X :size="13" />
       </button>
@@ -307,7 +341,11 @@ function download() {
               </div>
             </div>
           </td>
-          <td class="upstream mono" :title="row.upstream">{{ !row.upstream || row.upstream === '-' ? '—' : row.upstream }}</td>
+          <td class="upstream mono" :title="row.upstream">
+            <button v-if="hasUpstream(row)" class="focus" :aria-label="'筛选上游地址 '+row.upstream"
+                    @click="filters.upstream=row.upstream">{{ row.upstream }}</button>
+            <span v-else>—</span>
+          </td>
         </tr>
       </tbody>
     </table>
@@ -326,6 +364,12 @@ function download() {
 
 <style scoped>
 .log-panel { overflow:hidden; container:log / inline-size; font-variant-numeric:tabular-nums }
+.snapshot,.snapshot > div { display:flex; flex-wrap:wrap; gap:4px 12px; align-items:center }
+.snapshot { margin:16px 20px 0; padding:9px 14px; color:var(--muted); background:linear-gradient(116deg,#f0f6ff,#f7faff); border:1px solid #dce8ff; border-radius:10px; font-size:12px; line-height:1.6; justify-content:space-between }
+.snapshot strong { color:var(--text); font-size:13px; font-weight:600 }
+.snapshot b { color:#a54431; font-weight:550 }
+.snapshot button { color:var(--blue); gap:3px; font-size:12px; min-height:28px }
+.snapshot button:hover { text-decoration:underline; text-underline-offset:3px }
 .request,.no-id { margin:16px 20px 0; border-radius:10px; border:1px solid #dce8ff; background:linear-gradient(116deg,#f0f6ff,#f7faff); color:#44587b; font-size:13px; padding:10px 14px; overflow-wrap:anywhere }
 .request > div { display:flex; flex-wrap:wrap; align-items:center; gap:5px 16px }
 .request b { color:var(--text); min-width:0; flex:1 }
@@ -349,6 +393,8 @@ function download() {
 .status .rpc { color:var(--blue); font-weight:550 }
 .status .rpc.failure { color:#ac500d }
 .constraints button { font-size:12px; font-weight:550; max-width:100%; overflow-wrap:anywhere; color:var(--blue); border-radius:6px; padding:3px 8px; background:var(--soft) }
+.constraints button span { min-width:0; white-space:normal; text-align:left }
+.constraints button svg { flex:none }
 .focus { display:block; max-width:100%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:500; text-align:left }
 .focus:hover,.error-toggle:hover { color:var(--blue); text-decoration:underline; text-underline-offset:3px }
 .revision { color:var(--muted); width:74px }
@@ -413,11 +459,10 @@ small { display:block; font-size:11.5px; font-weight:400; overflow:hidden; text-
   .compact-controls b { font-size:12px; color:var(--blue); background:var(--soft); border-radius:9px; padding:0 5px }
   .log-panel:not(.expanded) .filters label:not(.lookup),.log-panel:not(.expanded) .actions,
   .log-panel:not(.expanded) .caption select,.caption .error-toggle { display:none }
-  .request,.no-id { margin:14px 14px 0; padding:9px 12px }
+  .request,.no-id,.snapshot { margin:14px 14px 0; padding:9px 12px }
   .constraints.tags-only { display:flex }
   .constraints .compact-tag { display:inline-flex }
   .constraints button { min-height:26px; gap:4px }
-  .constraints button svg { flex:none }
   .constraints,.manual { padding-inline:14px }
   .caption { padding-block:10px }
   table,tbody { display:block }
@@ -432,7 +477,8 @@ small { display:block; font-size:11.5px; font-weight:400; overflow:hidden; text-
   .service { grid-area:service; display:flex; flex-wrap:wrap; align-items:center; min-width:0; gap:2px 6px }
   .service .note::before { content:'· '; font-weight:600 }
   .revision { grid-area:revision; place-self:start end }
-  .service .focus { white-space:normal; overflow-wrap:anywhere }
+  .service .focus,.upstream .focus { white-space:normal; overflow-wrap:anywhere }
+  .upstream .focus { display:inline; font:inherit }
   .trace,.cause,small,.canary,.primary { font-size:12px }
   .elapsed { grid-area:elapsed; justify-self:end }
   .upstream { grid-area:upstream }

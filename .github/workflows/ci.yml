@@ -104,3 +104,4 @@ jobs:
           node scripts/site-console-smoke.mjs target/debug/gatepine
           node scripts/plugin-console-smoke.mjs target/debug/gatepine
           node scripts/request-console-smoke.mjs target/debug/gatepine
+          node scripts/traffic-console-smoke.mjs target/debug/gatepine

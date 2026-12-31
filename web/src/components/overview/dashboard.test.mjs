@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { dashboardLinks } from './dashboard.ts'
+import { dashboardLinks, trendActivity } from './dashboard.ts'
 import { failed } from './logFilter.ts'
 import { nodeSummary } from './poolPressure.ts'
 
@@ -8,6 +8,27 @@ const plugins = {concurrencyLimit:64,inFlight:0,reportCapacity:256,reportPending
   denied:100,reportRetries:3,unavailable:0,busy:0}
 const list = (m, health=[], logs=[]) =>
   dashboardLinks(m,nodeSummary(health).excluded,logs.filter(failed).length)
+
+test('first live streams have byte samples before any completed requests',()=>{
+  const active = {requests:0,active:12,connections:{active:1},llm:{activeStreams:4}}
+  const empty = {requests:0,bytesIn:0,bytesOut:0}
+  const writing = {...empty,bytesOut:7}
+  assert.deepEqual(trendActivity(active,[empty]),{firstPending:true,preferTraffic:false,pending:12})
+  assert.deepEqual(trendActivity(active,[writing]),{firstPending:true,preferTraffic:true,pending:12})
+  assert.deepEqual(trendActivity({...active,llm:undefined},[{...empty,bytesIn:5}]),
+    {firstPending:true,preferTraffic:true,pending:12})
+  assert.deepEqual(trendActivity({...active,active:0,llm:undefined},[writing]),
+    {firstPending:false,preferTraffic:false,pending:0})
+})
+
+test('an empty recent window may have earlier completions and current activity',()=>{
+  const active = {requests:30,active:2}
+  const live = {requests:0,bytesIn:0,bytesOut:128}
+  assert.deepEqual(trendActivity(active,[live]),{firstPending:false,preferTraffic:true,pending:2})
+  assert.deepEqual(trendActivity(active,[{...live,requests:1},live]),{firstPending:false,preferTraffic:false,pending:0})
+  assert.deepEqual(trendActivity({requests:0,active:0,connections:{active:25}},[]),
+    {firstPending:false,preferTraffic:false,pending:0})
+})
 
 test('idle and legacy snapshots cannot manufacture warnings or a memory reading',()=>{
   assert.deepEqual(list({errors:90,plugins,rssBytes:0}),[])

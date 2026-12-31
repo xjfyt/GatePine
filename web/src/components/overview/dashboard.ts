@@ -1,5 +1,17 @@
 import type { GatewayMetrics, PluginMetrics } from '../../types'
 
+// Active requests include HTTP and L4. They are neither connection slots nor
+// a count of SSE streams. Never apply their current value to a historical point.
+export function trendActivity(m:GatewayMetrics, points:GatewayMetrics['series']) {
+  const live = m.active > 0 || (m.llm?.activeStreams ?? 0) > 0
+  const waiting = live && !points.some(p => p.requests > 0)
+  return {
+    firstPending:live && m.requests === 0,
+    preferTraffic:waiting && points.some(p => p.bytesIn > 0 || p.bytesOut > 0),
+    pending:waiting && m.active > 0 ? m.active : 0,
+  }
+}
+
 export interface DashboardLink {
   target:'logs'|'nodes'|'plugins'|'sessions'|'streams'|'process'
   name:string

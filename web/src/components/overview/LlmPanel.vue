@@ -92,6 +92,7 @@ const details = computed(() => {
               <i :style="{background:row.color}"/>{{ row.label }} <b>{{ number(row.count) }}</b>
             </span>
           </div>
+          <p v-if="active.activeStreams">流量与用量按已结束请求统计。</p>
         </template>
         <p v-else>响应头已到达。流结束后更新流量、时延和用量。</p>
       </div>

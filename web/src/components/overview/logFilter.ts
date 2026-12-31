@@ -1,4 +1,4 @@
-import type { LogEntry, Route } from '../../types'
+import type { GatewayMetrics, LogEntry, Route } from '../../types'
 
 export type LogScope = {
   status?:string
@@ -9,6 +9,7 @@ export type LogScope = {
   service?:string
   revision?:string
   withUpstream?:boolean
+  upstream?:string
 }
 
 const reasons = new Map([
@@ -49,6 +50,42 @@ export function grpcLabel(code:string, short = false) {
 export function failed(row:LogEntry) {
   return row.grpcStatus == null ? row.status >= 400 : row.status !== 200 || row.grpcStatus !== '0'
 }
+
+export type MinuteSample = {
+  start:number
+  current:boolean
+  errors:number
+  retained:number
+  rows:LogEntry[]
+}
+
+// Event timestamps and the minute series both use completion time in UTC.
+// Retain only references to this minute's rows, including successful calls
+// so that the error filter can be toggled within the same snapshot.
+export function minuteSample(
+  point:Pick<GatewayMetrics['series'][number],'time'|'errors'>,
+  logs:readonly LogEntry[],
+  current:boolean,
+):MinuteSample|undefined {
+  const start = Date.parse(point.time)
+  if (!Number.isFinite(start) || start % 60000 || !Number.isSafeInteger(point.errors) || point.errors < 0) return
+  const rows:LogEntry[] = []
+  let retained = 0
+  for (let i=0; i<Math.min(logs.length,100); i++) {
+    const row = logs[i]
+    const time = Date.parse(row.time)
+    if (time >= start && time < start + 60000) {
+      rows.push(row)
+      if (failed(row)) retained++
+    }
+  }
+  return {start,current,errors:point.errors,retained,rows}
+}
+
+export function minuteInWindow(sample:MinuteSample, series:GatewayMetrics['series']) {
+  return series.some(point => Date.parse(point.time) === sample.start)
+}
+
 type Filters = LogScope & {
   query:string
   method:string
@@ -141,6 +178,7 @@ export function filterLogs(
     if (filters.reason && row.reason !== filters.reason) return false
     if (filters.revision && (version(row) || '0') !== filters.revision) return false
     if (filters.withUpstream && !hasUpstream(row)) return false
+    if (filters.upstream && (!hasUpstream(row) || row.upstream !== filters.upstream)) return false
     if (row.durationMs < minimumMs) return false
     if (filters.grpcStatus && (!row.grpcStatus || (filters.grpcStatus !== 'all' && row.grpcStatus !== filters.grpcStatus))) return false
     if (status === 'error' && !failed(row)) return false

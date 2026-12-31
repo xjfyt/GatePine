@@ -12,7 +12,13 @@ const times = computed(() => [
   { name: 'P50', ms: latency.value.p50Ms },
   { name: 'P90', ms: latency.value.p90Ms },
   { name: 'P99', ms: latency.value.p99Ms },
-])
+].map(row => ({
+  ...row,
+  value: !samples.value || row.ms == null ? '—' : row.ms >= 1e6 ? compact(row.ms) : precise(row.ms),
+})))
+// Reserve space for the whole number. Four long labels are easier
+// to compare in a two-by-two layout than when split at a digit.
+const twoRows = computed(() => times.value.reduce((n, t) => n + Math.max(3, t.value.length), 0) > 24)
 const buckets = computed(() => {
   const data = latency.value.latencyBuckets ?? []
   const max = Math.max(1, ...data.map(b => b.count))
@@ -41,9 +47,9 @@ const protocols = computed(() => (props.metrics.protocols ?? []).filter(p => p.r
       <h2>{{ metrics.http ? 'HTTP 耗时分布' : '耗时分布' }}</h2>
       <span :title="'启动至今 ' + count(samples) + ' 个完成样本'">{{ compact(samples) }} 次 · ms</span>
     </header>
-    <div class="times">
+    <div class="times" :class="{ 'two-rows': twoRows }">
       <div v-for="row in times" :key="row.name">
-        {{ row.name }}<strong>{{ samples ? precise(row.ms) : '—' }}</strong>
+        {{ row.name }}<strong :title="samples && row.ms != null ? precise(row.ms) + ' ms' : undefined">{{ row.value }}</strong>
       </div>
     </div>
     <template v-if="samples && buckets.length">
@@ -84,8 +90,9 @@ const protocols = computed(() => (props.metrics.protocols ?? []).filter(p => p.r
 header,.protocol,.axis { display:flex; justify-content:space-between; align-items:center; gap:9px }
 header { margin-bottom:12px; flex-wrap:wrap }
 h2 { font-size:15px; color:var(--text) }
-.times { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; margin:2px 0 14px }
-.times strong { display:block; margin-top:3px; color:var(--text); font-size:clamp(14px,5.6cqw,18px); line-height:1.25; letter-spacing:-.02em; overflow-wrap:anywhere }
+.times { display:grid; grid-template-columns:repeat(4,minmax(max-content,1fr)); gap:8px; margin:2px 0 14px }
+.times.two-rows { grid-template-columns:repeat(2,minmax(max-content,1fr)) }
+.times strong { display:block; margin-top:3px; color:var(--text); font-size:clamp(14px,5.6cqw,18px); line-height:1.25; letter-spacing:-.02em; white-space:nowrap; font-variant-numeric:tabular-nums }
 .bars { display:flex; border-bottom:1px solid var(--line); flex:1; min-height:65px; background:repeating-linear-gradient(to bottom,#edf2fb 0 1px,transparent 1px 50%) }
 .bars div { flex:1; display:flex; align-items:end; cursor:crosshair; padding-inline:.45% }
 .bars div.picked { background:var(--hover) }
