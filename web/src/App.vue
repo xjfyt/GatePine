@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, h, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import {
   Activity, ArrowUpFromLine, BookOpenText, ChevronRight, CircleAlert, CircleCheck, CodeXml, FileClock,
   Globe2, History, Info, KeyRound, LayoutDashboard, LogOut, Menu, Network as NetworkIcon, RefreshCw,
-  Route, Search, Server, ShieldCheck, SlidersHorizontal, Undo2, UsersRound, X, CornerDownLeft, Boxes,
+  Route, Search, Server, ShieldCheck, SlidersHorizontal, Undo2, UsersRound, X, CornerDownLeft,
+  BrainCircuit, ChevronDown, PanelLeftClose, PanelLeftOpen, SearchX, ArrowUp, ArrowDown,
 } from 'lucide-vue-next'
 import { createClient } from './client'
 import type { Config, Context, GatewayMetrics, Identity, Revision, Session, Status } from './types'
@@ -14,6 +15,11 @@ import Network from './pages/Network.vue'
 import Ops from './pages/Ops.vue'
 import './shell.css'
 
+const AiGateway = defineAsyncComponent({
+  loader: () => import('./pages/AiGateway.vue'),
+  loadingComponent: {render:()=>h('p',{class:'muted',role:'status'},'正在加载 AI 网关…')},
+  errorComponent: {render:()=>h('p',{class:'gp-editing failed',role:'alert'},'无法加载 AI 网关。请先导出未发布的草案，再刷新页面。')},
+})
 const groups = [
   { name:'监控', links:[
     {id:'overview',name:'运行概览',icon:LayoutDashboard},
@@ -26,6 +32,7 @@ const groups = [
     {id:'listeners',name:'网络监听',icon:NetworkIcon},
     {id:'certificates',name:'域名证书',icon:ShieldCheck},
     {id:'policies',name:'访问策略',icon:SlidersHorizontal},
+    {id:'ai',name:'AI 网关',icon:BrainCircuit},
   ]},
   { name:'系统', links:[
     {id:'releases',name:'发布历史',icon:History},
@@ -41,6 +48,15 @@ const loading = ref(true)
 const signedIn = ref(false)
 const failure = ref('')
 const menuOpen = ref(false)
+const narrowScreen = matchMedia('(max-width: 900px)')
+const openMenuButton = ref<HTMLButtonElement>()
+const closeMenuButton = ref<HTMLButtonElement>()
+const heading = ref<HTMLElement>()
+const compact = ref(sessionStorage.getItem('gatepine.compact')==='1')
+const compactHint = ref<{label:string;top:number}>()
+const cadence = [5,15,30,60]
+const previousCadence = Number(sessionStorage.getItem('gatepine.refresh'))
+const refreshSeconds = ref(cadence.includes(previousCadence) ? previousCadence : cadence[0])
 const launcher = ref<HTMLDialogElement>()
 const searchBox = ref<HTMLInputElement>()
 const keyword = ref('')
@@ -57,11 +73,12 @@ const message = ref<{text:string;type:'info'|'success'|'error'}>()
 const client = createClient(() => reset('会话已过期，请重新登录。'))
 let toastTimer: number
 let interval: number
+let sessionEpoch = 0
 
 function empty():Config { return {services:[],listeners:[],routes:[],policies:[],certificates:[]} }
 const ctx = reactive<Context>({
   page:'overview', role:'viewer', username:'', revision:0, config:empty(),
-  get dirty():boolean {return JSON.stringify(this.config) !== JSON.stringify(published.value)},
+  get dirty():boolean {return dirty.value},
   api:client.api, navigate, reload,
   toast(text,type='info'){
     message.value = {text,type}
@@ -69,17 +86,53 @@ const ctx = reactive<Context>({
     toastTimer = window.setTimeout(()=>message.value=undefined,type==='error'?7000:3200)
   },
 })
+// Compare only on edits and publication, not every time the metrics refresh.
+const dirty = computed(() => JSON.stringify(ctx.config) !== JSON.stringify(published.value))
+const counts = computed<Record<string,number>>(() => ({
+  listeners:ctx.config.listeners.length, services:ctx.config.services.length, routes:ctx.config.routes.length,
+}))
+const aliases:Record<string,string> = {
+  overview:'统计 仪表盘 dashboard 流量 性能', logs:'请求 日志 log',
+  sites:'站点 域名 静态页面 html', listeners:'端口 四层 tcp udp tls', services:'反向代理 节点 upstream 负载均衡',
+  routes:'重写 重定向 转发 试算 proxy', certificates:'自动续期 https ssl tls',
+  policies:'跨域 限流 白名单 黑名单 cors', ai:'llm 推理 模型 供应商 token',
+  releases:'版本 回滚 恢复', users:'角色 账号 账户 单点登录 sso oidc', keys:'令牌 mcp skill token',
+}
 const available = computed(() => groups.map(g=>({...g,links:g.links.filter(l=>!l.adminOnly||ctx.role==='admin')})))
 const title = computed(() => available.value.flatMap(g=>g.links).find(l=>l.id===ctx.page)?.name ?? '运行概览')
-const shortcuts = computed(() => available.value.flatMap(group=>group.links.map(link=>({...link,group:group.name})))
-  .filter(link=>(link.name + link.group + link.id).toLowerCase().includes(keyword.value.trim().toLowerCase())))
-watch(keyword,()=>{selected.value=0})
+const shortcuts = computed(() => {
+  const words = keyword.value.trim().toLowerCase().split(/\s+/)
+  return available.value.flatMap(group=>group.links.map(link=>({...link,group:group.name})))
+    .filter(link=>{
+      const terms = [link.name,link.group,link.id,aliases[link.id]].join(' ').toLowerCase()
+      return words.every(word=>terms.includes(word))
+    })
+})
+watch(keyword,()=>{
+  selected.value=0
+  launcher.value?.querySelector('#gp-matches')?.scrollTo(0,0)
+})
+watch(compact,value=>{
+  compactHint.value=undefined
+  sessionStorage.setItem('gatepine.compact',value?'1':'0')
+})
+watch(menuOpen,open=>{
+  if (open) closeMenuButton.value?.focus()
+  else if (narrowScreen.matches) openMenuButton.value?.focus()
+},{flush:'post'})
+function closeMenu(){menuOpen.value=false;compactHint.value=undefined}
+function hint(event:Event,label:string){
+  if (narrowScreen.matches || !compact.value) return
+  const {top,height} = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  compactHint.value={label,top:top+height/2}
+}
 async function openLauncher(){
   keyword.value=''
   selected.value=0
-  menuOpen.value=false
+  closeMenu()
   await nextTick()
   launcher.value?.showModal()
+  launcher.value?.querySelector('#gp-matches')?.scrollTo(0,0)
   searchBox.value?.focus()
 }
 function jumpTo(index:number){
@@ -96,17 +149,17 @@ async function move(delta:number){
   launcher.value?.querySelector('[aria-selected=true]')?.scrollIntoView({block:'nearest'})
 }
 const monitor = computed(() => ctx.page==='overview'||ctx.page==='logs')
+const needsRecovery = computed(()=>(metrics.value?.ready??readyAtLoad.value)===false)
 const endpoint = computed(() => {
   if (metricError.value) return '连接中断'
   if (!metrics.value) return '连接中'
-  return metrics.value.ready===false ? '尚未就绪' : '运行中'
+  return needsRecovery.value ? '尚未就绪' : '运行中'
 })
-const needsRecovery = computed(()=>(metrics.value?.ready??readyAtLoad.value)===false)
 const online = computed(() => endpoint.value==='运行中')
 function loadPage(){
   const id = location.hash.slice(1)
   ctx.page = available.value.some(g=>g.links.some(l=>l.id===id)) ? id : 'overview'
-  menuOpen.value = false
+  closeMenu()
   launcher.value?.close()
   window.scrollTo(0,0)
 }
@@ -130,6 +183,8 @@ function applied(current:Revision) {
   void refresh()
 }
 function reset(problem='') {
+  sessionEpoch++
+  fetching.value=false
   client.identify()
   signedIn.value = false
   menuOpen.value = false
@@ -197,14 +252,25 @@ async function start(){
 }
 async function refresh() {
   if (fetching.value || !signedIn.value || document.hidden) return
+  const epoch=sessionEpoch
   fetching.value=true
   try {
-    metrics.value=await ctx.api<GatewayMetrics>('/metrics')
+    const data=await ctx.api<GatewayMetrics>('/metrics')
+    if (epoch!==sessionEpoch) return
+    metrics.value=data
     seen.value=new Date().toLocaleTimeString('zh-CN',{hour12:false})
     metricError.value=''
-  } catch(e) {metricError.value=(e as Error).message}
-  finally {fetching.value=false}
+  } catch(e) {if (epoch===sessionEpoch) metricError.value=(e as Error).message}
+  finally {if (epoch===sessionEpoch) fetching.value=false}
 }
+function scheduleRefresh(){
+  clearInterval(interval)
+  interval=window.setInterval(refresh,refreshSeconds.value*1000)
+}
+watch(refreshSeconds,seconds=>{
+  scheduleRefresh()
+  sessionStorage.setItem('gatepine.refresh',String(seconds))
+})
 function beforeLeave(e:BeforeUnloadEvent){
   if (signedIn.value && ctx.dirty) {
     e.preventDefault()
@@ -212,7 +278,7 @@ function beforeLeave(e:BeforeUnloadEvent){
   }
 }
 function onKey(e:KeyboardEvent){
-  if(e.key==='Escape') menuOpen.value=false
+  if(e.key==='Escape') closeMenu()
   if((e.metaKey||e.ctrlKey) && e.key.toLowerCase()==='k' && signedIn.value && !document.querySelector('dialog[open]')){
     e.preventDefault()
     void openLauncher()
@@ -220,7 +286,8 @@ function onKey(e:KeyboardEvent){
 }
 onMounted(()=>{
   void start()
-  interval=window.setInterval(refresh,5000)
+  scheduleRefresh()
+  narrowScreen.addEventListener('change',closeMenu)
   window.addEventListener('hashchange',loadPage)
   window.addEventListener('keydown',onKey)
   window.addEventListener('beforeunload',beforeLeave)
@@ -229,6 +296,7 @@ onMounted(()=>{
 onUnmounted(()=>{
   clearInterval(interval)
   clearTimeout(toastTimer)
+  narrowScreen.removeEventListener('change',closeMenu)
   window.removeEventListener('hashchange',loadPage)
   window.removeEventListener('keydown',onKey)
   window.removeEventListener('beforeunload',beforeLeave)
@@ -238,56 +306,85 @@ onUnmounted(()=>{
 
 <template>
   <Login v-if="!signedIn" :api="ctx.api" :status="status" :loading="loading" :failure="failure" @retry="start" @authenticated="authenticated"/>
-  <div v-else class="gp-shell" :class="{'gp-mobile-open':menuOpen}">
-    <button v-if="menuOpen" class="gp-scrim" aria-label="收起导航" @click="menuOpen=false"/>
+  <div v-else class="gp-shell" :class="{'gp-mobile-open':menuOpen,'gp-compact':compact}">
+    <button v-if="!menuOpen" class="gp-skip" @click="heading?.focus()">跳到主要内容</button>
+    <div v-if="menuOpen" class="gp-scrim" aria-hidden="true" @click="closeMenu"/>
     <aside class="gp-sidebar" id="gp-sidebar">
-      <div class="gp-brand"><img width="30" height="30" alt="" src="/pine.svg">GatePine
-        <button class="icon-btn gp-mobile" aria-label="收起导航" @click="menuOpen=false"><X :size="18"/></button>
+      <div class="gp-brand">
+        <a href="#overview" aria-label="GatePine 首页" @click="closeMenu">
+          <img width="32" height="32" alt="" src="/pine.svg"><span>GatePine</span>
+        </a>
+        <button ref="closeMenuButton" class="icon-btn gp-mobile" aria-label="收起导航" @click="closeMenu"><X :size="18"/></button>
       </div>
-      <button class="gp-find" @click="openLauncher"><Search :size="15"/>快速导航<kbd>{{ shortcut }}</kbd></button>
-      <nav aria-label="主导航">
+      <button class="gp-find" aria-label="快速导航" :title="'快速导航 · '+shortcut" aria-haspopup="dialog" @click="openLauncher">
+        <Search :size="16"/><span>快速导航</span><kbd>{{ shortcut }}</kbd>
+      </button>
+      <nav aria-label="主导航" @scroll="compactHint=undefined">
         <section v-for="g in available" :key="g.name">
           <h2>{{ g.name }}</h2>
-          <a v-for="link in g.links" :key="link.id" :href="'#'+link.id" :aria-current="ctx.page===link.id?'page':undefined" @click="menuOpen=false">
-            <component :is="link.icon" :size="17"/>
-            {{ link.name }}
-            <span class="gp-count" v-if="['listeners','services','routes'].includes(link.id)">{{ ctx.config[link.id as keyof Config].length }}</span>
+          <a v-for="link in g.links" :key="link.id" :href="'#'+link.id" :aria-label="link.name"
+            :aria-current="ctx.page===link.id?'page':undefined" @click="closeMenu"
+            @pointerenter="hint($event,link.name)" @pointerleave="compactHint=undefined"
+            @focus="hint($event,link.name)" @blur="compactHint=undefined">
+            <component :is="link.icon" :size="18"/>
+            <span>{{ link.name }}</span>
+            <span class="gp-count" v-if="counts[link.id]!=null">{{ counts[link.id] }}</span>
           </a>
         </section>
       </nav>
+      <span v-if="compactHint" aria-hidden="true" class="gp-hint" :style="{top:compactHint.top+'px'}">{{ compactHint.label }}</span>
       <div class="gp-profile">
-        <span class="gp-avatar">{{ ctx.username[0]?.toUpperCase() }}</span>
+        <span class="gp-avatar" :title="ctx.username+' · '+roles[ctx.role]">{{ [...ctx.username][0]?.toUpperCase() }}</span>
         <div><b :title="ctx.username">{{ ctx.username }}</b><small>{{ roles[ctx.role] }}</small></div>
         <button class="icon-btn" title="退出登录" aria-label="退出登录" @click="logout"><LogOut :size="16"/></button>
       </div>
     </aside>
-    <div class="gp-workspace">
+    <div class="gp-workspace" :inert="menuOpen">
       <header class="gp-top">
-        <button class="icon-btn gp-mobile" aria-label="打开导航" :aria-expanded="menuOpen" aria-controls="gp-sidebar" @click="menuOpen=true"><Menu :size="20"/></button>
-        <div class="gp-crumb"><Boxes class="gp-box" :size="16"/><span>{{ host }}</span><ChevronRight :size="14"/>{{ title }}</div>
-        <div class="gp-mobile gp-small-brand"><img width="24" height="24" alt="" src="/pine.svg">GatePine</div>
+        <button ref="openMenuButton" class="icon-btn gp-mobile" aria-label="打开导航" :aria-expanded="menuOpen" aria-controls="gp-sidebar" @click="menuOpen=true"><Menu :size="20"/></button>
+        <button class="icon-btn gp-collapse" :title="compact?'展开侧栏':'收起侧栏'" :aria-label="compact?'展开侧栏':'收起侧栏'"
+          aria-controls="gp-sidebar" :aria-expanded="!compact" @click="compact=!compact">
+          <component :is="compact?PanelLeftOpen:PanelLeftClose" :size="18"/>
+        </button>
+        <div class="gp-crumb">
+          <i class="gp-pulse" :class="{online}" :title="endpoint"/>
+          <span :title="host">{{ host }}</span><ChevronRight :size="14"/>{{ title }}
+        </div>
+        <div class="gp-mobile gp-small-brand"><img width="24" height="24" alt="" src="/pine.svg"><span>GatePine</span></div>
         <span class="spacer"/>
-        <a class="gp-revision" href="#releases" :title="'配置版本 v'+ctx.revision"><History :size="14"/>v{{ ctx.revision }}</a>
+        <a class="gp-revision" href="#releases" :title="'配置版本 v'+ctx.revision"><History :size="15"/>v{{ ctx.revision }}</a>
         <button class="icon-btn" title="导入或导出配置" aria-label="配置文件" @click="publishDialog?.show('file')"><CodeXml :size="17"/></button>
-        <button v-if="ctx.dirty" class="icon-btn" title="放弃草案" aria-label="放弃草案" @click="publishDialog?.show('discard')"><Undo2 :size="16"/></button>
+        <button v-if="ctx.dirty" class="icon-btn gp-discard" title="放弃草案" aria-label="放弃草案" @click="publishDialog?.show('discard')"><Undo2 :size="16"/></button>
         <button v-if="ctx.role!=='viewer'" class="btn gp-apply" :class="{primary:ctx.dirty||needsRecovery}" :disabled="!ctx.dirty&&!needsRecovery" @click="publishDialog?.show('preview')">
           <ArrowUpFromLine :size="15"/>预览发布
         </button>
         <span v-else class="badge">只读</span>
       </header>
-      <main class="gp-main">
+      <main class="gp-main" aria-labelledby="gp-title">
         <div v-if="needsRecovery" role="alert" class="gp-editing failed"><CircleAlert :size="16"/>网关未就绪。请检查端口占用、证书与静态目录，修复后重新发布配置。</div>
-        <div v-if="ctx.dirty" class="gp-editing"><Info :size="15"/>当前编辑的是未发布草案。离开控制台前请发布或导出。</div>
+        <div v-if="ctx.dirty" class="gp-editing" role="status"><Info :size="15"/>草案尚未发布，离开控制台前请发布或导出。</div>
         <div class="gp-heading">
-          <h1>{{ title }}</h1>
-          <span v-if="ctx.page==='overview'" class="gp-health" :class="{online}"><i/>{{ endpoint }}</span>
+          <h1 id="gp-title" ref="heading" tabindex="-1">{{ title }}</h1>
+          <span v-if="ctx.page==='overview'" class="gp-health" :class="{online}"><Activity :size="14"/>{{ endpoint }}</span>
           <span class="spacer"/>
-          <template v-if="monitor">
+          <template v-if="monitor||ctx.page==='ai'">
             <small v-if="seen">更新于 {{ seen }}</small>
-            <button class="btn small" aria-label="刷新指标" :disabled="fetching" @click="refresh"><RefreshCw :size="14" :class="{'gp-spin':fetching}"/>刷新</button>
+            <div class="gp-refresh">
+              <button aria-label="刷新指标" title="立即刷新" :disabled="fetching" @click="refresh"><RefreshCw :size="14" :class="{'gp-spin':fetching}"/></button>
+              <label>
+                <select v-model="refreshSeconds" aria-label="自动刷新间隔" title="自动刷新间隔">
+                  <option v-for="seconds in cadence" :key="seconds" :value="seconds">{{ seconds }} 秒</option>
+                </select>
+                <ChevronDown :size="13"/>
+              </label>
+            </div>
           </template>
         </div>
-        <Overview v-if="monitor" :key="ctx.page" :ctx="ctx" :metrics="metrics" :published="published" :pending="fetching" :error="metricError" @refresh="refresh"/>
+        <Overview v-if="monitor" :ctx="ctx" :metrics="metrics" :published="published" :pending="fetching" :error="metricError" @refresh="refresh"/>
+        <template v-else-if="ctx.page==='ai'">
+          <div v-if="metricError" class="gp-editing failed" role="alert"><CircleAlert :size="16"/>推理指标刷新失败，{{ metrics?'显示上次采样结果。':'请稍后重试。' }}</div>
+          <AiGateway :ctx="ctx" :metrics="metrics" :published="published"/>
+        </template>
         <Network v-else-if="['sites','routes','services','listeners'].includes(ctx.page)" :key="ctx.page" :ctx="ctx"/>
         <Ops v-else :key="ctx.page" :ctx="ctx"/>
       </main>
@@ -308,8 +405,11 @@ onUnmounted(()=>{
           <component :is="link.icon" :size="16"/>{{ link.name }}
           <small>{{ link.group }}</small><CornerDownLeft :size="14"/>
         </button>
-        <p v-if="shortcuts.length===0">未找到匹配的页面</p>
+        <p v-if="shortcuts.length===0"><SearchX :size="20"/>未找到匹配的页面</p>
       </div>
+      <footer aria-hidden="true"><kbd><ArrowUp :size="12"/></kbd><kbd><ArrowDown :size="12"/></kbd>选择
+        <kbd><CornerDownLeft :size="12"/></kbd>前往<span class="spacer"/><kbd>esc</kbd>关闭
+      </footer>
     </dialog>
     <Publish ref="publishDialog" :ctx="ctx" @published="applied"/>
     <Transition>
