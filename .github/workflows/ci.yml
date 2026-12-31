@@ -67,4 +67,6 @@ jobs:
           node scripts/ai-console-smoke.mjs target/debug/gatepine
           node scripts/rollout-console-smoke.mjs target/debug/gatepine
           node scripts/governance-console-smoke.mjs target/debug/gatepine
+          node scripts/draft-console-smoke.mjs target/debug/gatepine
+          node scripts/operation-console-smoke.mjs target/debug/gatepine
           node scripts/oidc-smoke.mjs target/debug/gatepine

@@ -6,6 +6,8 @@ import {
 } from 'lucide-vue-next'
 import type { Config, Context, Preview, Revision } from './types'
 import { ApiError } from './client'
+import OperationNotice from './components/ops/OperationNotice.vue'
+import { checkOperation, reasonLength, submitOperation, type Verification } from './components/ops/Operation'
 
 const props = defineProps<{ctx: Context}>()
 const emit = defineEmits<{published:[revision:Revision]}>()
@@ -15,6 +17,8 @@ const busy = ref(false)
 const phase = ref<'preview'|'discard'|'file'>('preview')
 const error = ref('')
 const reason = ref('')
+const length = computed(() => reasonLength(reason.value))
+const verification = shallowRef<Verification>()
 const conflict = ref(false)
 const raw = ref('')
 const proposal = shallowRef<{config:Config;baseRevision:number}>()
@@ -142,6 +146,7 @@ function close() {
 }
 function clearModal() {
   modal.value?.close()
+  verification.value = undefined
   result.value = proposal.value = undefined
   raw.value = reason.value = ''
 }
@@ -175,12 +180,26 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
       result.value = await props.ctx.api<Preview>('/preview','POST',proposal.value)
       return
     } else {
-      if (!result.value || !proposal.value || conflict.value || !reason.value.trim()) return
-      const current = await props.ctx.api<Revision>('/publish','POST',{...proposal.value,reason:reason.value.trim()})
-      emit('published',current)
+      if (!result.value || !proposal.value || conflict.value || !length.value || length.value>300) return
+      const outcome = verification.value
+        ? await checkOperation(props.ctx,verification.value.recheck)
+        : await submitOperation(props.ctx,{...proposal.value,reason:reason.value})
+      if (!modal.value?.open) return
+      if ('recheck' in outcome) {
+        verification.value = outcome
+        return
+      }
+      verification.value = undefined
+      if ('blocked' in outcome) {
+        conflict.value = true
+        error.value = outcome.blocked
+        return
+      }
+      emit('published',outcome.current)
     }
     clearModal()
   } catch (e) {
+    verification.value = undefined
     error.value = e instanceof SyntaxError ? '无法解析 JSON，请检查格式。' : (e as Error).message
     conflict.value = e instanceof ApiError && e.status === 409
   } finally { busy.value = false }
@@ -205,7 +224,8 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
           <div class="summary">
             <span>基于配置 <b class="mono">v{{ proposal?.baseRevision }}</b></span>
             <div role="status">
-              <span v-if="result && !conflict" class="pass"><CircleCheck :size="15"/>预检通过</span>
+              <span v-if="verification">待核对</span>
+              <span v-else-if="result && !conflict" class="pass"><CircleCheck :size="15"/>预检通过</span>
               <span v-else-if="busy"><LoaderCircle :size="15" class="gp-spin"/>正在预检配置…</span>
             </div>
           </div>
@@ -260,11 +280,13 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
             <div>
               <div class="reason">
                 <label for="gp-reason">发布说明</label>
-                <small class="muted">{{ reason.length }} / 300</small>
+                <small :class="length>300 ? 'over' : 'muted'">{{ length }} / 300</small>
               </div>
-              <textarea id="gp-reason" v-model="reason" maxlength="300" rows="2" required
-                :disabled="busy || conflict" placeholder="记录改动原因，方便日后追溯"/>
+              <textarea id="gp-reason" v-model="reason" rows="2" required :aria-invalid="length>300"
+                :disabled="busy || conflict || !!verification" placeholder="记录改动原因，方便日后追溯"/>
+              <p v-if="length>300" class="over" role="alert">发布说明最多 300 字，请精简后再发布。</p>
             </div>
+            <OperationNotice v-if="verification" :check="verification"/>
           </template>
         </template>
         <template v-if="phase==='file'">
@@ -294,7 +316,10 @@ async function act(mode:'preview'|'publish'|'discard'|'file') {
         <button v-if="phase==='file'" type="button" class="btn ghost" :disabled="busy||!raw.trim()" @click="save"><Download :size="15"/>导出</button>
         <span class="spacer"/>
         <button type="button" class="btn" :disabled="busy" @click="close">取消</button>
-        <button v-if="phase==='preview'" class="btn primary" :disabled="busy||!result||conflict||!reason.trim()">
+        <button v-if="phase==='preview' && verification" class="btn primary" :disabled="busy">
+          <LoaderCircle v-if="busy" :size="15" class="gp-spin"/>重新核对
+        </button>
+        <button v-else-if="phase==='preview'" class="btn primary" :disabled="busy||!result||conflict||!length||length>300">
           <LoaderCircle v-if="busy&&result" :size="15" class="gp-spin"/><Send v-else :size="15"/>确认发布
         </button>
         <button v-if="phase==='discard'" class="btn danger" :disabled="busy">确认放弃</button>
@@ -355,6 +380,7 @@ footer { border-top:1px solid var(--line);border-bottom:0;flex-wrap:wrap;backgro
 textarea { margin-top:7px;padding:10px 12px }
 .reason label { font-weight:600 }
 .reason small { font-size:12px }
+.over { color:var(--danger) }
 .summary { color:var(--muted) }
 .summary .mono { padding:2px 7px;border-radius:5px;color:var(--blue);background:var(--soft) }
 .summary .pass { color:#067863;font-weight:550;gap:5px }

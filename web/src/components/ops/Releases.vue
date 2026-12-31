@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { History, RotateCcw, ArrowRight, FileClock, Info, GitCommitHorizontal, UserRound } from 'lucide-vue-next'
 import Pager from './Pager.vue'
 import type { Config, Context } from '../../types'
 import Dialog from './Dialog.vue'
 import Search from './Search.vue'
 import ReleaseSummary from './ReleaseSummary.vue'
+import OperationNotice from './OperationNotice.vue'
+import { checkOperation, reasonLength, submitOperation, type Verification } from './Operation'
 import { usePage, dateTime, matches, message, useList } from './shared'
 
 type Revision = { revision: number; reason: string; actor: string; createdAt: string }
@@ -18,6 +20,9 @@ const target = ref<Revision>()
 const snapshot = shallowRef<Config>()
 const preview = shallowRef<Preview>()
 const reason = ref('')
+const length = computed(() => reasonLength(reason.value))
+const verification = shallowRef<Verification>()
+const terminal = ref(false)
 const busy = ref(false)
 const error = ref('')
 const base = ref(0)
@@ -29,10 +34,13 @@ const blocked = computed(() => {
   return ''
 })
 let sequence = 0
+onBeforeUnmount(() => { sequence++ })
 function close() {
   sequence++
   target.value = undefined
   snapshot.value = preview.value = undefined
+  verification.value = undefined
+  terminal.value = false
   busy.value = confirming.value = false
   error.value = reason.value = ''
 }
@@ -61,24 +69,36 @@ async function inspect(row: Revision, rollback = false) {
   }
 }
 async function restore() {
-  if (!target.value || blocked.value || busy.value || !confirming.value) return
-  if (!reason.value.trim()) { error.value = '请填写回滚原因。'; return }
+  if (!target.value || blocked.value || busy.value || !confirming.value || terminal.value) return
+  if (!length.value || length.value>300) { error.value = '请填写 1 至 300 字的回滚原因。'; return }
+  const ticket = sequence
   busy.value = true
   error.value = ''
-  let published = false
   try {
-    const result = await ctx.api<{revision:number}>('/rollback','POST',{
-      baseRevision:base.value, revision:target.value.revision, reason:reason.value.trim(),
-    })
-    published = true
-    confirming.value = false
-    await ctx.reload()
-    ctx.toast('已恢复配置，当前生效版本 v'+result.revision,'success')
+    const outcome = verification.value
+      ? await checkOperation(ctx,verification.value.recheck)
+      : await submitOperation(ctx,{baseRevision:base.value, revision:target.value.revision, reason:reason.value})
+    if (ticket!==sequence) return
+    if ('recheck' in outcome) {
+      verification.value = outcome
+      return
+    }
+    verification.value = undefined
+    if ('blocked' in outcome || blocked.value) {
+      terminal.value = true
+      error.value = 'blocked' in outcome ? outcome.blocked : blocked.value
+      void refresh()
+      return
+    }
+    ctx.sync(outcome.current)
+    ctx.toast('已恢复配置，当前生效版本 v'+outcome.current.revision,'success')
     close()
   } catch (err) {
-    error.value = published ? '回滚已提交，但读取新配置失败。请刷新页面核对生效版本。' : message(err)
+    if (ticket!==sequence) return
+    verification.value = undefined
+    error.value = message(err)
   } finally {
-    busy.value = false
+    if (ticket===sequence) busy.value = false
   }
 }
 const { page, visible } = usePage(query)
@@ -119,7 +139,8 @@ const { page, visible } = usePage(query)
   </div>
   <p class="ops-tip">网关保留最近 100 个发布版本。回滚会产生新版本，账号、挂载目录和证书文件不会随配置恢复。</p>
   <Dialog v-if="target" :icon="FileClock" :title="confirming ? '确认回滚配置' : '配置版本 v'+target.revision" :busy="busy" :error="error"
-    :submit="confirming && !blocked ? '确认回滚并发布' : undefined" :danger="confirming" @close="close" @submit="restore">
+    :submit="confirming && !blocked && !terminal ? (verification ? '重新核对' : '确认回滚并发布') : undefined"
+    :danger="confirming && !verification && !terminal" @close="close" @submit="restore">
     <div v-if="confirming" class="op-actions">
       <span class="op-tag">生效 v{{ base }}</span><ArrowRight :size="14"/><span class="op-tag good">恢复 v{{ target.revision }} 的配置</span>
     </div>
@@ -137,14 +158,20 @@ const { page, visible } = usePage(query)
         <p v-for="(item,index) in preview.changes" :key="index" class="op-wrap">{{ item }}</p>
       </div>
       <p v-for="(warning,index) in preview.warnings" :key="index" class="ops-failure">{{ warning }}</p>
-      <label>回滚原因<input v-model="reason" required maxlength="300" :disabled="busy"/></label>
-      <p class="ops-tip">确认后，历史配置将作为新版本立即发布。请先确认依赖的证书、挂载目录和端口仍然可用。</p>
+      <label>
+        <span class="reason">回滚原因<small aria-hidden="true" :class="length>300 ? 'over' : 'ops-tip'">{{ length }} / 300</small></span>
+        <input v-model="reason" required :aria-invalid="length>300" :disabled="busy || !!verification || terminal" @input="error=''"/>
+      </label>
+      <OperationNotice v-if="verification" :check="verification"/>
+      <p v-else-if="!terminal" class="ops-tip">确认后，历史配置将作为新版本立即发布。请先确认依赖的证书、挂载目录和端口仍然可用。</p>
     </template>
   </Dialog>
 </template>
 <style scoped>
 .version,.actor {display:flex;align-items:center;gap:7px;color:var(--muted)}
 .actor {overflow-wrap:anywhere;white-space:normal;max-width:220px}
+.op-fields .reason {display:flex;justify-content:space-between;align-items:center}
+.over {color:var(--danger)}
 .version.current {color:var(--blue)}
 .version .op-mono {font-size:14px}
 td:last-child {width:1%}
