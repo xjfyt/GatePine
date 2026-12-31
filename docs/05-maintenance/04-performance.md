@@ -68,6 +68,20 @@ python3 -B scripts/bench.py --profile 24h \
 
 长测可将 `--publish-every` 设为至少 30 秒且小于 2,700 秒。加跑同条件的 `--publish-every 0` 对照组，可以观察关闭持续换版后内存变化是否仍然存在。每个组使用不同文件名，结果留在本机 `work/` 中。
 
+在共享主机上排查热发布开销时，可以先运行两组各 20 轮的短测。每组重新启动临时网关，先校验 1000 条路由。每轮负载 3 秒、排空 0.25 秒、空闲 0.75 秒，按 0.25 秒间隔采样。第一组在负载期间每秒发布一次，第二组仅保留初始发布。
+
+```bash
+mkdir -p work
+for interval in 1 0; do
+  TOKIO_WORKER_THREADS=1 python3 -B scripts/bench.py --duration 3 --cycles 20 \
+    --concurrency 2 --rate 100 --publish-every "$interval" \
+    --drain 0.25 --idle 0.75 --sample-every 0.25 \
+    > "work/rss-$interval.json" 2> "work/rss-$interval.log" || exit 1
+done
+```
+
+比较两组的 `gatewayErrors`、每轮发布数、`sampling.peakSampledRssMiB` 和各轮 `idleRssMiB`。这两组未选长期观测预设，不生成 `assessment`。保持相同的进程资源限制，避免同机同时运行吞吐对照。
+
 ### 2、检查采样与判定
 
 运行中可以用 `tail -f work/soak-24h.log` 查看每次采样的轮次、阶段、累计秒数和 RSS，以及每轮结束的汇总。向脚本发送 SIGINT 或 SIGTERM 会停止工作线程、关闭临时网关并清理测试目录。报告保留已完成轮次和采样摘要，分别以 130 或 143 退出。
