@@ -5,7 +5,7 @@
 
 ## 一、首版状态
 
-工程版本 0.1.0，处于单机传统网关验收。本轮新增内容及各平台的验证范围见[单机网关与扩展验收](./docs/08-progress/01-gateway.md)。计划见[开工记录](./docs/09-archive/plans/2026-12-31-first-release.md)，复现命令见[验收入口](./docs/08-progress/00-overview.md)。
+工程版本 0.1.0，处于单机传统网关验收。可选小时归档、批量策略、Rust 插件容器与模型预设矩阵已完成隔离检查，各平台的验证范围见[单机网关与扩展验收](./docs/08-progress/01-gateway.md)。计划见[开工记录](./docs/09-archive/plans/2026-12-31-first-release.md)，复现命令见[验收入口](./docs/08-progress/00-overview.md)。
 
 | 模块 | 已完成的验证 |
 |---|---|

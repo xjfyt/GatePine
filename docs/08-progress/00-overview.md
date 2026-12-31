@@ -22,6 +22,10 @@
 | 控制台 | `web/src/types.ts`、`web/src/pages/` | 配置表单与 API 一致，试算与实际请求互相印证，错误提示可操作 |
 | 前置代理与调用方 | `tests/test_trusted_proxies.py`、`tests/test_consumers.py` | 同一连接跨版本选取来源、轮换凭据、业务配额共享与模型授权 |
 | 服务保护 | `tests/test_upstream_limits.py`、`scripts/limiter-protocols.py` | 背压与无进度的差异、流取消释放、WebSocket 升级占用、gRPC 过载拒绝 |
+| 小时历史与恢复 | `tests/test_hourly.py`、`scripts/hourly-console-smoke.mjs`、`scripts/recovery.py` | 开关、保留期限、权限、归档和恢复 |
+| 策略批量绑定 | `scripts/bindings-console-smoke.mjs` | 作用范围、共享规则、权限、预览冲突和草案 |
+| 独立 Rust 插件 | `scripts/plugin-smoke.py`、`scripts/credits-smoke.py`、`deploy/plugins/verify.py` | 认证、用量、预留释放及容器切换 |
+| 供应商预设 | `scripts/provider_matrix.py` | 回环请求及流式投影，真实模型另记 |
 | 管理台联调 | `scripts/governance-console-smoke.mjs` | 双凭据和预览发布、区分两类 503、按 ID 查找、移动布局 |
 | 灰度与访问记录 | `tests/test_route_rollout.py`、`scripts/rollout-console-smoke.mjs` | 精确路由与前缀共存、灰度和切回、实际服务与配置版本、双向头删除 |
 | 草案恢复 | `scripts/draft-console-smoke.mjs` | 轮询过期、原用户登录、版本变化导出、换人和降权隔离 |
@@ -64,6 +68,8 @@ node scripts/diagnostics-console-smoke.mjs target/debug/gatepine
 node scripts/session-console-smoke.mjs target/debug/gatepine
 node scripts/merge-console-smoke.mjs target/debug/gatepine
 node scripts/audit-console-smoke.mjs target/debug/gatepine
+node scripts/bindings-console-smoke.mjs target/debug/gatepine
+node scripts/hourly-console-smoke.mjs target/debug/gatepine
 ```
 
 ## 三、性能与发行边界
