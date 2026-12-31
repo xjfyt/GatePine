@@ -24,8 +24,11 @@ else:
     import bench
     from smoke import Admin, HOST, LOCAL, check, fetch, random_password
 
-RAW = "passthrough"
-MODES = ("chat", "responses", RAW)
+OBSERVED = "passthrough"
+RAW = "raw"
+PROXIES = (OBSERVED, RAW)
+# Keep historical "all" campaigns comparable. Raw is an opt-in control.
+MODES = ("chat", "responses", OBSERVED)
 HZ = 5
 MAX_EVENT = 320 * 1024
 HEARTBEAT = b": ping\r\n\r\n"
@@ -38,13 +41,14 @@ KEY = "GATEPINE_KEY_STREAM_TEST"
 def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=bench.ROOT / "target/release/gatepine")
-    parser.add_argument("--mode", choices=("all", *MODES), default="all")
+    parser.add_argument("--mode", choices=("all", *MODES, RAW), default="all",
+                        help="all runs chat, responses and passthrough. Select raw to disable LLM observation.")
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--quick", action="store_true", help="2 s, default 8 streams")
     timing.add_argument("--duration", type=int, help="short-delta phase in seconds (default 180)")
     parser.add_argument("--streams", type=int, help="concurrent streams per mode (default 32)")
     parser.add_argument("--cycles", type=int, default=1, help="successive rounds per process (1..20)")
-    parser.add_argument("--head-kib", type=int, help="first delta in KiB (default AI 248, raw 60)")
+    parser.add_argument("--head-kib", type=int, help="first delta in KiB (default AI 248, both proxy modes 60)")
     parser.add_argument("--steady", action="store_true", help="no slow readers, swap or cancellations")
     parser.add_argument("--idle", type=int, default=2, help="seconds after drain")
     parser.add_argument("--stop-rss-mib", type=int, default=256)
@@ -57,7 +61,7 @@ def parse(argv=None):
     for name, low, high in (("streams", 1, 128), ("duration", 2, 3600), ("idle", 0, 120),
                             ("cycles", 1, 20), ("stop_rss_mib", 1, 1_048_576),
                             ("stop_open_fds", 1, 1_048_576),
-                            ("head_kib", 1, 63 if args.mode in ("all", RAW) else 255)):
+                            ("head_kib", 1, 63 if args.mode in ("all", *PROXIES) else 255)):
         value = getattr(args, name)
         if value is not None and not low <= value <= high:
             parser.error(f"--{name.replace('_', '-')} must be {low}..{high}")
@@ -69,10 +73,10 @@ def parse(argv=None):
 def config(port, upstream, mode, streams, swapped=False):
     route = {"id": "stream", "host": HOST, "listenerId": "http", "pathPrefix": "/"}
     cfg = {"listeners": [{"id": "http", "bind": LOCAL, "port": port, "protocol": "http"}],
-           "services": [{"id": "backend", "protocol": "http", "llm": mode == RAW,
+           "services": [{"id": "backend", "protocol": "http", "llm": mode == OBSERVED,
                          "endpoints": [{"host": LOCAL, "port": upstream}]}],
            "routes": [route]}
-    if mode == RAW:
+    if mode in PROXIES:
         route.update(action="proxy", serviceId="backend")
     else:
         route.update(action="ai", policyIds=["local"])
@@ -88,6 +92,15 @@ def config(port, upstream, mode, streams, swapped=False):
 
 def encoded(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def request_body(mode, label):
+    payload = {"model": ALIAS, "stream": True}
+    if mode == "responses":
+        payload["input"] = label
+    else:
+        payload["messages"] = [{"role": "user", "content": label}]
+    return encoded(payload)
 
 
 def delta(mode, content):
@@ -119,7 +132,7 @@ async def headers(reader):
     return first, {k.lower(): v.strip() for k, v in (line.split(b":", 1) for line in lines)}
 
 
-async def events(reader, separator, traffic=None):
+async def events(reader, separator, traffic=None, first_byte=None):
     """Read only our known HTTP/1.1 chunked fixture, retaining at most one event plus 16 KiB."""
     buf = bytearray()
     while True:
@@ -127,7 +140,10 @@ async def events(reader, separator, traffic=None):
         check(0 <= size <= 1024 * 1024, "invalid response chunk size")
         left = size
         while left:
-            piece = await reader.readexactly(min(16384, left))
+            piece = await reader.readexactly(1 if first_byte is not None else min(16384, left))
+            if first_byte is not None:
+                first_byte()
+                first_byte = None
             left -= len(piece)
             search = max(0, len(buf) - len(separator) + 1)
             buf.extend(piece)
@@ -174,6 +190,10 @@ def translated(frame, mode, seq, terminal=False):
     return event["usage"]["prompt_tokens"], event["usage"]["completion_tokens"]
 
 
+def no_observation(metrics):
+    check("llm" not in metrics and "ai" not in metrics, "unexpected model metrics for raw proxy")
+
+
 def accounting(metrics, mode, count, cancelled, swapped, cycle=1, traffic=None, probe_bytes=0):
     # Monotonic counters carry across rounds. The peak is simultaneous, not additive.
     concurrency = count
@@ -183,10 +203,17 @@ def accounting(metrics, mode, count, cancelled, swapped, cycle=1, traffic=None, 
     check(metrics["requests"] == count + int(swapped) * cycle and metrics["errors"] == cancelled,
           "unexpected gateway request/error totals")
     check(metrics["active"] == metrics["connections"]["active"] == 0, "incomplete drain")
+    if traffic is not None:
+        for key in ("bytesIn", "bytesOut"):
+            expected = traffic[key] + (probe_bytes if key == "bytesOut" else 0)
+            check(metrics[key] == expected, f"gateway {key}: expected {expected}, got {metrics[key]}")
+    if mode == RAW:
+        no_observation(metrics)
+        return None
     llm = metrics["llm"]
     check(llm["streams"] == count, "wrong stream count")
     rows = [llm]
-    if mode != RAW:
+    if mode != OBSERVED:
         target, = metrics["ai"]["targets"]
         check(target["active"] == target["limited"] == 0, "deployment still active or limited")
         rows.append(target)
@@ -198,12 +225,9 @@ def accounting(metrics, mode, count, cancelled, swapped, cycle=1, traffic=None, 
         for key in ("bytesIn", "bytesOut"):
             expected = traffic[key]
             check(llm[key] == expected, f"LLM {key}: expected {expected}, got {llm[key]}")
-            if key == "bytesOut":
-                expected += probe_bytes
-            check(metrics[key] == expected, f"gateway {key}: expected {expected}, got {metrics[key]}")
     for key, expected in (("activeStreams", 0), ("peakStreams", concurrency), ("completedStreams", done),
                           ("cancelledStreams", cancelled), ("failedStreams", 0),
-                          ("usageUnknown", cancelled), ("firstContentSamples", 0 if mode == RAW else count)):
+                          ("usageUnknown", cancelled), ("firstContentSamples", 0 if mode == OBSERVED else count)):
         if key in llm:  # Earlier binaries do not report the split stream metrics.
             check(llm[key] == expected, f"{key}: expected {expected}, got {llm[key]}")
     keys = ("requests", "errors", "usageSamples", "inputTokens", "outputTokens", "usageUnknown",
@@ -286,7 +310,8 @@ class Round:
         self.proc, self.session, self.monitor = proc, session, monitor
         self.path = "/v1/responses" if mode == "responses" else "/v1/chat/completions"
         self.n, self.ticks = args.streams, args.duration * HZ
-        self.head_kib = args.head_kib or (60 if mode == RAW else 248)
+        self.proxy = mode in PROXIES
+        self.head_kib = args.head_kib or (60 if self.proxy else 248)
         self.text = "松" + "x" * (1024 * self.head_kib - 3)
         self.head = delta(mode, self.text)
         self.cancel_tick = self.ticks * 2 // 3
@@ -300,6 +325,7 @@ class Round:
         self.cycle = self.monitor.cycle = cycle
         self.offset = (cycle - 1) * self.n
         self.traffic = {"bytesIn": 0, "bytesOut": 0}
+        self.first_bytes, self.terminal_bytes = [], []
         self.tasks, self.peers, self.writers = [], {}, set()
         self.seen = [-1] * self.n
         self.samples = self.peak_rss = 0
@@ -319,13 +345,16 @@ class Round:
         check(b"authorization" not in fields and b"x-api-key" not in fields, "unexpected credential")
         length = int(fields[b"content-length"])
         check(0 < length <= 4096, "wrong upstream body length")
-        body = json.loads(await reader.readexactly(length))
-        model = ALIAS if self.mode == RAW else "local-model"
+        request = await reader.readexactly(length)
+        body = json.loads(request)
+        model = ALIAS if self.proxy else "local-model"
         check(body["model"] == model and body["stream"] is True, "unexpected upstream body")
         label = body["input"] if self.mode == "responses" else body["messages"][0]["content"]
         i = int(label) - self.offset
         check(0 <= i < self.n and label == self.label(i) and i not in self.peers,
               "unknown or retried stream")
+        if self.proxy:
+            check(request == request_body(self.mode, label), "changed proxy request bytes")
         self.peers[i] = (reader, writer)
         # All writers remain owned by this round. The coordinator controls
         # completion so a fast origin can never remove a stream before a sample.
@@ -337,21 +366,19 @@ class Round:
         self.writers.add(writer)
         self.tasks.append(asyncio.create_task(self.origin(reader, writer)))
 
+    def first_byte(self):
+        self.first_bytes.append((time.monotonic() - self.head_start) * 1000)
+
     async def client(self, i):
         reader, writer = await asyncio.open_connection(LOCAL, self.port, limit=16384)
         frames = None
         try:
             if i in self.slow:
                 writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
-            payload = {"model": ALIAS, "stream": True}
             label = self.label(i)
-            if self.mode == "responses":
-                payload["input"] = label
-            else:
-                payload["messages"] = [{"role": "user", "content": label}]
-            body = encoded(payload)
+            body = request_body(self.mode, label)
             self.traffic["bytesIn"] += len(body)
-            auth = "" if self.mode == RAW else f"X-API-Key: {self.key}\r\n"
+            auth = "" if self.proxy else f"X-API-Key: {self.key}\r\n"
             writer.write((f"POST {self.path} HTTP/1.1\r\nHost: {HOST}\r\n{auth}"
                           f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body)
             await writer.drain()
@@ -361,15 +388,15 @@ class Round:
                   and fields[b"transfer-encoding"] == b"chunked", "wrong downstream response type")
             if i in self.slow:
                 await asyncio.sleep(.4)
-            raw = self.mode == RAW
-            frames = events(reader, b"\r\n\r\n" if raw else b"\n\n", self.traffic)
+            frames = events(reader, b"\r\n\r\n" if self.proxy else b"\n\n", self.traffic,
+                            self.first_byte if self.proxy else None)
             for tick in range(self.ticks + 1):
-                if raw and tick and tick % HZ == 0:
+                if self.proxy and tick and tick % HZ == 0:
                     check(await frames.__anext__() == HEARTBEAT, "modified heartbeat")
                 expected = f"{label}/{tick}" if tick else self.text
                 frame = await frames.__anext__()
-                if raw:
-                    check(frame == (delta(RAW, expected) if tick else self.head), "changed proxy bytes")
+                if self.proxy:
+                    check(frame == (delta(self.mode, expected) if tick else self.head), "changed proxy bytes")
                 else:
                     check(translated(frame, self.mode, tick) == expected, "wrong model delta")
                 del frame
@@ -378,14 +405,16 @@ class Round:
                     return
                 if i in self.slow and tick % HZ == 1:
                     await asyncio.sleep(.35)
-            if raw:
+            if self.proxy:
                 check(await frames.__anext__() == HEARTBEAT, "missing final heartbeat")
-                check(await frames.__anext__() == ending(RAW), "changed usage bytes")
+                check(await frames.__anext__() == ending(self.mode), "changed usage bytes")
             else:
                 counts = translated(await frames.__anext__(), self.mode, self.ticks + 1, True)
                 check(counts == (INPUT, OUTPUT), "wrong final usage")
             if self.mode != "responses":
-                check(await frames.__anext__() == (DONE if raw else b"data: [DONE]\n\n"), "missing DONE")
+                check(await frames.__anext__() == (DONE if self.proxy else b"data: [DONE]\n\n"), "missing DONE")
+                if self.proxy:
+                    self.terminal_bytes.append((time.monotonic() - self.tail_start) * 1000)
             async for _ in frames:
                 raise AssertionError("data after terminal event")
         except StopAsyncIteration as exc:
@@ -433,8 +462,10 @@ class Round:
         end = time.monotonic() + 5
         while True:
             stats = await asyncio.to_thread(self.admin.call, "/metrics")
+            if self.mode == RAW:
+                no_observation(stats)
             streams = stats.get("llm", {}).get("activeStreams")
-            slots = stats["ai"]["targets"][0]["active"] if self.mode != RAW else active
+            slots = active if self.proxy else stats["ai"]["targets"][0]["active"]
             if (stats["active"] == stats["connections"]["active"] == active == slots
                     and (streams is None or phase == "admitted" or streams == active)):
                 break
@@ -483,6 +514,7 @@ class Round:
         await self.sample("admitted", self.n)
         # Force UTF-8 and CRLF splits, independently of TCP coalescing.
         split = self.head.index("松".encode()) + 1
+        self.head_start = time.monotonic()
         await self.send(chunk(self.head[:split]), all_ids)
         end = len(self.head) - 8
         for start in range(split, end, 16384):
@@ -524,6 +556,7 @@ class Round:
         split = tail.index(b"tokens") + 2
         await self.send(chunk(HEARTBEAT) + chunk(tail[:split]), live)
         rest = chunk(tail[split:]) + (b"" if self.mode == "responses" else chunk(DONE))
+        self.tail_start = time.monotonic()
         await self.send(rest + b"0\r\n\r\n", live)
         for writer in self.writers:
             writer.close()
@@ -542,12 +575,20 @@ class Round:
             self.cumulative[key] += value
         totals = accounting(final, self.mode, self.n, len(self.cancel), not self.args.steady,
                             self.cycle, self.cumulative, self.probe_bytes)
-        return {"mode": self.mode, "cycle": self.cycle, "traffic": self.traffic,
-                "headKiB": self.head_kib, "streams": self.n,
-                "slowReaders": len(self.slow), "cancelled": len(self.cancel), "completed": len(live),
-                "shortDeltasPerCompletedStream": self.ticks, "shortDeltaSeconds": round(elapsed, 3),
-                "samples": self.samples, "peakSampledRssMiB": self.peak_rss, "peakOpenFds": self.peak_fds,
-                "phases": self.phases, "llm": totals, "revision": self.revision}
+        row = {"mode": self.mode, "cycle": self.cycle, "traffic": self.traffic,
+               "headKiB": self.head_kib, "streams": self.n,
+               "slowReaders": len(self.slow), "cancelled": len(self.cancel), "completed": len(live),
+               "shortDeltasPerCompletedStream": self.ticks, "shortDeltaSeconds": round(elapsed, 3),
+               "samples": self.samples, "peakSampledRssMiB": self.peak_rss, "peakOpenFds": self.peak_fds,
+               "phases": self.phases, "llm": totals, "revision": self.revision}
+        if self.proxy:
+            def timing(samples, expected):
+                check(len(samples) == expected, "wrong proxy byte timing sample count")
+                return {"count": len(samples), "median": round(statistics.median(samples), 3),
+                        "max": round(max(samples), 3)}
+            row["proxyTiming"] = {"firstByteMs": timing(self.first_bytes, self.n),
+                                  "terminalByteMs": timing(self.terminal_bytes, len(live))}
+        return row
 
     async def serve(self, rows, version):
         timeout = self.args.duration * 2 + self.args.idle + 90

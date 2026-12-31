@@ -1,4 +1,4 @@
-"""SSE lifetime benchmark invariants, with an optional three-mode binary run."""
+"""SSE lifetime invariants, including the optional unobserved proxy control."""
 import asyncio
 import contextlib
 import io
@@ -22,12 +22,15 @@ class Limits(unittest.TestCase):
         self.assertEqual((args.streams, args.duration, args.cycles), (32, 180, 1))
         args = bench.parse(["--quick", "--streams", "128"])
         self.assertEqual((args.streams, args.duration), (128, 2))
+        self.assertEqual(bench.MODES, ("chat", "responses", "passthrough"))
+        self.assertEqual(bench.parse(["--mode", "raw", "--head-kib", "63"]).mode, "raw")
         self.assertEqual(bench.parse(["--mode", "responses", "--head-kib", "255"]).head_kib, 255)
         self.assertEqual(bench.parse(["--cycles", "20"]).cycles, 20)
         for invalid in (["--streams", "0"], ["--streams", "129"], ["--duration", "1"],
                         ["--duration", "3601"], ["--quick", "--duration", "2"],
                         ["--cycles", "0"], ["--cycles", "21"], ["--stop-open-fds", "0"],
                         ["--stop-rss-mib", "0"], ["--head-kib", "64"],
+                        ["--mode", "raw", "--head-kib", "64"], ["--mode", "passthrough", "--head-kib", "64"],
                         ["--mode", "chat", "--head-kib", "256"], ["--idle", "-1"]):
             with self.subTest(invalid=invalid), contextlib.redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit):
@@ -61,18 +64,30 @@ class Limits(unittest.TestCase):
             self.assertNotIn("bootstrap", second.kwargs)
 
     def test_every_origin_is_loopback_and_only_translated_routes_enable_ai(self):
-        for mode in bench.MODES:
+        for mode in (*bench.MODES, bench.RAW):
             cfg = bench.config(8021, 8022, mode, 128, True)
             self.assertEqual(cfg["listeners"][0]["bind"], "127.0.0.1")
             self.assertEqual(cfg["services"][0]["endpoints"], [{"host": "127.0.0.1", "port": 8022}])
             self.assertEqual(cfg["routes"][1]["redirect"], "/after")
-            self.assertEqual(cfg["services"][0]["llm"], mode == bench.RAW)
-            if mode == bench.RAW:
+            self.assertEqual(cfg["services"][0]["llm"], mode == "passthrough")
+            if mode in ("passthrough", "raw"):
                 self.assertNotIn("aiTargets", cfg)
+                self.assertNotIn("policies", cfg)
+                self.assertEqual(cfg["routes"][0]["action"], "proxy")
             else:
                 self.assertEqual(cfg["aiTargets"][0]["task"], mode)
                 self.assertEqual(cfg["aiTargets"][0]["maxConcurrency"], 128)
                 self.assertEqual(cfg["policies"][0]["apiKeyEnv"], bench.KEY)
+
+    def test_raw_and_observed_configurations_only_differ_in_one_flag(self):
+        for swapped in (False, True):
+            raw = bench.config(8021, 8022, "raw", 128, swapped)
+            observed = bench.config(8021, 8022, "passthrough", 128, swapped)
+            raw["services"][0]["llm"] = True
+            self.assertEqual(raw, observed)
+        self.assertEqual(bench.request_body("raw", "0008"), bench.request_body("passthrough", "0008"))
+        self.assertEqual(bench.delta("raw", "松"), bench.delta("passthrough", "松"))
+        self.assertEqual(bench.ending("raw"), bench.ending("passthrough"))
 
 
 class Framing(unittest.IsolatedAsyncioTestCase):
@@ -100,6 +115,21 @@ class Framing(unittest.IsolatedAsyncioTestCase):
         for raw in (b"data: partial\r\n", b"x" * bench.MAX_EVENT + b"\r\n\r\n"):
             with self.assertRaises(AssertionError):
                 await self.decode([raw])
+
+    async def test_first_byte_is_observed_once_before_the_event_completes(self):
+        reader = asyncio.StreamReader()
+        seen = asyncio.Event()
+        first = Mock(side_effect=seen.set)
+        frames = bench.events(reader, b"\r\n\r\n", first_byte=first)
+        reader.feed_data(b"4\r\nd")
+        pending = asyncio.create_task(frames.__anext__())
+        await asyncio.wait_for(seen.wait(), 2)
+        self.assertFalse(pending.done())
+        reader.feed_data(b"ata\r\n" + bench.chunk(b": ok\r\n\r\n" + bench.DONE) + b"0\r\n\r\n")
+        reader.feed_eof()
+        self.assertEqual(await pending, b"data: ok\r\n\r\n")
+        self.assertEqual([frame async for frame in frames], [bench.DONE])
+        first.assert_called_once_with()
 
     def test_rewritten_alias_and_event_sequence_are_mandatory(self):
         raw = (b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta",'
@@ -136,6 +166,20 @@ class Totals(unittest.TestCase):
         row["active"] = 1
         with self.assertRaisesRegex(AssertionError, "active"):
             bench.accounting(self.metrics, "chat", 8, 1, True)
+
+    def test_raw_absence_of_model_metrics_does_not_bypass_gateway_checks(self):
+        traffic = {"bytesIn": 700, "bytesOut": 4000}
+        metrics = {"requests": 9, "errors": 1, "active": 0, "connections": {"active": 0},
+                   "bytesIn": 700, "bytesOut": 4004}
+
+        def verify(**changes):
+            return bench.accounting(dict(metrics, **changes), "raw", 8, 1, True, 1, traffic, 4)
+
+        self.assertIsNone(verify())
+        for changes in ({"llm": {}}, {"ai": {"targets": []}}, {"bytesIn": 699}, {"bytesOut": 4000},
+                        {"connections": {"active": 1}}, {"active": 1}, {"errors": 0}, {"requests": 8}):
+            with self.subTest(changes=changes), self.assertRaises(AssertionError):
+                verify(**changes)
 
     def test_cumulative_bytes_and_peak_concurrency_are_independent(self):
         traffic = {"bytesIn": 1800, "bytesOut": 78500}
@@ -210,6 +254,11 @@ class LocalGateway(unittest.TestCase):
         self.assertEqual([row["mode"] for row in result["runs"]], list(bench.MODES))
         for row in result["runs"]:
             self.assertEqual((row["revision"], row["cancelled"], row["completed"]), (2, 1, 7))
+            if row["mode"] == "passthrough":
+                self.assertEqual(row["proxyTiming"]["firstByteMs"]["count"], 8)
+                self.assertEqual(row["proxyTiming"]["terminalByteMs"]["count"], 7)
+            else:
+                self.assertNotIn("proxyTiming", row)
             self.assertEqual(row["samples"], sum(s["mode"] == row["mode"] for s in samples))
             for stage, active in (("baseline", 0), ("admitted", 8), ("head", 8), ("midpoint", 8),
                                   ("beforeCancel", 8), ("afterCancel", 7), ("beforeTerminal", 7),
@@ -224,6 +273,25 @@ class LocalGateway(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("stop threshold", result["error"])
         self.assertEqual(samples[-1]["phase"], "baseline")
+
+    def test_raw_proxy_lifetime_and_byte_counts_during_hot_updates(self):
+        rc, result, samples = self.run_fixture("--mode", "raw", "--cycles", "2")
+        self.assertEqual(rc, 0, result.get("error"))
+        self.assertTrue(all("activeStreams" not in s for s in samples))
+        for n, row in enumerate(result["runs"], 1):
+            self.assertEqual((row["mode"], row["headKiB"], row["revision"]), ("raw", 60, n + 1))
+            self.assertIsNone(row["llm"])
+            self.assertEqual((row["slowReaders"], row["cancelled"], row["completed"]), (1, 1, 7))
+            for phase, active in (("head", 8), ("afterCancel", 7), ("drained", 0), ("idle", 0)):
+                self.assertEqual(row["phases"][phase]["active"], active)
+            for key, count in (("firstByteMs", 8), ("terminalByteMs", 7)):
+                values = row["proxyTiming"][key]
+                self.assertEqual(values["count"], count)
+                self.assertGreaterEqual(values["max"], values["median"])
+                self.assertGreaterEqual(values["median"], 0)
+            self.assertGreater(row["traffic"]["bytesOut"], 8 * 60 * 1024)
+            self.assertGreater(row["traffic"]["bytesIn"], 0)
+        self.assertEqual(result["runs"][0]["traffic"], result["runs"][1]["traffic"])
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux /proc")
     def test_descriptor_ceiling_stops_before_load(self):
