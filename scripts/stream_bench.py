@@ -28,8 +28,10 @@ else:
 OBSERVED = "passthrough"
 RAW = "raw"
 PROXIES = (OBSERVED, RAW)
+WALK = "松林小径穿过河谷，沿岸有三座木桥。🌲 午后转晴，适合步行。🥾 "
 PROXY_HEADS = {
-    "utf8": "松林小径穿过河谷，沿岸有三座木桥。🌲 午后转晴，适合步行。🥾 ",
+    "utf8": WALK,
+    "unicode": WALK,
     "escaped": '松林站的记录写着 "已完成"，文件路径为 C:\\reports\\daily.json。\n',
 }
 # Keep historical "all" campaigns comparable. Extra controls are opt-in.
@@ -64,7 +66,8 @@ def parse(argv=None):
     parser.add_argument("--cycles", type=int, default=1, help="successive rounds per process (1..20)")
     parser.add_argument("--head-kib", type=int, help="first delta in KiB (default text 248, proxy 60, arguments 1)")
     parser.add_argument("--proxy-head", choices=PROXY_HEADS, default=argparse.SUPPRESS,
-                        help="raw or passthrough only. Budget the content after JSON escaping.")
+                        help="raw or passthrough only. Budget the content after JSON escaping. "
+                             "unicode uses ASCII escapes for Chinese text and emoji surrogate pairs.")
     parser.add_argument("--steady", action="store_true", help="no slow readers, swap or cancellations")
     parser.add_argument("--idle", type=int, default=2, help="seconds after drain")
     parser.add_argument("--stop-rss-mib", type=int, default=256)
@@ -118,14 +121,14 @@ def config(port, upstream, mode, streams, swapped=False):
     return cfg
 
 
-def encoded(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+def encoded(value, *, ensure_ascii=False):
+    return json.dumps(value, ensure_ascii=ensure_ascii, separators=(",", ":")).encode()
 
 
 def proxy_text(pattern, size):
-    # Each unit is complete UTF-8. Count escaped bytes excluding the enclosing quotes.
+    # Count complete JSON-escaped units excluding the enclosing quotes.
     unit = PROXY_HEADS[pattern]
-    count, tail = divmod(size, len(encoded(unit)) - 2)
+    count, tail = divmod(size, len(encoded(unit, ensure_ascii=pattern == "unicode")) - 2)
     return unit * count + "x" * tail
 
 
@@ -152,13 +155,13 @@ def named(kind, **fields):
     return b"event: " + kind.encode() + b"\r\ndata: " + encoded(event) + b"\r\n\r\n"
 
 
-def delta(mode, content):
+def delta(mode, content, *, ensure_ascii=False):
     if mode in CALLS:
         return named(ARGS + "delta", output_index=0, item_id="provider-item", delta=content)
     if mode in RESPONSES:
         return named("response.output_text.delta", delta=content)
     event = {"choices": [{"index": 0, "delta": {"content": content}}]}
-    return b"data: " + encoded(event) + b"\r\n\r\n"
+    return b"data: " + encoded(event, ensure_ascii=ensure_ascii) + b"\r\n\r\n"
 
 
 def ending(mode, item=None):
@@ -477,7 +480,10 @@ class Round:
             padding = ARG_BYTES - size if mode == "tools-snapshot" else 0
             self.close_args = "z" * padding + '"}'
             self.argument_bytes = size + padding
-        self.head = delta(mode, self.text)
+        ascii_head = getattr(args, "proxy_head", None) == "unicode"
+        self.head = delta(mode, self.text, ensure_ascii=ascii_head)
+        # Split the JSON surrogate pair for 🌲 or the UTF-8 bytes of 松.
+        self.head_split = self.head.index(br"\udf32") if ascii_head else self.head.index("松".encode()) + 1
         if self.proxy:
             check(len(self.head) == len(delta(mode, "")) + 1024 * self.head_kib, "wrong proxy head size")
         self.cancel_tick = self.ticks * 2 // 3
@@ -732,8 +738,8 @@ class Round:
             await self.send(chunk(named(ITEM + "added", output_index=0, item=call_item())), all_ids)
             await self.wait(lambda: len(self.nonces) == self.offset + self.n, "initial function items")
             await self.sample("toolAdded", self.n)
-        # Force UTF-8 and CRLF splits, independently of TCP coalescing.
-        split = self.head.index("松".encode()) + 1
+        # Force character and CRLF splits independently of TCP coalescing.
+        split = self.head_split
         self.head_start = time.monotonic()
         await self.send(chunk(self.head[:split]), all_ids)
         end = len(self.head) - 8

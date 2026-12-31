@@ -110,7 +110,8 @@ class Limits(unittest.TestCase):
         for mode in ("all", "chat", "responses", "tools", *bench.TOOLS):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 bench.parse(["--mode", mode, "--proxy-head", "utf8"])
-        for pattern, markers in (("utf8", ("🌲".encode(),)), ("escaped", (b'\\"', b'\\\\', b'\\n'))):
+        for pattern, markers in (("utf8", ("🌲".encode(),)), ("escaped", (b'\\"', b'\\\\', b'\\n')),
+                                 ("unicode", (br"\u677e", br"\ud83c\udf32"))):
             for size in (1, 60, 63):
                 heads = []
                 for mode in bench.PROXIES:
@@ -123,6 +124,11 @@ class Limits(unittest.TestCase):
                     self.assertLess(len(work.head), 64 * 1024)
                     data = json.loads(work.head.removeprefix(b"data: "))
                     self.assertEqual(data["choices"][0]["delta"]["content"], work.text)
+                    if pattern == "unicode":
+                        self.assertTrue(work.head.isascii())
+                        self.assertTrue(work.text.startswith(bench.PROXY_HEADS["utf8"]))
+                        split = work.head_split
+                        self.assertEqual(work.head[split - 6:split + 6], br"\ud83c\udf32")
                 self.assertEqual(*heads)
 
 
@@ -229,6 +235,15 @@ class Framing(unittest.IsolatedAsyncioTestCase):
         got = await self.decode([parts[0] + first[:split], first[split:-1],
                                  first[-1:] + tail[:20], tail[20:] + parts[-1]])
         self.assertEqual(got, parts)
+
+    async def test_split_unicode_escapes_and_surrogate_pair_keep_the_original_bytes(self):
+        args = bench.parse(["--mode", "passthrough", "--proxy-head", "unicode"])
+        work = bench.Round(args, args.mode, None, None, None, Mock())
+        first, tail = work.head, bench.ending(args.mode)
+        bmp, pair = first.index(br"\u677e") + 3, work.head_split
+        got = await self.decode([first[:bmp], first[bmp:pair], first[pair:-1],
+                                 first[-1:] + tail[:20], tail[20:] + bench.DONE])
+        self.assertEqual(got, [first, tail, bench.DONE])
 
     async def test_fail_instead_of_silently_ignoring_oversize_or_truncated_frames(self):
         for raw in (b"data: partial\r\n", b"x" * bench.MAX_EVENT + b"\r\n\r\n"):
@@ -461,19 +476,23 @@ class LocalGateway(unittest.TestCase):
         self.assertEqual(result["runs"][0]["traffic"], result["runs"][1]["traffic"])
 
     def test_proxy_escaped_text_preserves_traffic_and_usage(self):
-        totals = []
-        for mode in bench.PROXIES:
-            rc, result, _ = self.run_fixture("--mode", mode, "--head-kib", "63", "--proxy-head", "escaped")
-            self.assertEqual(rc, 0, result.get("error"))
-            self.assertEqual(result["parameters"]["proxy_head"], "escaped")
-            row, = result["runs"]
-            totals.append(row["traffic"])
-            if mode == bench.RAW:
-                self.assertIsNone(row["llm"])
-            else:
-                usage = row["llm"]
-                self.assertEqual((usage["usageSamples"], usage["inputTokens"], usage["outputTokens"]), (7, 77, 49))
-        self.assertEqual(*totals)
+        baseline = None
+        for pattern in ("escaped", "unicode"):
+            for mode in bench.PROXIES:
+                with self.subTest(pattern=pattern, mode=mode):
+                    rc, result, _ = self.run_fixture("--mode", mode, "--head-kib", "63", "--proxy-head", pattern)
+                    self.assertEqual(rc, 0, result.get("error"))
+                    self.assertEqual(result["parameters"]["proxy_head"], pattern)
+                    row, = result["runs"]
+                    if baseline is None:
+                        baseline = row["traffic"]
+                    self.assertEqual(row["traffic"], baseline)
+                    if mode == bench.RAW:
+                        self.assertIsNone(row["llm"])
+                    else:
+                        usage = row["llm"]
+                        self.assertEqual((usage["usageSamples"], usage["inputTokens"], usage["outputTokens"]),
+                                         (7, 77, 49))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux /proc")
     def test_descriptor_ceiling_stops_before_load(self):

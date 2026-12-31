@@ -201,9 +201,11 @@ mod tests {
     #[test]
     fn passive_stream_releases_large_scratch_without_losing_usage() {
         let mut observer = Observer::default();
+        // Many short items exercise large-event release even when the
+        // observer can compact a single long escaped or UTF-8 string.
         let large = format!(
-            "\u{feff}data: {{\"text\":\"{}\",\r\ndata: \"usage\":{{\"input_tokens\":1,\"output_tokens\":2}}}}\r\n",
-            r"\u4e2d".repeat(8 * 1024)
+            "\u{feff}data: {{\"items\":[{}null],\r\ndata: \"usage\":{{\"input_tokens\":1,\"output_tokens\":2}}}}\r\n",
+            r#""松","#.repeat(8 * 1024)
         );
         for part in large.as_bytes().chunks(73) {
             assert!(observer.feed(part, true));

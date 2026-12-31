@@ -68,12 +68,12 @@ done
 
 ### 2、保持首段线上的字节数相同
 
-仅在单独选择 `raw` 或 `passthrough` 时指定 `--proxy-head`。默认样本由“松”和字母填充。选 `utf8` 重复中文和多字节表情，选 `escaped` 重复含引号、反斜杠和换行的文本。完整片段后的余数由 ASCII 字母补齐。摘要的 `parameters.proxy_head` 记录显式选择的样本名，使用默认样本时省略。
+仅在单独选择 `raw` 或 `passthrough` 时指定 `--proxy-head`。默认样本由“松”和字母填充。选 `utf8` 重复中文和多字节表情，选 `escaped` 重复含引号、反斜杠和换行的文本。选 `unicode` 使用与 `utf8` 相同的词句，把中文和表情编码成 JSON 的 ASCII 转义序列，并在一对代理项中间切开网络分片。完整片段后的余数由 ASCII 字母补齐。摘要的 `parameters.proxy_head` 记录显式选择的样本名，使用默认样本时省略。
 
 `--head-kib` 控制首帧 JSON 字符串转义后的内容字节数，不计两端引号、外围字段与 SSE 行分隔符。解码后的字符串长度可不同。比较两种代理时使用相同的轮次、大小和样本。逐帧校验原样转发，另按模式核对观察到的计量。下面的短测只查验样本生成和转发，正式负载沿用上一节的时长与并发。
 
 ```bash
-for pattern in utf8 escaped
+for pattern in utf8 escaped unicode
 do
   for mode in raw passthrough
   do
@@ -82,6 +82,8 @@ do
   done
 done
 ```
+
+三分钟双轮、重复启停与内存分配器的影响见[128 路分片用量观察对照](./19-observation.md)。
 
 ## 三、同一进程反复建流和排空
 
