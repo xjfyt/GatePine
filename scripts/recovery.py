@@ -25,6 +25,7 @@ ROOT_ENTRIES = DB_FILES | {"sites", "certs", HOURLY, HOURLY + "-journal"}
 OIDC = ("GATEPINE_OIDC_ISSUER", "GATEPINE_OIDC_CLIENT_ID",
         "GATEPINE_OIDC_CLIENT_SECRET", "GATEPINE_OIDC_REDIRECT_URI")
 CHUNK = 256 * 1024
+SITE_PREFIX = "sites-v1-sha256:"
 
 
 class Problem(Exception):
@@ -108,7 +109,36 @@ def tree(root, current=None):
                 yield from tree(root, path)
 
 
-def copy_data(source, target):
+def site_digest(root):
+    """Inventory only the visible site tree. Keep path metadata, never file bodies."""
+    base = root / "sites"
+    require(stat.S_ISDIR(base.lstat().st_mode), "unexpected_file_type")
+    # Order whole relative byte strings, independent of traversal and locale.
+    entries = sorted((os.fsencode(path.relative_to(base)), folder, length)
+                     for path, folder, length in tree(root, base))
+    digest = hashlib.sha256(b"gatepine:sites:v1\0")
+    files = size = 0
+    for name, folder, length in entries:
+        digest.update(b"D" if folder else b"F")
+        digest.update(len(name).to_bytes(8, "big"))
+        digest.update(name)
+        digest.update((0 if folder else length).to_bytes(8, "big"))
+        if folder:
+            continue
+        with read_file(base / os.fsdecode(name)) as handle:
+            remaining = length
+            while chunk := handle.read(CHUNK):
+                remaining -= len(chunk)
+                require(remaining >= 0, "site_size_changed")
+                digest.update(chunk)
+            require(remaining == 0, "site_size_changed")
+        files += 1
+        size += length
+    return {"value": SITE_PREFIX + digest.hexdigest(), "files": files,
+            "directories": len(entries) - files, "bytes": size}
+
+
+def copy_data(source, target, sites=None):
     empty_target(source, target)
     with write_new(target / LOCK) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -121,6 +151,10 @@ def copy_data(source, target):
                 destination.mkdir(mode=0o700)
             else:
                 duplicate(path, destination, verify=True)
+        # Compare the whole result with the stopped source seen before the
+        # first write. Keep the incomplete marker on any failure.
+        if sites is not None:
+            require(site_digest(target) == sites, "copied_site_mismatch")
         marker.unlink()
 
 
@@ -342,6 +376,13 @@ def dependency_state(source, key, runtime):
 
 def inspect(source, scratch, target, args, report):
     scan_storage(source, scratch, target, args, report)
+    expected = args.expect_site_digest
+    if expected is not None:
+        require(re.fullmatch(re.escape(SITE_PREFIX) + "[0-9a-f]{64}", expected), "invalid_site_digest")
+    if args.site_digest or expected is not None:
+        report["siteDigest"] = site_digest(source)
+        if expected is not None and report["siteDigest"]["value"] != expected:
+            report["errors"].append("site_digest_mismatch")
     try:
         deps = databases(source, scratch, report)
     except sqlite3.Error:
@@ -385,7 +426,7 @@ def perform(args, report):
             raise Problem("source_busy") from None
         inspect(source, scratch, target, args, report)
         if args.copy and not report["errors"]:
-            copy_data(source, target)
+            copy_data(source, target, report.get("siteDigest"))
             report["copied"] = True
 
 
@@ -397,6 +438,8 @@ def main():
     parser.add_argument("--external", action="append", default=[], help="required visible sites/ or certs/ mount")
     parser.add_argument("--check-runtime", action="store_true", help="check environment and plugin sockets")
     parser.add_argument("--all-revisions", action="store_true", help="require dependencies of every revision")
+    parser.add_argument("--site-digest", action="store_true", help="inventory visible sites/ paths and content")
+    parser.add_argument("--expect-site-digest", metavar="VALUE", help="require a recorded siteDigest.value")
     parser.add_argument("--copy", action="store_true", help="cold copy after a successful check")
     args = parser.parse_args()
     report = {"copied": False, "errors": [], "warnings": []}

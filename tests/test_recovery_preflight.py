@@ -1,20 +1,25 @@
 """All data, sockets and certificates used here belong to the disposable fixture."""
 from contextlib import closing
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from scripts import recovery
 from scripts.smoke import HOST, LOCAL, PAGE, fetch, fixture_ports, gateway, make_cert, random_password
 
 BINARY = os.getenv("GATEPINE_TEST_BINARY")
@@ -89,6 +94,7 @@ class RecoveryPreflight(unittest.TestCase):
         args = ["--destination", self.out, "--external", "sites/team/site", "--scratch", scratch]
         data = check(self, self.data, *args)
         self.assertFalse(data["copied"])
+        self.assertNotIn("siteDigest", data)
         self.assertEqual(data["accounts"]["accessKeys"], 1)
         self.assertEqual(data["history"]["revision"], 1)
         self.assertEqual(data["external"], [{"ref": "sites/team/site", "visible": True}])
@@ -104,6 +110,100 @@ class RecoveryPreflight(unittest.TestCase):
         failed = check(self, self.data, *args, "--copy", success=False)
         self.assertIn("target_not_empty", failed["errors"])
         self.assertEqual(snapshot(self.out), saved)
+
+    def test_site_digest_format_order_boundaries_and_scope(self):
+        # A raw path sort puts team.css ahead of team/site, unlike a recursive
+        # directory walk. The hidden file name and content must stay private.
+        sites = self.data / "sites"
+        hidden = ("." + CANARY).encode()
+        (sites / os.fsdecode(hidden)).write_bytes(CANARY.encode())
+        (sites / "team.css").write_bytes(b"")
+        (self.site / "empty").mkdir()
+        large = b"a" * (2 * recovery.CHUNK) + b"z"
+        (self.site / "松").write_bytes(large)
+        entries = [(b"F", hidden, CANARY.encode()), (b"D", b"team", b""),
+                   (b"F", b"team.css", b""), (b"D", b"team/site", b""),
+                   (b"D", b"team/site/empty", b""), (b"F", b"team/site/index.html", PAGE),
+                   (b"F", os.fsencode("team/site/松"), large)]
+        wire = b"gatepine:sites:v1\0" + b"".join(
+            tag + struct.pack(">Q", len(name)) + name + struct.pack(">Q", len(body)) + body
+            for tag, name, body in entries)
+        expected = "sites-v1-sha256:" + hashlib.sha256(wire).hexdigest()
+        before = snapshot(self.data)
+        info = check(self, self.data, "--site-digest")["siteDigest"]
+        self.assertEqual(info, {"value": expected, "files": 4, "directories": 3,
+                                "bytes": len(PAGE) + len(large) + len(CANARY)})
+        self.assertEqual(snapshot(self.data), before)
+        # Certificate assets, DB changes and timestamps do not affect sites/.
+        (self.data / "certs" / "unused.pem").write_text(CANARY)
+        self.publish(2, {})
+        os.utime(self.site / "index.html", (1, 1))
+        self.assertEqual(check(self, self.data, "--expect-site-digest", expected)["siteDigest"], info)
+
+    def test_site_digest_stops_wrong_visible_mount_missing_asset_and_empty_directory(self):
+        name = "sites/team/site"
+        args = ["--external", name, "--destination", self.out]
+        (self.site / "app.js").write_bytes(b"v1")
+        (self.site / "empty").mkdir()
+        expected = check(self, self.data, *args, "--site-digest")["siteDigest"]["value"]
+        args.extend(["--expect-site-digest", expected, "--copy"])
+
+        def rejected():
+            report = check(self, self.data, *args, success=False)
+            self.assertEqual(report["external"], [{"ref": name, "visible": True}])
+            self.assertEqual(report["errors"], ["site_digest_mismatch"])
+            self.assertFalse(report["copied"])
+            self.assertEqual(list(self.out.iterdir()), [])
+
+        # Simulate the view of a different bind mount at the same path.
+        self.site.rename(self.root / "previous")
+        self.site.mkdir()
+        (self.site / "empty").mkdir()
+        (self.site / "index.html").write_bytes(PAGE)
+        asset = self.site / "app.js"
+        asset.write_bytes(b"v2")
+        rejected()
+        asset.unlink()
+        rejected()
+        asset.write_bytes(b"v1")
+        (self.site / "empty").rmdir()
+        rejected()
+        (self.site / "empty").mkdir()
+        self.assertTrue(check(self, self.data, *args)["copied"])
+        self.assertEqual(check(self, self.out, "--site-digest")["siteDigest"]["value"], expected)
+
+    def test_site_digest_rejects_invalid_expectation_without_echo_or_copy(self):
+        for value in ("", CANARY, "sites-v2-sha256:" + "a" * 64, "sites-v1-sha256:" + "F" * 64):
+            report = check(self, self.data, "--destination", self.out, "--copy",
+                           "--expect-site-digest", value, success=False)
+            self.assertEqual(report["errors"], ["invalid_site_digest"])
+            self.assertFalse(report["copied"])
+            self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_site_digest_detects_length_change_while_reading(self):
+        for delta in (-1, 1):
+            entry = (self.site / "index.html", False, len(PAGE) + delta)
+            with patch.object(recovery, "tree", return_value=[entry]):
+                with self.assertRaisesRegex(recovery.Problem, "^site_size_changed$"):
+                    recovery.site_digest(self.data)
+
+    def test_site_change_between_check_and_copy_leaves_incomplete_marker(self):
+        args = SimpleNamespace(source=self.data, destination=self.out, scratch=self.root, copy=True,
+                               external=[], check_runtime=False, all_revisions=False,
+                               site_digest=True, expect_site_digest=None)
+        report = {"copied": False, "errors": [], "warnings": []}
+        copy_data = recovery.copy_data
+
+        def change_then_copy(*args, **kwargs):
+            (self.site / "index.html").write_bytes(b"x" * len(PAGE))
+            return copy_data(*args, **kwargs)
+
+        with patch.object(recovery, "copy_data", side_effect=change_then_copy):
+            with self.assertRaisesRegex(recovery.Problem, "^copied_site_mismatch$"):
+                recovery.perform(args, report)
+        self.assertFalse(report["copied"])
+        self.assertTrue((self.out / ".incomplete").is_file())
+        self.assertIn("unknown_root_entry", check(self, self.out, success=False)["errors"])
 
     def test_runtime_is_explicit_and_missing_plugin_cannot_be_copied_when_required(self):
         self.publish(1, {"policies": [
@@ -173,7 +273,7 @@ class RecoveryPreflight(unittest.TestCase):
         outside.write_text(CANARY)
         alias = self.site / "alias"
         alias.symlink_to(outside)
-        rejected = check(self, self.data, "--destination", self.out, "--copy", success=False)
+        rejected = check(self, self.data, "--site-digest", "--destination", self.out, "--copy", success=False)
         self.assertIn("unexpected_file_type", rejected["errors"])
         alias.unlink()
         os.mkfifo(alias)
@@ -276,6 +376,7 @@ class RealColdRestore(unittest.TestCase):
             site = source / "sites/team/site"
             site.mkdir(parents=True)
             (site / "index.html").write_bytes(PAGE)
+            (site / "app.js").write_bytes(b"console.log(1)")
             history = {"GATEPINE_METRICS_HISTORY_HOURS": "24"}
             with gateway(BINARY, source, ports["admin"], False, extra_env=history) as guest:
                 admin = guest.session("owner", password, "admin", bootstrap=True)
@@ -292,8 +393,12 @@ class RealColdRestore(unittest.TestCase):
                 self.assertEqual(fetch(ports["secure"], "/", tls=client)[1], PAGE)
                 locked = check(self, source, "--copy", "--destination", backup, success=False)
                 self.assertEqual(locked["errors"], ["source_busy"])
-            first = check(self, source, "--copy", "--destination", backup)
-            second = check(self, backup, "--copy", "--destination", restored)
+            first = check(self, source, "--site-digest", "--copy", "--destination", backup)
+            digest = first["siteDigest"]["value"]
+            second = check(self, backup, "--expect-site-digest", digest, "--copy", "--destination", restored)
+            self.assertEqual(first["siteDigest"], second["siteDigest"])
+            self.assertEqual(check(self, restored, "--expect-site-digest", digest)["siteDigest"],
+                             first["siteDigest"])
             self.assertEqual(first["history"], second["history"])
             self.assertEqual(first["accounts"], second["accounts"])
             self.assertEqual((source / "metrics-hourly.db").read_bytes(),
@@ -313,6 +418,7 @@ class RealColdRestore(unittest.TestCase):
                 self.assertEqual(sum((row["summary"] or {}).get("httpSamples", 0)
                                      for row in archive["series"]), 1)
                 self.assertEqual(fetch(ports["secure"], "/", tls=client)[1], PAGE)
+                self.assertEqual(fetch(ports["secure"], "/app.js", tls=client)[1], b"console.log(1)")
             (backup / "certs" / cert["keyFile"]).unlink()
             check(self, backup, success=False)
 
