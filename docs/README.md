@@ -61,6 +61,7 @@
 | 10 | [路由试算与对照](./10-developer-api/05-simulation.md) | 可重复样例、来源策略、灰度和发布前差异 |
 | 10 | [只读检查插件](./10-developer-api/07-plugin-check.md) | 安装检查、能力声明、兼容与故障排查 |
 | 10 | [本机 MCP 连接器](./10-developer-api/08-mcp.md) | 只读运行概况、近期流量、推理和插件汇总，支持取消和撤销 |
+| 10 | [临时站点授权 API](./10-developer-api/09-site-grants.md) | 预览、签发、撤销及独立只读摘要 |
 | 10 | [点数插件示例](./10-developer-api/06-credits.md) | 原子预留、幂等终态、过期释放和重启验证 |
 | 11 | [控制台](./11-hosts/01-console.md) | 导航、管理操作与界面状态 |
 | 11 | [站点详情](./11-hosts/02-sites.md) | 按域名查看线上状态、查看草案和复制站点 |

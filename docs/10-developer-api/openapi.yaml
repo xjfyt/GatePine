@@ -3,9 +3,9 @@ info:
   title: GatePine 管理 API
   version: 0.1.0
   description: |
-    单实例管理接口。除明确公开的操作外，请使用管理会话或访问密钥。
-    登录会话按角色授权。访问密钥还须具备操作中 x-access-key-scope 指定的权限。账号与密钥管理仅接受管理员登录会话。
-    本地身份、账号及密钥管理请求体上限为 8 KiB，配置、模拟和证书导入请求体上限为 8 MiB。
+    单实例管理接口。除明确公开的操作和独立的临时站点查询外，请使用管理会话或访问密钥。
+    登录会话按角色授权。访问密钥还须具备操作中 x-access-key-scope 指定的权限。账号、密钥与临时站点授权管理仅接受管理员登录会话。
+    本地身份、账号、密钥管理和临时站点授权请求体上限为 8 KiB，配置、模拟和证书导入请求体上限为 8 MiB。
     配置按完整快照提交，资源引用、监听冲突与本机文件可用性由服务端预览和发布时检查。
     AI 部署配置随快照提交。业务路由的模型调用使用单独的 ai-openapi.yaml 契约和业务凭据。
 servers:
@@ -277,6 +277,129 @@ paths:
         '403': {$ref: '#/components/responses/Error'}
         '404': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
+  /admin/v1/site-grants:
+    get:
+      operationId: listSiteGrants
+      security: &siteAdmin [{management: []}]
+      summary: 管理员会话列出全部有效临时站点授权
+      description: 不接受查询参数。按创建时间、授权 ID 倒序，最多 64 条。列表不含凭证。快照未就绪返回 409。
+      responses:
+        '200':
+          description: 当前配置版本与有效授权
+          headers: &siteHeaders
+            X-Request-Id: *requestId
+            Cache-Control: {schema: {type: string, const: no-store}}
+          content: {application/json: {schema: {$ref: '#/components/schemas/SiteGrantList'}}}
+        '400': &siteError {$ref: '#/components/responses/SiteGrantError'}
+        '401': *siteError
+        '403': *siteError
+        '409': *siteError
+        default: *siteError
+    post:
+      operationId: createSiteGrant
+      security: *siteAdmin
+      summary: 管理员会话签发一个精确站点的短期查看凭证
+      description: |
+        不接受查询参数。仅管理员登录会话可用，管理访问密钥无此权限。
+        授权绑定签发会话与当前版本，到期、撤销、会话失效、进程重启或成功发布和回滚后失效。
+        版本不符、未就绪或达到 64 条上限时返回 409。失败发布不影响旧授权。
+      requestBody:
+        required: true
+        description: 最多 8 KiB，先核对相同版本的预览结果
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NewSiteGrant'}
+            example: {baseRevision: 12, listenerId: web-tls, host: shop.example.org, ttlMinutes: 15}
+      responses:
+        '200':
+          description: 临时授权、站点摘要与本次签发唯一一次返回的凭证明文
+          headers: *siteHeaders
+          content: {application/json: {schema: {$ref: '#/components/schemas/IssuedSiteGrant'}}}
+        '400': *siteError
+        '401': *siteError
+        '403': *siteError
+        '409': *siteError
+        default: *siteError
+  /admin/v1/site-grants/preview:
+    post:
+      operationId: previewSiteGrant
+      security: *siteAdmin
+      summary: 管理员会话预览访客能看到的站点摘要
+      description: |
+        不接受查询参数。只核对已发布配置，不创建授权。若版本不符或未就绪则返回 409。
+        同一监听器和精确域名有任意 AI 路由、没有符合条件的路由或 HTTPS 缺少已加载的匹配证书时不可授权。
+      requestBody:
+        required: true
+        description: 最多 8 KiB，仅指定版本、监听器与精确域名
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SiteGrantPreview'}
+            example: {baseRevision: 12, listenerId: web-tls, host: Shop.Example.org.}
+      responses:
+        '200':
+          description: 直接返回站点摘要，与签发和访客响应中 site 的结构相同
+          headers: *siteHeaders
+          content: {application/json: {schema: {$ref: '#/components/schemas/Site'}}}
+        '400': *siteError
+        '401': *siteError
+        '403': *siteError
+        '409': *siteError
+        default: *siteError
+  /admin/v1/site-grants/{id}:
+    delete:
+      operationId: revokeSiteGrant
+      security: *siteAdmin
+      summary: 任意管理员会话按 ID 撤销临时站点授权
+      description: 不接受查询参数。授权 ID 格式错误返回 400，不存在或已失效返回 404。快照未就绪返回 409。
+      parameters:
+        - {name: id, in: path, required: true, schema: {$ref: '#/components/schemas/SiteGrantId'}}
+      responses:
+        '200':
+          description: 临时凭证已失效
+          headers: *siteHeaders
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [ok]
+                properties: {ok: {type: boolean, const: true}}
+        '400': *siteError
+        '401': *siteError
+        '403': *siteError
+        '404': *siteError
+        '409': *siteError
+        default: *siteError
+  /admin/v1/site-status:
+    get:
+      operationId: getSiteStatus
+      security: [{siteGrant: []}]
+      summary: 访客用临时凭证读取单一站点摘要
+      description: |
+        不接受查询参数，也不从客户端接收站点选择条件。每次只检查凭证绑定的站点与签发会话。
+        无效、失效、快照不再就绪、管理会话和访问密钥均返回 401。凭证有效期内允许多次读取。
+      responses:
+        '200':
+          description: 当前站点配置摘要与临时授权到期时间，无全局版本、身份、路由明细或流量
+          headers: *siteHeaders
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SiteStatus'}
+              example:
+                site:
+                  host: shop.example.org
+                  protocol: https
+                  port: 443
+                  routes: {total: 4, proxy: 1, static: 1, redirect: 1, aggregate: 1, exactPath: 2, canary: 1}
+                  certificate:
+                    notBefore: '2026-12-01T00:00:00.000Z'
+                    notAfter: '2027-03-01T00:00:00.000Z'
+                    validNow: true
+                  checkedAt: '2027-01-01T08:02:00.000Z'
+                expiresAt: '2027-01-01T08:15:00.000Z'
+        '400': *siteError
+        '401': *siteError
+        default: *siteError
   /admin/v1/config:
     get:
       operationId: readConfig
@@ -741,7 +864,23 @@ components:
       type: http
       scheme: bearer
       description: 管理 API 访问密钥。仅用于列明此方式的操作，与业务路由 X-API-Key 分开。
+    siteGrant:
+      type: http
+      scheme: bearer
+      description: 只在 GET /admin/v1/site-status 发送一个 Authorization 头，使用临时站点凭证。不得把值写入 URL 或日志。
   responses:
+    SiteGrantError:
+      description: |
+        400 参数、查询或请求体无效，401 凭证无效或已失效，403 管理操作需管理员登录会话，
+        404 授权不存在，409 版本、就绪状态或数量限制冲突。失败仅返回简短错误信息。
+      headers: *siteHeaders
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [error]
+            properties: {error: {type: string, minLength: 1}}
     Error:
       description: |
         401 凭据无效，403 权限不足，404 账号或访问密钥不存在或 OIDC 未启用，409 状态冲突，422 输入或资源校验失败，
@@ -905,6 +1044,131 @@ components:
         expiresAt: {$ref: '#/components/schemas/Time'}
         lastUsedAt: {type: [string, 'null'], format: date-time, description: 未使用或刚轮换时为 null}
         useCount: {$ref: '#/components/schemas/UInt', description: 认证成功次数，包括查询当前身份}
+    SiteGrantId:
+      type: string
+      minLength: 32
+      maxLength: 32
+      pattern: '^[0-9a-f]{32}$'
+      description: 仅管理员列表、审计与撤销使用，无法凭此 ID 读取站点
+    SiteTime:
+      $ref: '#/components/schemas/Time'
+      pattern: '(?:Z|\+00:00)$'
+      description: UTC RFC 3339 时间
+    SiteHostInput:
+      type: string
+      minLength: 1
+      maxLength: 254
+      pattern: '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$'
+      not: {pattern: '[^A-Za-z0-9.-]|(?:^|\.)(?:[0-9]+|0[xX][0-9a-fA-F]*)\.?$'}
+      if: {minLength: 254}
+      then: {pattern: '\.$'}
+      description: |
+        精确 ASCII DNS 名，去掉可选尾点后最多 253 字符，标签长 1 至 63。
+        可用单标签，末标签不能是纯十进制数字、0x 或 0x 后只含十六进制数字，大小写均适用。
+        不接收 IP、通配、默认主机或端口。服务端核对监听器、主机、路由及 HTTPS 证书的实际归属。
+    SiteHost:
+      $ref: '#/components/schemas/SiteHostInput'
+      maxLength: 253
+      not: {pattern: '[A-Z]|\.$'}
+      description: 规范化的小写域名，不含尾点
+    SiteGrantPreview:
+      type: object
+      additionalProperties: false
+      required: [baseRevision, listenerId, host]
+      properties:
+        baseRevision: {$ref: '#/components/schemas/UInt'}
+        listenerId: &siteListenerId {$ref: '#/components/schemas/Id', not: {pattern: '[\r\n]'}}
+        host: {$ref: '#/components/schemas/SiteHostInput'}
+    NewSiteGrant:
+      type: object
+      additionalProperties: false
+      required: [baseRevision, listenerId, host, ttlMinutes]
+      properties:
+        baseRevision: {$ref: '#/components/schemas/UInt'}
+        listenerId: *siteListenerId
+        host: {$ref: '#/components/schemas/SiteHostInput'}
+        ttlMinutes:
+          type: integer
+          enum: [5, 15, 30, 60]
+          description: 实际有效期还受签发会话剩余时间限制，以返回的 expiresAt 为准
+    SiteGrant:
+      type: object
+      additionalProperties: false
+      required: [id, listenerId, host, createdBy, createdAt, expiresAt]
+      properties:
+        id: {$ref: '#/components/schemas/SiteGrantId'}
+        listenerId: *siteListenerId
+        host: {$ref: '#/components/schemas/SiteHost'}
+        createdBy: {$ref: '#/components/schemas/Id'}
+        createdAt: {$ref: '#/components/schemas/SiteTime'}
+        expiresAt: {$ref: '#/components/schemas/SiteTime'}
+    SiteGrantList:
+      type: object
+      additionalProperties: false
+      required: [revision, grants]
+      properties:
+        revision: {$ref: '#/components/schemas/UInt'}
+        grants: {type: array, maxItems: 64, items: {$ref: '#/components/schemas/SiteGrant'}}
+    SiteRoutes:
+      type: object
+      additionalProperties: false
+      required: [total, proxy, static, redirect, aggregate, exactPath, canary]
+      description: |
+        仅统计监听器及精确域名直接配置的路由。total 等于 proxy、static、redirect、aggregate 之和。
+        exactPath 和 canary 分别是精确匹配和灰度路由的数量，都计入 total。各计数的关系由服务端保证。
+      properties:
+        total: {type: integer, minimum: 1, maximum: 32768}
+        proxy: &siteCount {type: integer, minimum: 0, maximum: 32768}
+        static: *siteCount
+        redirect: *siteCount
+        aggregate: *siteCount
+        exactPath: *siteCount
+        canary: *siteCount
+    SiteCertificate:
+      type: object
+      additionalProperties: false
+      required: [notBefore, notAfter, validNow]
+      properties:
+        notBefore: {$ref: '#/components/schemas/SiteTime'}
+        notAfter: {$ref: '#/components/schemas/SiteTime'}
+        validNow: {type: boolean, description: 查询时刻不早于 notBefore 且早于 notAfter，仅判断有效期}
+    Site:
+      type: object
+      additionalProperties: false
+      required: [host, protocol, port, routes, certificate, checkedAt]
+      properties:
+        host: {$ref: '#/components/schemas/SiteHost'}
+        protocol: {type: string, enum: [http, https]}
+        port: {$ref: '#/components/schemas/Port'}
+        routes: {$ref: '#/components/schemas/SiteRoutes'}
+        certificate:
+          description: HTTP 返回 null，HTTPS 返回内存中当前匹配证书的有效期
+          oneOf: [{type: 'null'}, {$ref: '#/components/schemas/SiteCertificate'}]
+        checkedAt: {$ref: '#/components/schemas/SiteTime', description: 摘要核对时间，不代表业务探测结果}
+      if: {properties: {protocol: {const: http}}}
+      then: {properties: {certificate: {type: 'null'}}}
+      else: {properties: {certificate: {type: object}}}
+    IssuedSiteGrant:
+      type: object
+      additionalProperties: false
+      required: [grant, site, token]
+      properties:
+        grant: {$ref: '#/components/schemas/SiteGrant'}
+        site: {$ref: '#/components/schemas/Site'}
+        token:
+          type: string
+          readOnly: true
+          minLength: 72
+          maxLength: 72
+          pattern: '^gp_site_[0-9a-f]{64}$'
+          description: 仅在成功签发时返回一次，禁止放入地址或日志
+    SiteStatus:
+      type: object
+      additionalProperties: false
+      required: [site, expiresAt]
+      properties:
+        site: {$ref: '#/components/schemas/Site'}
+        expiresAt: {$ref: '#/components/schemas/SiteTime'}
     Change:
       type: object
       additionalProperties: false
