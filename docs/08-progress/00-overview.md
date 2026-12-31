@@ -32,6 +32,8 @@
 | 发布与回滚 | `tests/test_operations.py`、`scripts/operation-console-smoke.mjs` | 丢响应后确认版本、重启再查、并发去重、冲突与字数校验 |
 | 重试与静态目录 | `tests/test_retry_selection.py`、`tests/test_directory_index.py` | 高权重故障、同服务重试、禁止重放、目录斜杠与相对路径 |
 | AI 网关 | `tests/test_ai_gateway.py`、`tests/test_ai_governance.py`、`scripts/ai-console-smoke.mjs` | 本地供应商协议、流式传输、部署切换、凭据和用量、真实浏览器发布 |
+| 函数与格式 | `tests/test_responses_format.py`、`tests/test_responses_tools.py`、`scripts/check-responses.py` | 协议投影、显式能力、两轮回传与中断 |
+| 本机扩展 | `scripts/plugin-info-smoke.py`、`tests/test_discover_watch.py`、`tests/test_mcp_readonly.py` | 无业务副作用的插件检查、节点同步和密钥撤销 |
 
 ## 二、复现验证
 
@@ -70,6 +72,9 @@ node scripts/merge-console-smoke.mjs target/debug/gatepine
 node scripts/audit-console-smoke.mjs target/debug/gatepine
 node scripts/bindings-console-smoke.mjs target/debug/gatepine
 node scripts/hourly-console-smoke.mjs target/debug/gatepine
+node scripts/affinity-console-smoke.mjs target/debug/gatepine
+node scripts/request-console-smoke.mjs target/debug/gatepine
+node scripts/plugin-console-smoke.mjs target/debug/gatepine
 ```
 
 ## 三、性能与发行边界
