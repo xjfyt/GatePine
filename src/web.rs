@@ -67,6 +67,7 @@ struct Access {
     llm: Option<Box<crate::llm::Tracker>>,
     ai: Option<Box<crate::ai::stats::Lease>>,
     consumer: Option<Box<policy::ConsumerLease>>,
+    plugin: Option<Box<crate::plugins::Receipt>>,
     _node: Option<crate::pool::NodeFlight>,
     incomplete: bool,
     upstream: String,
@@ -92,6 +93,9 @@ impl Drop for Access {
         }
         if let Some(consumer) = self.consumer.take() {
             consumer.finish(usage);
+        }
+        if let Some(receipt) = self.plugin.take() {
+            receipt.finish(self.status, received, self.sent, usage);
         }
         self.active.record_target_at(
             if self.route.is_empty() {
@@ -267,6 +271,7 @@ async fn process(conn: &Connection, req: Request) -> Response<Measured> {
         llm: None,
         ai: None,
         consumer: None,
+        plugin: None,
         _node: None,
         incomplete: true,
         upstream: String::new(),
@@ -474,6 +479,34 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
         }
         Ok(consumer) => {
             log.consumer = consumer.map(Box::new);
+            if let Some((policy_id, binding)) = chain.plugin() {
+                let identity = policy::consumer_identity(&req, cfg);
+                let context = crate::plugins::Context {
+                    request_id: log.trace.request_id.unwrap_or_else(uuid::Uuid::new_v4),
+                    revision: snap.revision,
+                    policy: policy_id,
+                    route: &route.id,
+                    method: &log.method,
+                    consumer_policy: identity.map(|(source, _)| source),
+                    consumer: identity.map(|(_, name)| name),
+                };
+                // One authorization per logical HTTP exchange. Keep optional
+                // I/O state out of the common proxy future and never forward
+                // an explicitly consumed bearer to the upstream.
+                match Box::pin(rt.plugins.authorize(binding, context, req.headers_mut())).await {
+                    Ok(receipt) => log.plugin = receipt,
+                    Err(status) => {
+                        log.trace.reason = if status.is_server_error() {
+                            "plugin_unavailable"
+                        } else {
+                            "plugin_denied"
+                        };
+                        let mut denied = status.into_response();
+                        policy::after(chain, origin.as_ref(), &mut denied);
+                        return denied;
+                    }
+                }
+            }
             if !req.headers().contains_key(HOST)
                 && let Ok(h) = HeaderValue::from_str(authority.as_str())
             {

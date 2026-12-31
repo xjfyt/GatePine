@@ -212,6 +212,9 @@ async fn metrics(State(rt): Shared) -> Json<Value> {
     view["upstreamPools"] = rt.client.pool_stats();
     view["health"] = rt.pool.health(&snapshot.config, &snapshot.index);
     view["revision"] = json!(snapshot.revision);
+    if let Some(plugins) = rt.plugins.metrics() {
+        view["plugins"] = plugins;
+    }
     view["serviceLimits"] = rt.pool.service_limits(&snapshot.config);
     view["consumers"] = rt.policies.consumer_metrics(&snapshot.config);
     view["ready"] = json!(snapshot.ready);

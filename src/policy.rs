@@ -47,6 +47,12 @@ pub(crate) fn consumer_models<'a>(req: &Request, cfg: &'a Config) -> &'a [String
     }
 }
 
+pub(crate) fn consumer_identity<'a>(req: &Request, cfg: &'a Config) -> Option<(&'a str, &'a str)> {
+    let ConsumerRef(p, c) = *req.extensions().get::<ConsumerRef>()?;
+    let policy = &cfg.policies[p];
+    Some((&policy.id, &policy.consumers[c].id))
+}
+
 struct Window {
     start: Instant,
     counts: HashMap<String, u32>,
@@ -234,7 +240,7 @@ impl Policies {
                         .admit(policy, &policy.consumers[i], route.action == "ai")
                         .map_err(IntoResponse::into_response)?,
                 );
-                if route.action == "ai" {
+                if route.action == "ai" || chain.plugin().is_some() {
                     req.extensions_mut().insert(ConsumerRef(pos, i));
                 }
             }

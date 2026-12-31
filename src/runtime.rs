@@ -45,6 +45,7 @@ pub struct Runtime {
     pub ai_capacity: Arc<Semaphore>,
     pub ai: Arc<crate::ai::stats::Registry>,
     pub pool: Arc<Pool>,
+    pub plugins: crate::plugins::Host,
     pub policies: Arc<Policies>,
     pub client: proxy::Client,
     pub sites: PathBuf,
@@ -178,6 +179,7 @@ impl Runtime {
             history,
             client,
             pool,
+            plugins: crate::plugins::Host::from_env()?,
             policies: Arc::new(Policies::new()),
             metrics: Arc::new(Metrics::new()),
             llm: Arc::default(),
@@ -210,6 +212,7 @@ impl Runtime {
         config: Arc<Config>,
         active: &HashMap<String, Binding>,
     ) -> Result<Prepared> {
+        self.plugins.validate(&config)?;
         let (cfg, sites, certs) = (config.clone(), self.sites.clone(), self.certs.clone());
         let tls = tokio::task::spawn_blocking(move || validate(&cfg, &sites, &certs)).await??;
         let mut sockets = Vec::new();

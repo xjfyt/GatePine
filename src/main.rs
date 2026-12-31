@@ -11,6 +11,7 @@ mod llm;
 mod metrics;
 mod model;
 mod oidc;
+mod plugins;
 mod policy;
 mod pool;
 mod proxy;
@@ -107,5 +108,6 @@ async fn main() -> Result<()> {
     })
     .await?;
     rt.drain().await;
+    rt.plugins.drain().await;
     Ok(())
 }

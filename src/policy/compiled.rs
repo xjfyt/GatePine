@@ -72,6 +72,7 @@ struct Plan {
     steps: Box<[usize]>,
     cors: Option<usize>,
     key: Option<usize>,
+    plugin: Option<usize>,
     limit: Option<usize>,
     limited: bool,
 }
@@ -125,6 +126,9 @@ impl Table {
                 }
                 if !p.api_key_env.is_empty() || !p.consumers.is_empty() {
                     plan.key.get_or_insert(pos);
+                }
+                if p.plugin.is_some() {
+                    plan.plugin = Some(pos);
                 }
                 if p.max_body_bytes > 0 {
                     plan.limit = Some(plan.limit.unwrap_or(usize::MAX).min(p.max_body_bytes));
@@ -185,6 +189,10 @@ impl<'a> Chain<'a> {
     }
     pub(crate) fn cors(self) -> Option<&'a Policy> {
         self.plan.cors.map(|i| &self.specs[i])
+    }
+    pub(crate) fn plugin(self) -> Option<(&'a str, &'a crate::model::PluginBinding)> {
+        let spec = &self.specs[self.plan.plugin?];
+        Some((&spec.id, spec.plugin.as_ref()?))
     }
     pub(super) fn authentication(self) -> Option<(usize, &'a Policy, &'a Credentials)> {
         self.plan

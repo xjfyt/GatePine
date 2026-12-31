@@ -266,6 +266,9 @@ pub fn validate(config: &Config) -> Result<()> {
             p.id
         );
         check(p)?;
+        if let Some(plugin) = &p.plugin {
+            crate::plugins::validate(plugin)?;
+        }
     }
     for route in &config.routes {
         let ids = &route.policy_ids;
@@ -276,6 +279,7 @@ pub fn validate(config: &Config) -> Result<()> {
         );
         let mut key = "";
         let mut has_consumers = false;
+        let mut has_plugin = false;
         let mut cors_rule = None;
         for (i, id) in ids.iter().enumerate() {
             ensure!(
@@ -286,6 +290,15 @@ pub fn validate(config: &Config) -> Result<()> {
             let (p, cors) = index
                 .get(id.as_str())
                 .ok_or_else(|| anyhow::anyhow!("路由 {} 缺失策略 {id}", route.id))?;
+            if let Some(binding) = &p.plugin {
+                ensure!(!has_plugin, "路由 {} 仅允许一个本机插件", route.id);
+                ensure!(
+                    route.action != "ai" || binding.credential != "bearer",
+                    "AI 路由 {} 不允许向插件转交 Bearer，请使用已认证的调用方标识",
+                    route.id
+                );
+                has_plugin = true;
+            }
             if !p.consumers.is_empty() {
                 ensure!(
                     !has_consumers && key.is_empty(),

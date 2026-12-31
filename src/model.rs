@@ -143,7 +143,18 @@ pub struct Consumer {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginBinding {
+    pub id: String,
+    pub timeout_ms: u32,
+    pub credential: String,
+    pub report: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Policy {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<PluginBinding>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub consumers: Vec<Consumer>,
     #[serde(skip_serializing_if = "String::is_empty")]

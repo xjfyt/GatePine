@@ -562,3 +562,30 @@ fn reload_reorders_storage_but_retains_rate_identity_and_minimum_limit() {
     assert!(chain.allows(peer));
     assert!(!chain2.allows(peer));
 }
+
+#[test]
+fn extensions_are_explicit_and_do_not_replace_ai_authentication() {
+    let mut p = policy("external");
+    p.plugin = Some(crate::model::PluginBinding {
+        id: "identity-v1".into(),
+        credential: "bearer".into(),
+        report: true,
+        ..Default::default()
+    });
+    let mut cfg = fixture(vec![p]);
+    cfg.routes[0].action = "proxy".into();
+    validate(&cfg).unwrap();
+    let table = Table::new(&cfg);
+    let (policy, binding) = table.chain(&cfg, &cfg.routes[0]).unwrap().plugin().unwrap();
+    assert_eq!(policy, "external");
+    assert!(binding.report);
+    cfg.routes[0].action = "ai".into();
+    assert!(validate(&cfg).is_err());
+    cfg.policies[0].plugin.as_mut().unwrap().credential = "none".into();
+    validate(&cfg).unwrap();
+    let mut second = cfg.policies[0].clone();
+    second.id = "duplicate".into();
+    cfg.routes[0].policy_ids.push(second.id.clone());
+    cfg.policies.push(second);
+    assert!(validate(&cfg).is_err());
+}
