@@ -3,13 +3,15 @@
 > **对应代码**
 > - `scripts/clients/run.py` — 临时 Docker 网络、网关发布、连接计数与清理
 > - `scripts/clients/protocols.py` — 数据库事务、SSH 终端和文件传输
+> - `scripts/clients/postgres_drain.py`、`scripts/clients/test_postgres_drain.py` — PostgreSQL 事务与网关停机排空
 > - `scripts/clients/Dockerfile.ssh` — 临时 OpenSSH 测试镜像
 > - `scripts/clients/test_clients.py` — 参数、隔离与判定单测
 > - `src/stream/tcp.rs` — 双向转发与会话空闲释放
+> - `src/stream/tcp.rs`、`tests/test_tcp_drain.py`、`tests/test_tls_cutover.py` — 信号、半关闭与多域名透传
 > - `src/pool.rs` — 节点维护与跨配置版本的在途计数
 >
 > **维护提示** — 调整 TCP 选点、维护语义、指标、管理接口、镜像或客户端选项时复核
-> **最后验证** — 2027-01-01，10 项单测通过。Linux x86_64 容器运行 PostgreSQL 16，Linux ARM64 容器运行 MySQL 8.4、Redis 7 和 OpenSSH。均使用独立内部网络，各经过 5 次配置发布，取消后活动会话归零
+> **最后验证** — 2027-01-01，15 项单测通过。Linux x86_64 容器运行 PostgreSQL 16，Linux ARM64 容器运行 MySQL 8.4、Redis 7 和 OpenSSH。均使用独立内部网络，各经过 5 次配置发布，取消后活动会话归零
 
 ## 一、适用范围
 
@@ -70,6 +72,37 @@ python3 -B scripts/clients/run.py --binary work/gp12-linux --protocol postgres -
 | [MySQL 8.4 镜像](https://hub.docker.com/_/mysql) 与 [mysql](https://dev.mysql.com/doc/refman/8.4/en/mysql-command-options.html) | 禁用自动重连，更新后持有[会话锁](https://dev.mysql.com/doc/refman/8.4/en/locking-functions.html)，同样验证提交与回滚 |
 | [Redis 7 镜像](https://hub.docker.com/_/redis) 与 [redis-cli](https://redis.io/docs/latest/develop/tools/cli/) | 以 [CLIENT LIST](https://redis.io/docs/latest/commands/client-list/) 确认命名连接在 MULTI 中排队一条 INCR，核对 EXEC 及再次读取的计数。CLI 断线时可能返回零，额外检查中断的事务没有返回第二次提交值 |
 | [Alpine 3.23 OpenSSH](https://pkgs.alpinelinux.org/package/v3.23/main/x86_64/openssh) | 在客户端容器生成临时密钥，从两台测试容器读取各自主机公钥，严格校验主机。用 [ssh](https://man.openbsd.org/ssh.1) 分配伪终端，换版前后读回节点标记。并行保持两个终端时用 [scp](https://man.openbsd.org/scp.1) 经 SFTP 上传和取回 64 KiB 随机文件，逐字节比较 |
+
+### 1、PostgreSQL 事务遇到网关停机
+
+另用下列命令检查进程退出时的 TCP 排空。要求网关支持 `--tcp-drain-seconds`，运行镜像具备 Python 3、curl 和 awk。沿用上一节的本地镜像、临时内部网络和按标签清理方式。可单独选择 `--postgres-image postgres:16-alpine` 和 `--runtime-image rust:trixie`。
+
+```bash
+python3 -B -m unittest discover -s scripts/clients -p 'test_postgres_drain.py'
+python3 -B scripts/clients/postgres_drain.py --binary work/gp12-linux
+```
+
+三个独立网关进程依次使用同一个容器地址和 TCP 端口 12000，数据目录各自独立。SIGTERM 后先确认管理和业务监听释放，再向新进程发布配置。接管间隔可能无法新建连接。原有会话继续由旧进程服务，客户端重连才会进入下一进程。该命令只验证普通 TCP 代理。
+
+| 进程 | 操作与通过条件 |
+|---|---|
+| 第一进程，10 秒 | psql 将计数从 0 改为 1，保持未提交状态。发送 SIGTERM，第二进程上的新连接仍能读到 0。原会话提交，旧进程提前正常退出，重连读到 1 |
+| 第二进程，3 秒 | 再次递增，持有未提交事务直至停机窗口结束。旧连接中断，数据库释放事务。进程必须正常退出，不能提前跳过窗口 |
+| 第三进程，沿用默认设置 | 重连核对计数仍为 1，在途数归零，正常关闭 |
+
+成功摘要的 `commitExitSeconds`、`timeoutExitSeconds` 从发送信号计至各进程退出，包含收尾时间。网关路由空闲时限为 120 秒。标准输出没有 SQL 正文或口令。若第一轮接管超过 10 秒、计数错误、事务滞留或清理失败，均判失败。回环验收无法推出真实数据库的故障恢复时长。
+
+### 2、同端口的排空结果
+
+Linux x86_64 发布构建的二进制 SHA-256 前缀为 `207462771abb`，使用 `rust:trixie` 和 `postgres:16-alpine`，Docker 内部网络不映射外部端口。第一次停机到旧进程退出为 1.069 秒，事务只提交一次。第二次为 3.023 秒，已断开的未提交更新没有生效。前后通过独立会话核对的值依次为 0、1、1，第三进程完成重连验证后活动会话为零。未将这一结果外推到 MySQL、SSH 或使用共享状态盘的进程。
+
+同一二进制运行下列两组测试，覆盖普通 TCP、两个域名共用一个 TLS 透传入口、换版、回滚、半关闭、两工作线程与进程退出。共 8 项，连续三轮通过。首轮开发时，测试连接正好遇到监听队列关闭，Linux 返回连接重置。调整回环探针后，遇到重置会在原期限内继续探测，仍要求真正的连接拒绝。
+
+```bash
+export GATEPINE_TEST_BINARY="$PWD/target/release/gatepine"
+python3 -B -m unittest discover -s tests -p 'test_tcp_drain.py'
+python3 -B -m unittest discover -s tests -p 'test_tls_cutover.py'
+```
 
 ## 四、结果与恢复
 
