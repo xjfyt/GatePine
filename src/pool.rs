@@ -35,18 +35,41 @@ pub struct Pool {
     changed: tokio::sync::Notify,
 }
 
-/// Keep the chosen generation and node together until the response head.
-/// An in-flight report never updates a replacement group with the same ID.
+/// Keep all attempts on the same service generation. Validation bounds a service
+/// to 256 endpoints and five retries, so the history fits inline with no allocation.
 pub struct Selection {
     group: Arc<Group>,
-    node: usize,
+    node: u8,
+    retries_used: u8,
+    tried: [u8; 5],
 }
 impl Selection {
     pub fn endpoint(&self) -> &Endpoint {
-        &self.group.spec.endpoints[self.node]
+        &self.group.spec.endpoints[usize::from(self.node)]
     }
     pub fn report(self, success: bool) {
-        self.group.record_node(self.node, false, success);
+        self.group
+            .record_node(usize::from(self.node), false, success);
+    }
+    pub fn can_retry(&self) -> bool {
+        self.retries_used < self.group.spec.retries
+            && usize::from(self.retries_used) < self.tried.len()
+    }
+    /// Account for this failure even when the retry budget has run out.
+    pub fn after_failure(mut self) -> Option<Self> {
+        self.group.record_node(usize::from(self.node), false, false);
+        if !self.can_retry() {
+            return None;
+        }
+        self.tried[usize::from(self.retries_used)] = self.node;
+        self.retries_used += 1;
+        let tried = &self.tried[..usize::from(self.retries_used)];
+        self.node = self
+            .group
+            .choose_index(Instant::now(), tried)?
+            .try_into()
+            .ok()?;
+        Some(self)
     }
 }
 
@@ -120,12 +143,7 @@ impl Group {
         self.nodes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn choose(&self, now: Instant) -> Option<Endpoint> {
-        self.choose_index(now)
-            .map(|i| self.spec.endpoints[i].clone())
-    }
-
-    fn choose_index(&self, now: Instant) -> Option<usize> {
+    fn choose_index(&self, now: Instant, tried: &[u8]) -> Option<usize> {
         if self.single_clean.load(Ordering::Acquire) {
             return Some(0);
         }
@@ -142,11 +160,21 @@ impl Group {
         }
         for standby in [false, true] {
             let mut best = None;
+            let mut oldest = None;
             let mut best_score = i64::MIN;
             let mut total = 0;
             for (index, (ep, state)) in self.spec.endpoints.iter().zip(nodes.iter_mut()).enumerate()
             {
                 if ep.backup != standby || !state.eligible(now, active) {
+                    continue;
+                }
+                // Only untried peers take part in this weighted draw. When the
+                // tier is exhausted, reuse its least recently tried healthy peer
+                // before considering standby nodes, without changing its score.
+                if let Some(last) = tried.iter().rposition(|&n| usize::from(n) == index) {
+                    if oldest.is_none_or(|(previous, _)| last < previous) {
+                        oldest = Some((last, index));
+                    }
                     continue;
                 }
                 let weight = i64::from(ep.weight.max(1));
@@ -157,7 +185,7 @@ impl Group {
                     best = Some(index);
                 }
             }
-            if let Some(index) = best {
+            if let Some(index) = best.or_else(|| oldest.map(|(_, index)| index)) {
                 let state = &mut nodes[index];
                 state.score -= total;
                 // A passive retry reserves one trial until it reports or times out.
@@ -245,23 +273,13 @@ impl Pool {
         let group = self
             .existing(service)
             .unwrap_or_else(|| Arc::new(Group::new(service)));
-        let node = group.choose_index(Instant::now())?;
-        Some(Selection { group, node })
-    }
-
-    pub fn pick(&self, service: &Service) -> Option<Endpoint> {
-        if let Some(group) = self.existing(service) {
-            return group.choose(Instant::now());
-        }
-        // A request may still refer to a just-retired config. Keep this pick
-        // local, so an old retry cannot replace the live service's state.
-        Group::new(service).choose(Instant::now())
-    }
-
-    pub fn report(&self, service: &Service, endpoint: &Endpoint, success: bool) {
-        if let Some(group) = self.existing(service) {
-            group.record(endpoint, false, success);
-        }
+        let node = group.choose_index(Instant::now(), &[])?.try_into().ok()?;
+        Some(Selection {
+            group,
+            node,
+            retries_used: 0,
+            tried: [0; 5],
+        })
     }
 
     pub fn health(&self, config: &Config) -> Value {

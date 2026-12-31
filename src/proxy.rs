@@ -176,16 +176,20 @@ pub async fn forward(
         ms => ms.min(86_400_000),
     };
     let deadline = Instant::now() + Duration::from_millis(budget);
-    let mut retries = service.retries.min(5);
     let mut target = crate::metrics::buffers::label();
+    let mut selected = pool.select(service);
     loop {
-        let Some(selection) = pool.select(service) else {
+        let Some(selection) = selected else {
             crate::web::grpc::on_rejection(&mut req).await;
             return failure(StatusCode::SERVICE_UNAVAILABLE, target, "no_healthy");
         };
         let endpoint = selection.endpoint();
         client::record_target(endpoint, &mut target);
-        let next = if retries > 0 { replay(&req) } else { None };
+        let next = if selection.can_retry() {
+            replay(&req)
+        } else {
+            None
+        };
         let request = exchange(
             client,
             shutdown,
@@ -229,11 +233,11 @@ pub async fn forward(
                 }) {
                     return failure(StatusCode::BAD_REQUEST, target, "invalid_request");
                 }
-                selection.report(false);
                 let Some(retry) = next else {
+                    selection.report(false);
                     return failure(StatusCode::BAD_GATEWAY, target, "upstream_error");
                 };
-                retries -= 1;
+                selected = selection.after_failure();
                 req = retry;
             }
         }

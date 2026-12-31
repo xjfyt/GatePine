@@ -90,10 +90,9 @@ impl Session {
         });
         let start = Instant::now();
         let mut status = 503;
-        for _ in 0..=service.retries {
-            let Some(endpoint) = rt.pool.pick(service) else {
-                break;
-            };
+        let mut selected = rt.pool.select(service);
+        while let Some(selection) = selected {
+            let endpoint = selection.endpoint();
             self.upstream = if endpoint.host.contains(':') {
                 format!("[{}]:{}", endpoint.host, endpoint.port)
             } else {
@@ -103,16 +102,23 @@ impl Session {
                 return Err(504);
             };
             let connected = timeout(remaining, async {
-                let addrs = rt.pool.resolve(&endpoint).await?;
+                let addrs = rt.pool.resolve(endpoint).await?;
                 dial(addrs).await
             })
             .await;
-            rt.pool
-                .report(service, &endpoint, matches!(connected, Ok(Ok(_))));
             match connected {
-                Ok(Ok(socket)) => return Ok((socket, Duration::from_secs(idle))),
-                Ok(Err(_)) => status = 502,
-                Err(_) => return Err(504),
+                Ok(Ok(socket)) => {
+                    selection.report(true);
+                    return Ok((socket, Duration::from_secs(idle)));
+                }
+                Ok(Err(_)) => {
+                    status = 502;
+                    selected = selection.after_failure();
+                }
+                Err(_) => {
+                    selection.report(false);
+                    return Err(504);
+                }
             }
         }
         Err(status)
