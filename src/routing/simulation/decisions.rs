@@ -2,7 +2,8 @@
 use super::redirect_code;
 use crate::{
     acl::{self, Acl, TrustedProxies},
-    model::{Config, Listener, Policy, Route},
+    affinity::Key,
+    model::{AffinitySource, Config, Listener, Policy, Route},
     policy,
 };
 use anyhow::{Context, Result};
@@ -172,13 +173,35 @@ impl Branch<'_> {
     }
 }
 
+pub(super) struct Decision<'a> {
+    pub source: &'static str,
+    pub branches: Vec<Branch<'a>>,
+    pub candidate_service_id: Option<&'a str>,
+}
+
+// Use only the peer resolved for this sample. The candidate precedes the
+// trial ACL and route policies, which can reject it but never redirect it.
+fn candidate(route: &Route, peer: Option<IpAddr>) -> Option<&str> {
+    if route.canary_percent == 0 || route.affinity?.source != AffinitySource::ClientIp {
+        return None;
+    }
+    let peer = peer?;
+    if route.canary_percent == 100
+        || Key::client_ip(&route.id, peer).bucket() < route.canary_percent
+    {
+        Some(&route.canary_service_id)
+    } else {
+        Some(&route.service_id)
+    }
+}
+
 pub(super) fn evaluate<'a>(
     cfg: &Config,
     listener: &Listener,
     route: &'a Route,
     mut peer: Option<IpAddr>,
     req: &Request,
-) -> Result<(&'static str, Vec<Branch<'a>>)> {
+) -> Result<Decision<'a>> {
     let web = matches!(listener.protocol.as_str(), "http" | "https");
     let mut primary = Branch {
         service_id: &route.service_id,
@@ -236,6 +259,11 @@ pub(super) fn evaluate<'a>(
     if primary.outcome == "pass" && route.action == "proxy" {
         primary.check_service(cfg, peer, web, &route.service_id)?;
     }
+    let candidate_service_id = if primary.outcome == "pass" {
+        candidate(route, peer)
+    } else {
+        None
+    };
     // A full cutover still checks the primary ACL. Only the trial branch
     // needs to pass an additional service ACL before route policies.
     let mut branches = vec![primary];
@@ -274,10 +302,17 @@ pub(super) fn evaluate<'a>(
             "ai" => branch
                 .online_checks
                 .push("模型任务、可见部署、服务来源限制、实时额度与响应"),
+            _ if route.affinity.is_some_and(|a| a.sticky) => branch
+                .online_checks
+                .push("节点保持、健康状态、连接与上游响应"),
             _ => branch
                 .online_checks
                 .push("节点调度、健康状态、连接与上游响应"),
         }
     }
-    Ok((source, branches))
+    Ok(Decision {
+        source,
+        branches,
+        candidate_service_id,
+    })
 }

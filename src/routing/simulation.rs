@@ -1,7 +1,7 @@
 //! Explain candidate routes with the same matchers as the live data plane.
 //! Do not construct an Index here. Its policy table loads real credentials.
 use super::{normalize_path, redirect_code, rewrite, select, validate};
-use crate::model::{Config, Listener};
+use crate::model::{AffinitySource, Config, Listener};
 use anyhow::{Context, Result, ensure};
 use axum::{
     body::Body,
@@ -12,6 +12,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+mod affinity_tests;
 mod comparison;
 mod decisions;
 pub use comparison::compare;
@@ -175,25 +177,49 @@ fn explain(cfg: &Config, listener: &Listener, req: &Sample) -> Result<Value> {
     if route.action == "redirect" {
         reasons.push(format!("重定向动作配置为 HTTP {}", redirect_code(route)));
     }
+    let decision = decisions::evaluate(cfg, listener, route, peer, &request)?;
     if route.canary_percent > 0 {
+        let split = if route.affinity.is_none() {
+            "实际请求按比例分流，试算不抽样"
+        } else if route.canary_percent == 100 {
+            "全部切换到灰度服务，仍需通过两层来源检查"
+        } else {
+            "按来源 IP 稳定分组，实际请求占比可能不同"
+        };
         reasons.push(format!(
-            "主服务 {} 占 {}%，灰度服务 {} 占 {}%。实际请求按比例分流，试算不抽样",
+            "主服务 {} 占 {}%，灰度服务 {} 占 {}%。{split}",
             route.service_id,
             100 - route.canary_percent,
             route.canary_service_id,
             route.canary_percent
         ));
     }
+    if let Some(affinity) = route.affinity {
+        match affinity.source {
+            AffinitySource::ClientIp if decision.source == "unknown" => {
+                reasons.push("请填写直接连接 IP 以确认来源".into())
+            }
+            AffinitySource::Consumer => {
+                reasons.push("按认证后的调用方保持节点，身份和实际节点需在线确认".into())
+            }
+            _ => {}
+        }
+    }
     let path = if web {
         rewrite(route, &path)
     } else {
         String::new()
     };
-    let (source, branches) = decisions::evaluate(cfg, listener, route, peer, &request)?;
     let mut result = json!({
         "routeId":route.id, "action":route.action, "target":target, "path":path, "reasons":reasons,
-        "peerSource":source, "policyIds":route.policy_ids, "branches":branches
+        "peerSource":decision.source, "policyIds":route.policy_ids, "branches":decision.branches
     });
+    if let Some(affinity) = route.affinity {
+        result["affinity"] = json!({"source":affinity.source,"sticky":affinity.sticky});
+        if let Some(id) = decision.candidate_service_id {
+            result["affinity"]["candidateServiceId"] = id.into();
+        }
+    }
     if route.action == "redirect" {
         result["redirectCode"] = redirect_code(route).into();
     }
