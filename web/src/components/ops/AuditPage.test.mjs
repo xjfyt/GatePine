@@ -23,6 +23,10 @@ test('identity scope is part of the server query and reset retains it',()=>{
   assert.deepEqual([...actionLabels(form({source:'config'})).keys()],['publish','certificate.import'])
   assert.equal(actionLabels(form({category:'user'})).get('oidc.denied'),'单点登录失败')
   assert.equal(actionLabels(form({category:'user'})).has('token.rotate'),false)
+  for (const event of ['token.site.grant','token.site.revoke']) {
+    assert.equal(actionLabels(form({category:'key'})).has(event),true)
+    assert.equal(actionLabels(form({category:'user'})).has(event),false)
+  }
   assert.deepEqual([...actionLabels(form({category:'denied'})).keys()],['login.denied','oidc.denied'])
 })
 

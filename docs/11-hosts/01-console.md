@@ -30,6 +30,8 @@
 
 登录后按使用的页面加载概览、站点、系统管理与 AI 组件。只有带构建指纹的内嵌 JS、CSS 才能在浏览器私有缓存中保留一年，HTML、管理接口和缺失资源均要求不存储。升级后若旧页面首次打开某个模块时提示加载失败，先从顶栏导出当前配置草案，再刷新并核对版本。控制台不会自动刷新或将未发布的修改写入本地持久存储。参考 [Vite 的动态加载说明](https://vite.dev/guide/build.html#load-error-handling)与 [HTTP 缓存指令](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cache-Control#immutable)。
 
+需要向同事展示单个入口与域名的路由数量和证书时间时，在“系统 → 访问密钥”使用[临时站点查看](./09-site-view.md)。该能力不开放完整配置、用户或流量记录。
+
 ## 二、发布前端和 API 共用的站点
 
 以下示例假定网关运行在本机。先把前端构建产物放在数据目录下的 `sites/portal/`，确认其中有 `index.html`，并准备一个能从网关访问的后端。若使用 Docker，后端地址和目录均按容器视角填写。

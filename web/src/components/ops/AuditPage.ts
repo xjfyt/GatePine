@@ -19,7 +19,10 @@ export function emptyFilter(identities = false): AuditFilter {
 const actions: Record<Category, Record<string,string>> = {
   config:{ publish:'发布配置' },
   certificate:{ 'certificate.import':'导入证书' },
-  key:{ 'token.create':'签发访问密钥', 'token.rotate':'轮换访问密钥', 'token.revoke':'撤销访问密钥' },
+  key:{
+    'token.create':'签发访问密钥', 'token.rotate':'轮换访问密钥', 'token.revoke':'撤销访问密钥',
+    'token.site.grant':'签发站点查看权限', 'token.site.revoke':'撤销站点查看权限',
+  },
   user:{
     'user.save':'保存账号', 'user.remove':'删除账号', 'user.role':'变更角色', 'user.disable':'停用账号', 'user.enable':'启用账号',
     'oidc.login':'单点登录', 'oidc.provision':'自动创建成员', 'oidc.bind':'绑定身份', 'oidc.unbind':'解除绑定',
