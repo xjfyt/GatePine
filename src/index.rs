@@ -1,8 +1,10 @@
 //! Index routes and upstreams by position. Compile source address rules once per snapshot.
 use crate::acl::{Acl, TrustedProxies};
 use crate::model::{Config, Route, Service};
+use crate::pool::{Backend, Group, Pool};
 use crate::routing;
 use axum::http::{HeaderMap, StatusCode};
+use std::sync::Arc;
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -14,6 +16,7 @@ pub struct Index {
     pub policies: crate::policy::Table,
     by_listener: HashMap<String, Domains>,
     services: HashMap<String, (usize, Acl)>,
+    groups: Vec<Option<Arc<Group>>>,
     trusted_proxies: HashMap<String, Option<TrustedProxies>>,
 }
 #[derive(Default)]
@@ -49,6 +52,17 @@ impl Paths {
     }
 }
 impl Index {
+    /// Resolve the scheduler once, after the publisher has reconciled health.
+    /// Old snapshots retain their own group when a destination changes.
+    pub fn published(cfg: &Config, pool: &Pool) -> Self {
+        let mut index = Self::new(cfg);
+        index.groups = cfg
+            .services
+            .iter()
+            .map(|service| pool.existing(service))
+            .collect();
+        index
+    }
     pub fn new(cfg: &Config) -> Self {
         let mut index = Self {
             policies: crate::policy::Table::new(cfg),
@@ -109,10 +123,13 @@ impl Index {
             Some(None) => Err(StatusCode::INTERNAL_SERVER_ERROR),
         }
     }
-    pub fn upstream<'a>(&self, cfg: &'a Config, id: &str) -> Option<(&'a Service, &Acl)> {
-        self.services
-            .get(id)
-            .map(|(n, acl)| (&cfg.services[*n], acl))
+    pub fn upstream<'a>(&'a self, cfg: &'a Config, id: &str) -> Option<(Backend<'a>, &'a Acl)> {
+        let (n, acl) = self.services.get(id)?;
+        let backend = Backend {
+            service: &cfg.services[*n],
+            group: self.groups.get(*n).and_then(Option::as_ref),
+        };
+        Some((backend, acl))
     }
     pub fn service<'a>(&self, cfg: &'a Config, id: &str) -> Option<&'a Service> {
         self.services.get(id).map(|(n, _)| &cfg.services[*n])

@@ -151,11 +151,12 @@ pub async fn forward(
     client: &Client,
     pool: &Pool,
     shutdown: &CancellationToken,
-    service: &Service,
+    backend: crate::pool::Backend<'_>,
     mut req: Request,
     peer: SocketAddr,
     secure: bool,
 ) -> (Response, String) {
+    let service = backend.service;
     if req.method() == Method::CONNECT {
         return failure(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -177,7 +178,7 @@ pub async fn forward(
     };
     let deadline = Instant::now() + Duration::from_millis(budget);
     let mut target = crate::metrics::buffers::label();
-    let mut selected = pool.select(service);
+    let mut selected = backend.select(pool);
     loop {
         let Some(selection) = selected else {
             crate::web::grpc::on_rejection(&mut req).await;

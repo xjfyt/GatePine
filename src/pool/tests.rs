@@ -341,3 +341,30 @@ fn retry_history_supports_the_last_index_of_a_full_service() {
     assert_eq!(second.endpoint().port, 1);
     assert!(second.after_failure().is_none());
 }
+
+#[test]
+fn indexed_upstream_keeps_only_compatible_scheduler_generations() {
+    let pool = Pool::new();
+    let original = Config {
+        services: vec![spec()],
+        ..Default::default()
+    };
+    pool.reconcile(&original);
+    let index = crate::index::Index::published(&original, &pool);
+    let (initial, _) = index.upstream(&original, "svc").unwrap();
+    let mut edit = original.clone();
+    edit.services[0].note = "new".into();
+    pool.reconcile(&edit);
+    let edited = crate::index::Index::published(&edit, &pool);
+    let (same, _) = edited.upstream(&edit, "svc").unwrap();
+    assert_eq!(same.service.note, "new");
+    assert!(Arc::ptr_eq(initial.group.unwrap(), same.group.unwrap()));
+    let mut next = original.clone();
+    next.services[0].endpoints[0].port = 88;
+    pool.reconcile(&next);
+    let newest = crate::index::Index::published(&next, &pool);
+    let (current, _) = newest.upstream(&next, "svc").unwrap();
+    assert!(!Arc::ptr_eq(initial.group.unwrap(), current.group.unwrap()));
+    assert_eq!(initial.select(&pool).unwrap().endpoint().port, 1);
+    assert_eq!(current.select(&pool).unwrap().endpoint().port, 88);
+}

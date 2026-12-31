@@ -303,9 +303,10 @@ pub async fn forward(
     let mut unavailable = false;
     let mut unsupported = false;
     while let Some(t) = take(&mut choices, |n| rand::thread_rng().gen_range(0..n)) {
-        let Some(service) = snap.index.service(&snap.config, &t.service_id) else {
+        let Some((backend, _)) = snap.index.upstream(&snap.config, &t.service_id) else {
             return reject(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable");
         };
+        let service = backend.service;
         let Some(headers) = request::headers(t, service, stream, |name| std::env::var(name).ok())
         else {
             unavailable = true;
@@ -337,7 +338,7 @@ pub async fn forward(
         }
         attempts += 1;
         let (response, endpoint) =
-            proxy::forward(&rt.client, &rt.pool, shutdown, service, next, peer, https).await;
+            proxy::forward(&rt.client, &rt.pool, shutdown, backend, next, peer, https).await;
         let status = response.status();
         let failure = response.extensions().get::<proxy::Failure>().copied();
         if endpoint.is_empty()

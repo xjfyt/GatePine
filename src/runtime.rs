@@ -340,7 +340,7 @@ impl Runtime {
         self.policies.reconcile(&config);
         self.snapshot.store(Arc::new(Snapshot {
             ready: true,
-            index: crate::index::Index::new(&config),
+            index: crate::index::Index::published(&config, &self.pool),
             revision,
             config: config.clone(),
             tls,

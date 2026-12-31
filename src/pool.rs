@@ -73,7 +73,23 @@ impl Selection {
     }
 }
 
-struct Group {
+/// The service and its scheduling state must belong to the same snapshot.
+/// An unbound index (tests, offline simulation) can still resolve via the pool.
+pub(crate) struct Backend<'a> {
+    pub service: &'a Service,
+    pub group: Option<&'a Arc<Group>>,
+}
+
+impl Backend<'_> {
+    pub fn select(&self, pool: &Pool) -> Option<Selection> {
+        match self.group {
+            Some(group) => Pool::select_group(group.clone()),
+            None => pool.select(self.service),
+        }
+    }
+}
+
+pub(crate) struct Group {
     spec: Service,
     nodes: Mutex<Vec<State>>,
     // With one choice there is no weight cursor. While healthy, successful
@@ -234,7 +250,7 @@ impl Pool {
         self.resolver.lookup(&endpoint.host, endpoint.port).await
     }
 
-    fn existing(&self, spec: &Service) -> Option<Arc<Group>> {
+    pub(crate) fn existing(&self, spec: &Service) -> Option<Arc<Group>> {
         let pool = self.groups.read().unwrap_or_else(|e| e.into_inner());
         pool.get(&spec.id)
             .filter(|g| g.same_upstream(spec))
@@ -273,7 +289,16 @@ impl Pool {
         let group = self
             .existing(service)
             .unwrap_or_else(|| Arc::new(Group::new(service)));
-        let node = group.choose_index(Instant::now(), &[])?.try_into().ok()?;
+        Self::select_group(group)
+    }
+
+    fn select_group(group: Arc<Group>) -> Option<Selection> {
+        // No clock read is needed for a healthy single-endpoint service.
+        let node = if group.single_clean.load(Ordering::Acquire) {
+            0
+        } else {
+            group.choose_index(Instant::now(), &[])?.try_into().ok()?
+        };
         Some(Selection {
             group,
             node,

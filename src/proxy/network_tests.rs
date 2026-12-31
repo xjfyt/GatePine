@@ -103,7 +103,10 @@ async fn websocket_upgrade_bridges_both_directions_and_releases_on_disconnect() 
                     &client,
                     &proxy_pool,
                     &CancellationToken::new(),
-                    &http,
+                    crate::pool::Backend {
+                        service: &http,
+                        group: None,
+                    },
                     request.map(Body::new),
                     peer,
                     false,
@@ -636,7 +639,10 @@ async fn shutdown_interrupts_pending_headers_across_connection_scopes() {
                 &client,
                 &pool,
                 cancel,
-                &spec,
+                crate::pool::Backend {
+                    service: &spec,
+                    group: None,
+                },
                 Request::get("/slow").body(Body::empty()).unwrap(),
                 "127.0.0.1:5555".parse().unwrap(),
                 false,
