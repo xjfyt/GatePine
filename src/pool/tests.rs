@@ -1,5 +1,6 @@
 use super::*;
 
+mod affinity_bench;
 mod sticky;
 
 fn spec() -> Service {
