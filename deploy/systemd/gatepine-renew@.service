@@ -1,0 +1,38 @@
+[Unit]
+Description=GatePine certificate rotation for %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=gatepine-renew
+Group=gatepine-renew
+EnvironmentFile=/etc/gatepine-renew/%i.conf
+StateDirectory=gatepine-renew/%i
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/gatepine-renew/%i
+# One instance per certificate ID. Copy the Certbot lineage to this account
+# during provisioning or use the same config-dir when initially issuing.
+ExecStart=/usr/bin/python3 -I -u /opt/gatepine/scripts/renew.py \
+    --watch --apply --id %i --token-file /etc/gatepine-renew/%i.token \
+    --source webroot --webroot /srv/acme --domain ${DOMAIN} --sni ${DOMAIN} \
+    --config-dir /var/lib/gatepine-renew/%i/config \
+    --work-dir /var/lib/gatepine-renew/%i/work \
+    --logs-dir /var/lib/gatepine-renew/%i/logs \
+    --email ${ACME_EMAIL} --agree-tos --admin ${ADMIN_URL} \
+    --connect ${TLS_HOST} --port ${TLS_PORT} \
+    --interval-hours ${INTERVAL_HOURS} --renew-before-days ${RENEW_BEFORE_DAYS}
+Restart=on-failure
+RestartSec=1h
+KillMode=mixed
+TimeoutStopSec=15min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/acme/.well-known/acme-challenge
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

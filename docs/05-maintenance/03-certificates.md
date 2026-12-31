@@ -3,14 +3,15 @@
 > **对应代码**
 > - `scripts/renew.py` — 离线检查、外部 Certbot 编排和带版本条件的发布
 > - `src/tls.rs` — 证书导入、状态、域名与握手选择
-> - `tests/test_renew.py` — 模拟管理接口与本地 TLS 回归
+> - `tests/test_renew.py` — 定时检查、模拟管理接口与本地 TLS 回归
+> - `deploy/systemd/gatepine-renew@.service` — Linux 单域名 HTTP-01 进程模板
 >
 > **维护提示** — 证书目录、管理权限、版本或 Certbot 参数变化时核对
-> **最后验证** — 2026-12-31（本机网关验证挑战路径、真实 TLS 绑定与回滚。未向公网申请证书）
+> **最后验证** — 2026-12-31（本机网关验证挑战路径、真实 TLS 绑定、跨周期轮换与回滚。未向公网申请证书或注册系统服务）
 
 ## 一、确定使用方式
 
-使用 Python 3.9 及以上版本在运维机运行脚本。默认只检查本地文件，既不联网，也不调用 Certbot。仅明确添加 `--apply` 才允许联网及发布。脚本每次运行后退出，周期执行由宿主机调度。
+使用 Python 3.9 及以上版本在运维机运行脚本。默认只检查本地文件，既不联网，也不调用 Certbot。仅明确添加 `--apply` 才允许联网及发布。缺省运行一次。可用 `--watch` 在同一进程内定时检查，或通过宿主机的调度程序执行单次任务。
 
 | 来源 | 适用场景 | 运行前准备 |
 |---|---|---|
@@ -81,19 +82,56 @@ python3 scripts/renew.py --source webroot --webroot /srv/acme \
 
 初次绑定新证书时加 `--listener web-tls` 指定现有 HTTPS 监听器。若尚未有该监听器，先确认已授权开放容器内的 8443 端口与对应宿主映射，再加 `--create-bind 0.0.0.0 --create-port 8443 --allow-warnings` 显式允许创建。该选项只创建 HTTPS 监听器并绑定证书，业务路由仍需在控制台配置。常规续签去掉创建参数和 `--allow-warnings`。
 
-## 四、DNS-01 与定时执行
+## 四、DNS-01 签发
 
 脚本支持参数格式为 `--dns-<厂商>` 和 `--dns-<厂商>-credentials` 的插件，例如 [Certbot Cloudflare 插件稳定版](https://certbot-dns-cloudflare.readthedocs.io/en/stable/)。将上一节的 `--source webroot --webroot /srv/acme` 换成 `--source dns --dns-plugin dns-cloudflare --dns-credentials /run/secrets/dns.ini`。凭据文件应为仅属主可读，证书需要多个域名时逐一传入 `--domain`，通配符使用引号。保留完整的域名集合，避免 Certbot 修改证书覆盖范围。其他插件的专用选项请通过外部签发程序处理，再选择 PEM 模式。
 
-经人工验证后，可将已核准的命令写入运维机专用脚本，由系统定时器每天执行。避免与另一套签发调度并发操作同一证书。若已使用 Certbot 自带定时器，推荐只调度 GatePine 的 PEM 同步，不再安排第二次签发。
+## 五、自动续期
+
+先完成首次签发、绑定及入口验收，再为每个证书 ID 启动一个独立的续期进程。请在 GatePine 以外的受信任运维账户下执行。以下是已有 HTTP-01 证书的持续模式，命令会立即进行首次检查。仅对自己管理的域名且已接受 CA 服务条款时使用。
+
+```bash
+python3 -u scripts/renew.py --watch --apply --id portal \
+  --source webroot --webroot /srv/acme --domain portal.example.com \
+  --sni portal.example.com --email admin@example.com --agree-tos \
+  --token-file /etc/gatepine-renew/portal.token \
+  --connect 127.0.0.1 --port 8443 \
+  --interval-hours 12 --renew-before-days 30
+```
+
+- 每轮从管理 API 读取已绑定证书的实际到期时间。默认剩余时间不超过 30 天才进入轮换窗口，允许 1 至 90 天。窗口外无需调用 Certbot 或读取候选私钥。Certbot 仍按自己的更新策略决定是否签发，脚本不会强制签发。
+- 自动模式不创建或重新绑定监听器，也不能绕过预览警告。指定 `--listener` 可约束到某一个已绑定入口。证书丢失、域名不匹配、有效期无法确认、候选证书未延长有效期，都会中止本轮。Certbot 的所有 `--domain` 须与已绑定证书的域名集合一致，候选证书必须覆盖全部原有名称。
+- 完成后等待 12 小时再检查，可设为 1 至 24 个整小时。每轮串行运行，失败后输出错误并按相同间隔重试，不会连续触发签发。收到 SIGINT 或 SIGTERM 后停止等待，已开始的发布和必要回滚完成后退出。
+- 持续模式必须指定 `--token-file`。该文件应限制为 0400 或 0600，使用普通文件，避免软链接。每轮重新打开，可原子替换已轮换的访问密钥。请按访问密钥的独立有效期安排更换，监控日志里的 401、403 和到期预警。
+- 使用现有 Certbot 定时器或私有 CA 时，改用 `--source pem --pem-dir /srv/certs/portal`，去掉 Certbot 专用选项。此模式只会同步已有 PEM 文件。避免同时运行多个签发任务。使用外部调度器时去掉 `--watch`，保留 `--apply --renew-before-days 30`。若希望签发后立即同步，单次 PEM 同步可同时去掉到期门槛。
+
+持续模式将每轮结果输出到日志，收到停止信号后正常退出。单次运行使用以下退出码。
 
 | 退出码 | 运维处理 |
 |---|---|
 | 0 | 检查通过或签发参数可用。只有带 `--apply` 的运行会尝试部署 |
 | 1 | 操作失败，检查管理 API、证书、入口、Certbot 日志与发布状态 |
-| 2 | 候选叶证书剩余整日数少于 `--warn-days`，默认 14 天，或启动参数错误。以错误信息区分 |
+| 2 | 所检查证书链的最早到期时间剩余整日数少于 `--warn-days`，默认 14 天，或启动参数错误。以错误信息区分 |
 
-## 五、版本保护与异常恢复
+## 六、Linux 服务部署示例
+
+[systemd 模板](../../deploy/systemd/gatepine-renew@.service)适用于单域名 HTTP-01。实例名对应证书 ID。下例使用 `portal`，将管理入口和 TLS 实例部署在同一台宿主机。单元参考 [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html) 与 [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)。仓库不会安装、启用或注册服务。
+
+1. 准备无登录权限的 `gatepine-renew` 用户和同名组。确保该账户可执行 Python 3.9 以上版本、Certbot，并能在已有的 `/srv/acme/.well-known/acme-challenge` 写入验证文件。仅给网关读权限。先确认第三节的 HTTP-01 路径能从外部读取。
+2. 将脚本以管理员所有、服务账户只读方式部署到 `/opt/gatepine/scripts/renew.py`。将[环境示例](../../deploy/systemd/portal.conf.example)保存为 `/etc/gatepine-renew/portal.conf`，替换实际域名、邮箱和端口。使用凭据管理工具创建 `/etc/gatepine-renew/portal.token`，属主为服务账户，权限 0600。环境文件中禁止写入访问密钥。
+3. 该服务使用独立的 `/var/lib/gatepine-renew/portal` 状态目录。首次签发时也要使用该账户，并传入相同的 `--config-dir /var/lib/gatepine-renew/portal/config --work-dir /var/lib/gatepine-renew/portal/work --logs-dir /var/lib/gatepine-renew/portal/logs`。若已有其他账户维护同域名的签发记录，优先采用第五节的 PEM 同步方式。
+4. 模板包含 `--agree-tos`。确认有权接受 CA 条款且已接受，并核验路径和端口后，再由部署人员将模板复制到 `/etc/systemd/system/` 并执行以下命令。
+
+```bash
+systemd-analyze verify /etc/systemd/system/gatepine-renew@.service
+systemctl daemon-reload
+systemctl enable --now gatepine-renew@portal.service
+journalctl -u gatepine-renew@portal.service -n 50
+```
+
+查看日志里的首次检查结果。若要停用，执行 `systemctl disable --now gatepine-renew@portal.service`。停用保留既有证书与配置。其他平台可直接使用第五节的前台进程。
+
+## 七、版本保护与异常恢复
 
 脚本取当前配置和版本，已在线提供相同叶证书时跳过发布。其他情况导入到新的不可变文件，替换配置中的同 ID 引用，再按读取到的版本预览和发布。预览失败不变更线上配置，但可能留下未引用的证书文件。不要直接覆盖历史证书或批量删除旧文件。
 

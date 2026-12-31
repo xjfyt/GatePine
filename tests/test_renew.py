@@ -1,18 +1,22 @@
 """Local TLS and mocked API contract checks. Never executes Certbot."""
 import contextlib
 import copy
+from datetime import datetime, timezone
 import io
 import os
 from pathlib import Path
+import shlex
 import shutil
+from string import Template
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts import renew
 
@@ -175,6 +179,140 @@ class Rotation(unittest.TestCase):
             self.assertNotIn("GATEPINE_TOKEN", proc.call_args.kwargs["env"])
 
 
+class ScheduledRenewal(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.token = Path(folder.name) / "key"
+        self.token.write_text("test-first")
+        self.token.chmod(0o600)
+        self.args = cli("--source", "webroot", "--webroot", folder.name,
+                        "--email", "admin@example.com", "--agree-tos", "--domain", "demo.example",
+                        "--watch", "--apply", "--token-file", str(self.token))
+        self.info = {"id": "demo", "names": ["demo.example"]}
+        self.state = API().original
+        self.calls = []
+
+    def expire(self, seconds):
+        self.info["expiresAt"] = datetime.fromtimestamp(1700000000 + seconds, timezone.utc).isoformat()
+
+    def api(self, path, data=None):
+        self.calls.append(path)
+        return {"/me": {"role": "admin"}, "/config": self.state, "/certificates": [self.info]}[path]
+
+    def test_invalid_settings_do_not_call_management(self):
+        for opts in (["--watch"], ["--watch", "--apply"], ["--interval-hours", "0"],
+                     ["--interval-hours", "25"], ["--renew-before-days", "0"],
+                     ["--renew-before-days", "91"], ["--renew-before-days", "30", "--allow-warnings"]):
+            with self.subTest(opts=opts), self.assertRaises(renew.Problem):
+                renew.settings(cli("--pem-dir", "example", *opts))
+
+    def test_next_tick_reloads_key_and_checks_exact_expiry(self):
+        self.expire(30 * 86400 + 1)
+
+        def timeout(seconds):
+            self.assertEqual(seconds, 12 * 3600)
+            if stop.wait.call_count == 1:
+                self.assertEqual(self.calls, ["/me", "/config", "/certificates"])
+                issue.assert_not_called()
+                self.token.write_text("test-second")
+                self.expire(30 * 86400)
+                return False
+            return True
+
+        stop = Mock()
+        stop.is_set.return_value = False
+        stop.wait.side_effect = timeout
+        with patch.object(renew, "Management", return_value=self.api) as auth, \
+                patch.object(renew, "issue") as issue, \
+                patch.object(renew, "inspect", return_value=("", "", b"", 1800000000)), \
+                patch.object(renew.time, "time", return_value=1700000000), \
+                patch.object(renew, "deploy") as deploy:
+            self.assertEqual(renew.watch(self.args, stop), 0)
+            self.assertEqual(stop.wait.call_count, 2)
+            self.assertEqual([c.args[1] for c in auth.call_args_list], ["test-first", "test-second"])
+            issue.assert_called_once()
+            deploy.assert_called_once()
+
+    def test_failed_cycle_waits_and_redacts_errors(self):
+        self.args.interval_hours = 1
+        stop = Mock()
+        stop.is_set.return_value = False
+        stop.wait.side_effect = [False, True]
+        with patch.object(renew, "run", side_effect=[OSError("test-first"), 0]), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            renew.watch(self.args, stop)
+            self.assertEqual([c.args[0] for c in stop.wait.call_args_list], [3600, 3600])
+            self.assertNotIn("test-first", err.getvalue())
+
+    def test_missing_metadata_or_domain_mismatch_refuses_issuance(self):
+        with patch.object(renew, "Management", return_value=self.api), patch.object(renew, "issue") as issue:
+            with self.assertRaisesRegex(renew.Problem, "有效期"):
+                renew.run(self.args)
+            self.expire(3600)
+            self.info["names"].append("second.example")
+            with self.assertRaisesRegex(renew.Problem, "域名集合"):
+                renew.run(self.args)
+            self.info["names"] = ["other.example"]
+            with self.assertRaisesRegex(renew.Problem, "SNI"):
+                renew.run(self.args)
+            issue.assert_not_called()
+
+    def test_removed_binding_stays_removed(self):
+        self.state["config"]["listeners"][0]["certificateIds"] = []
+        self.args.listener = "edge"
+        with patch.object(renew, "Management", return_value=self.api), patch.object(renew, "issue") as issue:
+            with self.assertRaisesRegex(renew.Problem, "已绑定"):
+                renew.run(self.args)
+            issue.assert_not_called()
+
+    def test_systemd_template_maps_to_watch_options(self):
+        folder = Path(renew.__file__).resolve().parents[1] / "deploy/systemd"
+        settings = dict(line.split("=", 1) for line in (folder / "portal.conf.example").read_text().splitlines()
+                        if line and not line.startswith("#"))
+        unit = (folder / "gatepine-renew@.service").read_text()
+        command = unit.replace(chr(92) + "\n", " ").split("ExecStart=", 1)[1].splitlines()[0]
+        parts = shlex.split(Template(command.replace("%i", "portal")).substitute(settings))
+        args = renew.parser().parse_args(parts[4:])
+        self.assertTrue(args.apply and args.watch)
+        self.assertEqual(renew.settings(args), Path("/var/lib/gatepine-renew/portal/config/live/portal"))
+        self.assertEqual(args.domain, [args.sni])
+        self.assertEqual(args.token_file, Path("/etc/gatepine-renew/portal.token"))
+        self.assertIn("--work-dir", renew.certbot_command(args))
+
+    @unittest.skipUnless(os.name == "posix", "requires SIGTERM")
+    def test_watch_cli_exits_during_interval_without_waiting_for_timeout(self):
+        self.token.unlink()
+        cmd = [sys.executable, "-B", "-u", renew.__file__, "--watch", "--apply", "--id", "demo",
+               "--sni", "demo.example", "--pem-dir", str(self.token.parent), "--token-file", str(self.token)]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            watchdog = threading.Timer(10, proc.kill)
+            watchdog.start()
+            try:
+                self.assertIn("demo", proc.stdout.readline())
+                self.assertIn("重试", proc.stdout.readline())
+                proc.terminate()
+                self.assertEqual(proc.wait(timeout=3), 0)
+            finally:
+                watchdog.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX access modes")
+    def test_readable_key_rejected(self):
+        self.token.chmod(0o644)
+        with patch.object(renew, "Management") as auth:
+            with self.assertRaisesRegex(renew.Problem, "属主"):
+                renew.run(self.args)
+            auth.assert_not_called()
+
+    def test_no_shortening_existing_validity(self):
+        with patch.object(renew, "probe", return_value=b"old"):
+            with self.assertRaisesRegex(renew.Problem, "有效期"):
+                renew.deploy(self.args, self.api, self.state, ("", "", b"other", 10), 11)
+            self.assertEqual(self.calls, [])
+
+
 @unittest.skipUnless(shutil.which("openssl"), "requires local openssl fixture generator")
 class OfflineTLS(unittest.TestCase):
     @classmethod
@@ -253,6 +391,39 @@ extendedKeyUsage=serverAuth
             self.assertEqual(admin.call("/config")["revision"], 4)
             args.port = ports["secure"]
             self.assertEqual(renew.probe(args), renew.inspect(self.dir, "demo.example", self.ca)[2])
+
+    @unittest.skipUnless(os.environ.get("GATEPINE_TEST_BINARY"), "set GATEPINE_TEST_BINARY")
+    def test_live_watch_rotates_once_and_skips_next_cycle(self):
+        from scripts import smoke
+
+        ports = smoke.fixture_ports()
+        with tempfile.TemporaryDirectory() as td, smoke.gateway(
+                os.environ["GATEPINE_TEST_BINARY"], td, ports["admin"], False) as guest:
+            admin = guest.session("timeradmin", smoke.random_password(), "admin", bootstrap=True)
+            grant = {"name": "timer", "role": "admin", "ttlDays": 1,
+                     "scopes": ["config:read", "config:write", "certificates:write"]}
+            token = Path(td) / "renew.token"
+            token.write_text(admin.call("/tokens", grant)["token"])
+            token.chmod(0o600)
+            common = ["--admin", "http://127.0.0.1:" + str(ports["admin"]), "--apply",
+                      "--token-file", str(token), "--listener", "edge", "--warn-days", "0",
+                      "--port", str(ports["secure"])]
+            self.assertEqual(renew.run(cli(*common, "--pem-dir", str(self.dir), "--ca-file", str(self.ca),
+                                           "--create-bind", smoke.LOCAL, "--allow-warnings",
+                                           "--create-port", str(ports["secure"]))), 0)
+            pem = Path(td) / "fullchain.pem"
+            subprocess.run(["openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048",
+                            "-config", str(self.dir / "fixture.conf"), "-days", "60", "-out", str(pem),
+                            "-keyout", str(Path(td) / "privkey.pem")], check=True, capture_output=True)
+            args = cli(*common, "--watch", "--pem-dir", td, "--ca-file", str(pem))
+            stop = Mock()
+            stop.is_set.return_value = False
+            stop.wait.side_effect = [False, True]
+            with patch.object(renew, "inspect", wraps=renew.inspect) as inspection:
+                renew.watch(args, stop)
+                inspection.assert_called_once()
+            self.assertEqual(admin.call("/config")["revision"], 2)
+            self.assertEqual(renew.probe(args), renew.inspect(Path(td), "demo.example", pem)[2])
 
     def test_real_loopback_probe_matches_candidate(self):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

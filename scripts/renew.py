@@ -2,16 +2,20 @@
 """Offline PEM check and opt-in Certbot → GatePine certificate deployment."""
 import argparse
 import copy
+from datetime import datetime, timezone
 import http.client
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
+import stat
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -76,6 +80,9 @@ def certbot_command(args):
     argv = ["certbot", "certonly", "--non-interactive", "--keep-until-expiring",
             "--cert-name", args.id, "--config-dir", str(args.config_dir),
             "--agree-tos", "--email", args.email]
+    for flag, path in [("--work-dir", args.work_dir), ("--logs-dir", args.logs_dir)]:
+        if path:
+            argv.extend([flag, str(path)])
     for name in args.domain:
         if not re.fullmatch(r"(?:\*\.)?[a-zA-Z0-9][a-zA-Z0-9.-]*", name):
             raise Problem("域名格式无效，国际域名请用 ASCII 表示")
@@ -98,6 +105,21 @@ def private_file(path):
     return path
 
 
+def access_key(path):
+    # Re-open on every tick so an atomic token-file replacement takes effect
+    # without restarting. Check permissions on the opened file itself.
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        meta = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(meta.st_mode) or not 0 < meta.st_size <= 4096
+                or (os.name == "posix" and meta.st_mode & 0o077)):
+            raise Problem("访问密钥应保存在仅属主可读的普通文件中")
+        raw = stream.read(4097)
+        if len(raw) != meta.st_size:
+            raise Problem("访问密钥文件在读取期间被改动")
+        return raw.decode("ascii").strip()
+
+
 def issue(args):
     if args.dns_credentials:
         private_file(args.dns_credentials)
@@ -109,7 +131,7 @@ def issue(args):
         raise Problem("Certbot 未完成，检查其本地日志。未提交 GatePine 配置") from None
 
 
-def inspect(directory, sni, ca):
+def inspect(directory, sni, ca, required_names=()):
     """Validate chain, SAN and key pair offline using a pair of memory BIOs."""
     cert_path, key_path = directory / "fullchain.pem", directory / "privkey.pem"
     for path, limit in ((cert_path, 1024 * 1024), (key_path, 64 * 1024)):
@@ -139,7 +161,16 @@ def inspect(directory, sni, ca):
     leaf = pem.split("-----END CERTIFICATE-----", 1)[0] + "-----END CERTIFICATE-----"
     if der != ssl.PEM_cert_to_DER_cert(leaf):
         raise Problem("读取期间证书文件发生变化，请重试")
-    expiry = ssl.cert_time_to_seconds(client.getpeercert()["notAfter"])
+    peer = client.getpeercert()
+    names = {v.lower() for kind, v in peer.get("subjectAltName", ()) if kind in ("DNS", "IP Address")}
+    if not set(required_names).issubset(names):
+        raise Problem("候选证书未覆盖全部在用域名，停止自动轮换")
+    # The gateway reports the earliest expiry across the supplied chain.
+    # Decode intermediates separately without adding trust to the verifier.
+    parsed = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    parsed.load_verify_locations(cadata=pem)
+    expiry = min(ssl.cert_time_to_seconds(cert["notAfter"])
+                 for cert in [peer, *parsed.get_ca_certs()])
     return pem, key, der, expiry
 
 
@@ -184,7 +215,7 @@ def binding(args, config):
     return bound
 
 
-def deploy(args, api, state, material):
+def deploy(args, api, state, material, previous_expiry=None):
     pem, key, der, expiry = material
     base = state["revision"]
     config = copy.deepcopy(state["config"])
@@ -193,7 +224,10 @@ def deploy(args, api, state, material):
     if bound and current and current_cert(args) == der:
         print("入口已经在使用该证书，跳过发布")
         return
-    if current:
+    if previous_expiry is not None:
+        if expiry <= previous_expiry:
+            raise Problem("候选证书未延长有效期，保留当前版本")
+    elif current:
         infos = api("/certificates")
         old = next((c for c in infos if c["id"] == args.id), None)
         days = int((expiry - time.time()) // 86400)
@@ -233,7 +267,7 @@ def deploy(args, api, state, material):
 
 
 def parser():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--id", required=True, help="GatePine 证书 ID 与 Certbot 证书名称")
     p.add_argument("--sni", required=True, help="实际握手域名，不填通配符")
     p.add_argument("--listener", help="首次绑定使用已存在的 HTTPS 监听器 ID")
@@ -242,6 +276,8 @@ def parser():
     p.add_argument("--source", choices=("pem", "webroot", "dns"), default="pem")
     p.add_argument("--pem-dir", type=Path)
     p.add_argument("--config-dir", type=Path, default=Path("/etc/letsencrypt"))
+    p.add_argument("--work-dir", type=Path, help="Certbot 工作目录")
+    p.add_argument("--logs-dir", type=Path, help="Certbot 日志目录")
     p.add_argument("--domain", action="append", help="所有签发域名，重复传入")
     p.add_argument("--email")
     p.add_argument("--agree-tos", action="store_true")
@@ -254,13 +290,28 @@ def parser():
     p.add_argument("--admin", default="http://127.0.0.1:9080")
     p.add_argument("--admin-ca", type=Path)
     p.add_argument("--token-file", type=Path)
+    p.add_argument("--watch", action="store_true", help="持续轮换已绑定证书，须同时给出 --apply 和 --token-file")
+    p.add_argument("--interval-hours", type=int, default=12, help="持续检查间隔 1 至 24 小时，默认 12")
+    p.add_argument("--renew-before-days", type=int, help="仅在剩余指定天数以内轮换已绑定证书，1 至 90 天，持续模式默认 30")
     p.add_argument("--warn-days", type=int, default=14)
     p.add_argument("--allow-warnings", action="store_true")
     p.add_argument("--apply", action="store_true", help="允许联网、执行 Certbot 并发布")
     return p
 
 
-def run(args):
+def settings(args):
+    if args.watch:
+        if not args.apply or not args.token_file:
+            raise Problem("持续模式必须指定 --apply 和 --token-file")
+        if args.renew_before_days is None:
+            args.renew_before_days = 30
+    if not 1 <= args.interval_hours <= 24:
+        raise Problem("检查间隔必须在 1 到 24 小时之间")
+    if args.renew_before_days is not None:
+        if not 1 <= args.renew_before_days <= 90:
+            raise Problem("到期门槛必须在 1 到 90 天之间")
+        if args.create_bind is not None or args.create_port is not None or args.allow_warnings:
+            raise Problem("到期自动检查仅支持已绑定证书，禁止创建监听器或忽略警告")
     if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", args.id)
             or not 0 < args.port <= 65535 or not 0 <= args.warn_days <= 365
             or not args.sni or "*" in args.sni
@@ -275,40 +326,105 @@ def run(args):
             raise Problem("Certbot 模式从配置目录读取证书，请勿传入 --pem-dir")
         certbot_command(args)
         directory = args.config_dir / "live" / args.id
-        if not args.apply and not directory.exists():
-            print("离线检查完成，尚无本地证书。未调用 Certbot 或管理 API")
-            return 0
-    if args.apply:
-        token = (private_file(args.token_file).read_text().strip()
-                 if args.token_file else os.environ.get("GATEPINE_TOKEN"))
-        api = Management(args.admin, token, args.admin_ca)
-        if api("/me").get("role") != "admin":
-            raise Problem("证书轮换需要管理员权限")
-        state = api("/config")
-        binding(args, copy.deepcopy(state["config"]))
-        if args.source != "pem":
-            issue(args)
-    material = inspect(directory, args.sni, args.ca_file)
-    days = int((material[3] - time.time()) // 86400)
-    print(f"候选证书链和域名验证通过，剩余 {days} 个整日")
-    if args.apply:
-        deploy(args, api, state, material)
-    else:
-        print("离线检查完成，未执行签发、联网或发布")
-    if days < args.warn_days:
+    return directory
+
+
+def renewal_window(args, api, state, bound):
+    if not bound or not any(c["id"] == args.id for c in state["config"]["certificates"]):
+        raise Problem("自动轮换要求已绑定的同 ID 证书，请先完成首次部署")
+    cert = next((c for c in api("/certificates") if c["id"] == args.id), None)
+    if not cert or not cert.get("expiresAt") or not cert.get("names"):
+        raise Problem("无法确认当前证书和有效期，不自动签发")
+    names = {name.lower() for name in cert["names"]}
+    host = args.sni.rstrip(".").lower()
+    if host not in names and ("." not in host or "*." + host.split(".", 1)[1] not in names):
+        raise Problem("证书绑定与指定的 SNI 不一致")
+    if args.source != "pem" and names != {name.lower() for name in args.domain}:
+        raise Problem("签发域名与证书域名集合不一致，请先人工核对")
+    expiry = datetime.fromisoformat(cert["expiresAt"].replace("Z", "+00:00"))
+    if expiry.tzinfo is None:
+        raise Problem("证书时间缺少时区")
+    return expiry.timestamp(), names
+
+
+def warning(days, threshold):
+    if days < threshold:
         print("证书进入到期预警窗口", file=sys.stderr)
         return 2
     return 0
 
 
-def main():
+def run(args):
+    directory = settings(args)
+    if not args.apply and args.source != "pem" and not directory.exists():
+        print("离线检查完成，尚无本地证书。未调用 Certbot 或管理 API")
+        return 0
+    previous_expiry, names = None, ()
+    if args.apply:
+        token = (access_key(args.token_file)
+                 if args.token_file else os.environ.get("GATEPINE_TOKEN"))
+        api = Management(args.admin, token, args.admin_ca)
+        if api("/me").get("role") != "admin":
+            raise Problem("证书轮换需要管理员权限")
+        state = api("/config")
+        bound = binding(args, copy.deepcopy(state["config"]))
+        if args.renew_before_days is not None:
+            previous_expiry, names = renewal_window(args, api, state, bound)
+            left = previous_expiry - time.time()
+            if left > args.renew_before_days * 86400:
+                days = int(left // 86400)
+                print(f"在用证书剩余 {days} 个整日，未到续期窗口")
+                return warning(days, args.warn_days)
+        if args.source != "pem":
+            issue(args)
+    material = inspect(directory, args.sni, args.ca_file, names)
+    days = int((material[3] - time.time()) // 86400)
+    print(f"候选证书链和域名验证通过，剩余 {days} 个整日")
+    if args.apply:
+        deploy(args, api, state, material, previous_expiry)
+    else:
+        print("离线检查完成，未执行签发、联网或发布")
+    return warning(days, args.warn_days)
+
+
+def cycle(args):
     try:
-        return run(parser().parse_args())
+        return run(args)
     except Problem as exc:
         print(str(exc), file=sys.stderr)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, AttributeError):
         print("检查证书、文件权限、CA、域名和管理 API 的返回格式", file=sys.stderr)
     return 1
+
+
+def watch(args, stop):
+    # One cycle at a time. Wait the full interval even after failure. A stop
+    # request interrupts idle waits but never cancels a publish or rollback.
+    settings(args)
+    while not stop.is_set():
+        timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        print(f"{timestamp} 检查证书 {args.id}", flush=True)
+        code = cycle(args)
+        status = {0: "完成", 1: "失败", 2: "到期预警"}[code]
+        print(f"检查{status}，{args.interval_hours} 小时后重试" if code
+              else f"检查完成，{args.interval_hours} 小时后再次检查", flush=True)
+        if stop.wait(args.interval_hours * 3600):
+            break
+    return 0
+
+
+def main():
+    args = parser().parse_args()
+    if not args.watch:
+        return cycle(args)
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    try:
+        return watch(args, stop)
+    except (Problem, ValueError) as exc:
+        print(str(exc) if isinstance(exc, Problem) else "参数无效", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -1,0 +1,9 @@
+# Example for gatepine-renew@portal.service. Replace both example.com values.
+# Enable only after accepting the ACME CA agreement. Never put tokens here.
+DOMAIN=portal.example.com
+ACME_EMAIL=admin@example.com
+ADMIN_URL=http://127.0.0.1:9080
+TLS_HOST=127.0.0.1
+TLS_PORT=8443
+INTERVAL_HOURS=12
+RENEW_BEFORE_DAYS=30
