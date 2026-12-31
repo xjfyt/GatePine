@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
-import { ArrowDownUp, ChevronDown, Gauge, GitFork, Plus, Route, Server, ShieldCheck, Trash2 } from 'lucide-vue-next'
-import type { Config, Service } from '../../types'
+import { computed, nextTick, ref, shallowRef } from 'vue'
+import { Activity, ArrowDownUp, ChevronDown, Gauge, GitFork, Plus, RefreshCw, Route, Server, ShieldCheck, Trash2 } from 'lucide-vue-next'
+import type { Config, Context, GatewayMetrics, Service } from '../../types'
 import { serviceIssue } from '../ai/targets'
 import { address, checkService, httpService, parseIpList } from './resources'
+import { allocation, publishedHealth, serviceDraft, type Sample } from './ServiceLifecycle'
 
-const props = defineProps<{ config: Config, initial?: Service }>()
+const props = defineProps<{ config: Config, initial?: Service, published?: Config, ctx?: Context }>()
 const emit = defineEmits<{ save:[value:Service], cancel:[] }>()
 const value = ref<Service>(props.initial ? JSON.parse(JSON.stringify(props.initial)) : {
   id:'', note:'', llm:false, protocol:'http', endpoints:[{host:'',port:80,weight:1,backup:false}],
@@ -15,6 +16,9 @@ const allowInput = ref(value.value.allowIps?.join('\n') ?? '')
 const denyInput = ref(value.value.denyIps?.join('\n') ?? '')
 value.value.maxInFlight ??= 0
 value.value.responseIdleMs ??= 0
+value.value.attemptTimeoutMs ??= 0
+const webPath = ref(httpService(value.value) ? value.value.healthPath : '')
+const tcpPath = ref(value.value.protocol === 'tcp' ? value.value.healthPath : '')
 const allow = computed(() => parseIpList(allowInput.value))
 const deny = computed(() => parseIpList(denyInput.value))
 const acl = ref<HTMLDetailsElement>()
@@ -35,19 +39,10 @@ const protocolHelp: Record<string,string> = {
 const http = computed(() => httpService(value.value))
 const noteSize = computed(() => [...(value.value.note ?? '')].length)
 const singleNode = computed(() => deployments.value.some(t => t.keyEnv))
-const draft = computed(() => {
-  const v = value.value
-  const result = {
-    ...v, note:v.note ?? '', allowIps:allow.value, denyIps:deny.value,
-    llm:http.value && !!v.llm, preserveHost:http.value && v.preserveHost,
-    serverName:v.protocol === 'https' ? v.serverName : '',
-    retries:v.protocol === 'udp' ? 0 : v.retries,
-    healthPath:v.protocol === 'udp' ? '' : v.healthPath,
-  }
-  if (!http.value || !result.maxInFlight) delete result.maxInFlight
-  if (!http.value || !result.responseIdleMs) delete result.responseIdleMs
-  return result
-})
+const draft = computed(() => serviceDraft({
+  ...value.value, note:value.value.note ?? '', allowIps:allow.value, denyIps:deny.value,
+}, webPath.value, tcpPath.value))
+const budget = computed(() => value.value.timeoutMs || 30000)
 const error = computed(() => {
   if (!submitted.value) return ''
   const issue = checkService(draft.value, props.config, props.initial?.id)
@@ -59,16 +54,43 @@ const error = computed(() => {
   return ''
 })
 
-// Standbys form a separate rotation, eligible only when no primary is available.
-const groups = computed(() => [false,true].map(backup => {
-  const entries = value.value.endpoints.flatMap((node, index) => {
-    if (!!node.backup !== backup) return []
-    const label = node.host ? address(node.host, node.port) : '主机 ' + (index + 1)
-    return [{ index, label, weight:Math.max(1, node.weight) }]
-  })
-  const sum = entries.reduce((n, entry) => n + entry.weight, 0)
-  return { backup, entries:entries.map(node => ({...node, share:100*node.weight/sum})) }
-}).filter(g => g.entries.length))
+const groups = computed(() => allocation(value.value.endpoints))
+const draining = computed(() => value.value.endpoints.filter(n => n.drain).length)
+function nodeName(index:number) {
+  const node = value.value.endpoints[index]
+  return node.host ? address(node.host, node.port) : '主机 ' + (index + 1)
+}
+const live = computed(() => props.published?.services.find(s => s.id === props.initial?.id))
+const loading = ref(false)
+const sample = shallowRef<Sample>()
+const message = ref('')
+const health = computed(() => publishedHealth(sample.value, props.ctx?.revision, live.value, value.value, address))
+async function readNodes() {
+  const { ctx } = props
+  const service = live.value
+  if (!ctx || !service || loading.value) return
+  const revision = ctx.revision
+  loading.value = true
+  sample.value = undefined
+  message.value = ''
+  try {
+    const data = await ctx.api<GatewayMetrics>('/metrics')
+    if (data.ready !== true) {
+      message.value = '网关尚未就绪，暂时无法核对节点。'
+    } else if (data.revision !== revision || ctx.revision !== revision) {
+      message.value = '线上版本与草案基线不一致。请保留草案并核对发布记录。'
+    } else {
+      sample.value = {
+        revision, at:new Date().toLocaleTimeString('zh-CN', { hour12:false }),
+        health:data.health.filter(row => row.service === service.id),
+      }
+    }
+  } catch {
+    message.value = '暂时无法获取节点状态，请稍后重试。'
+  } finally {
+    loading.value = false
+  }
+}
 function percent(share: number) {
   if (share < 0.1) return '< 0.1%'
   if (share < 100 && share > 99.9) return '> 99.9%'
@@ -79,12 +101,11 @@ async function add() {
   const port = endpoints.at(-1)?.port || (protocol === 'https' ? 443 : 80)
   endpoints.push({host:'',port,weight:1,backup:false})
   await nextTick()
-  nodes.value?.querySelector<HTMLInputElement>('.net-node:last-child input')?.focus()
+  nodes.value?.querySelectorAll<HTMLInputElement>('.net-node > label:first-child input')[endpoints.length - 1]?.focus()
 }
 function changeProtocol() {
   const v = value.value
   const first = v.endpoints[0]
-  if (v.protocol === 'udp' || v.protocol === 'tcp' || v.healthPath === 'tcp') v.healthPath = ''
   if (!props.initial && first && !first.host && v.endpoints.length === 1 && [80,443].includes(first.port)) {
     first.port = v.protocol === 'https' ? 443 : 80
   }
@@ -117,9 +138,21 @@ function save() {
       <section ref="nodes" class="net-nodes">
         <div class="net-node-heading">
           <h3 class="net-subtitle"><Server :size="16"/>上游节点 <span>{{ value.endpoints.length }}</span></h3>
+          <button v-if="ctx && live" type="button" class="read-nodes" :disabled="loading" @click="readNodes">
+            <RefreshCw v-if="sample" :size="14" aria-hidden="true"/><Activity v-else :size="14" aria-hidden="true"/>
+            {{ loading ? '读取中…' : sample ? '刷新线上状态' : '查看线上状态' }}
+          </button>
           <button type="button" class="btn small" :disabled="value.endpoints.length >= 256 || singleNode" @click="add">
             <Plus :size="14"/> 添加节点
           </button>
+        </div>
+        <div v-if="message || sample" role="status" class="sample-meta">
+          <span v-if="message">{{ message }}</span>
+          <template v-else-if="sample && sample.revision === ctx?.revision">
+            <b>线上 v{{ sample.revision }} · {{ sample.at }}</b>
+            {{ health.some(Boolean) ? '仅显示与线上匹配的节点，需手动刷新。' : '没有可核对的线上节点。' }}
+          </template>
+          <span v-else>版本已变化，请重新查询。</span>
         </div>
         <div v-for="(node,i) in value.endpoints" :key="i" class="net-node">
           <label>主机 {{ i+1 }}
@@ -132,30 +165,62 @@ function save() {
             <input v-model.number="node.weight" type="number" min="0" max="1000" required>
           </label>
           <label class="net-check"><input v-model="node.backup" type="checkbox">备用</label>
+          <label class="net-check maintenance" :class="{selected:node.drain}">
+            <input v-model="node.drain" type="checkbox" :aria-label="'节点 '+(i+1)+' 维护'" aria-describedby="drain-rule">维护
+          </label>
           <button type="button" class="net-icon net-red" :disabled="value.endpoints.length === 1"
             :aria-label="'删除节点 '+(i+1)" @click="value.endpoints.splice(i,1)">
             <Trash2 :size="15"/>
           </button>
+          <div v-if="health[i]" class="node-health" :class="{paused:health[i]?.drain,down:!health[i]?.healthy}">
+            <span>线上</span>
+            <b>{{ health[i]?.drain ? '维护中' : health[i]?.healthy ? '可调度' : '健康检查已摘除' }}</b>
+            <span v-if="health[i]?.drain && !health[i]?.healthy">健康检查已摘除</span>
+            <span>在途 {{ health[i]?.inFlight }}</span>
+            <span v-if="!!node.drain !== health[i]?.drain" class="pending">{{ node.drain ? '待维护' : '待解除维护' }}</span>
+          </div>
         </div>
+        <p id="drain-rule" class="net-note drain-rule">勾选维护并发布后，节点停止接收新流量，已有请求和会话继续。请确认在途数归零后再停机。</p>
+        <p v-if="!groups.length" role="alert" class="drain-alert">全部节点均选中维护。发布后，该服务将无法接收新流量。</p>
       </section>
-      <div class="limits" :class="{single:value.protocol === 'udp'}">
-        <label>超时（毫秒）
-          <input v-model.number="value.timeoutMs" type="number" min="0" max="3600000" required>
+      <div class="limits" :class="{pair:value.protocol === 'udp'}">
+        <label>总超时（毫秒）
+          <input v-model.number="value.timeoutMs" type="number" min="0" max="3600000" required aria-describedby="time-rule">
+        </label>
+        <label>单次超时（毫秒）
+          <input v-model.number="value.attemptTimeoutMs" type="number" min="0" :max="budget" required aria-describedby="time-rule">
         </label>
         <label v-if="value.protocol !== 'udp'">重试次数
           <input v-model.number="value.retries" type="number" min="0" max="5" required>
         </label>
-        <label v-if="http">健康检查路径
-          <input v-model.trim="value.healthPath" placeholder="留空仅被动检查" spellcheck="false">
-        </label>
-        <label v-else-if="value.protocol === 'tcp'">健康检查
-          <select v-model="value.healthPath">
-            <option value="">仅被动检查</option>
-            <option value="tcp">定期尝试 TCP 建连</option>
-          </select>
-        </label>
       </div>
-      <p class="net-note limits-note">超时填 0 使用默认值 30 秒。<template v-if="http">填写路径后会定期发送 GET 请求。</template></p>
+      <p id="time-rule" class="net-note limits-note">
+        总超时填 0 使用 30 秒。单次超时填 0 共用总时限，{{ http ? '计时到收到响应头为止，不限制流式正文。' : '仅限制解析和建连时间。' }}
+        <template v-if="(value.attemptTimeoutMs || 0) > budget">单次超时不能超过 {{ budget }} 毫秒。</template>
+        <template v-else-if="draft.retries && (!value.attemptTimeoutMs || value.attemptTimeoutMs === budget)">首次用尽总时限后将无法重试。</template>
+      </p>
+      <template v-if="http">
+        <div class="net-grid">
+          <label>健康检查路径
+            <input v-model.trim="webPath" placeholder="留空仅被动检查" spellcheck="false" aria-describedby="probe-rule">
+          </label>
+          <label>探活主机
+            <input v-model.trim="value.healthHost" placeholder="status.example.org:8443" :disabled="!webPath"
+              spellcheck="false" aria-describedby="probe-rule">
+          </label>
+        </div>
+        <p id="probe-rule" class="net-note limits-note">
+          <template v-if="webPath">定期发送 GET。探活主机仅用于探测请求的 Host，不改变回源地址或 TLS 校验名。</template>
+          <template v-else>填写路径后可指定探活主机。<template v-if="value.healthHost">保存时将移除原探活主机。</template></template>
+        </p>
+      </template>
+      <label v-else-if="value.protocol === 'tcp'">健康检查
+        <select v-model="tcpPath">
+          <option value="">仅被动检查</option>
+          <option value="tcp">定期尝试 TCP 建连</option>
+        </select>
+      </label>
+      <p v-if="!http && value.healthHost" class="net-note limits-note">切换协议并保存后将移除 HTTP 探活主机。</p>
       <label v-if="value.protocol === 'https' && (!deployments.length || value.serverName)">回源 TLS 校验名
         <input v-model.trim="value.serverName" placeholder="origin.example.com" spellcheck="false">
       </label>
@@ -203,17 +268,18 @@ function save() {
     </div>
 
     <aside class="net-rail">
-      <h3><ArrowDownUp :size="16"/>权重分配</h3>
+      <h3><ArrowDownUp :size="16"/>权重分配<span v-if="draining" class="drain-count">草案维护 {{ draining }}</span></h3>
       <section v-for="group in groups" :key="String(group.backup)" class="allocation" :class="{backup:group.backup}">
         <strong>{{ group.backup ? '备用节点' : '主节点' }} · {{ group.entries.length }}</strong>
         <ul>
           <li v-for="node in group.entries" :key="node.index">
-            <span :title="node.label">{{ node.label }}</span><b>{{ percent(node.share) }}</b>
+            <span :title="nodeName(node.index)">{{ nodeName(node.index) }}</span><b>{{ percent(node.share) }}</b>
             <div aria-hidden="true"><i :style="{width:node.share+'%'}"></i></div>
           </li>
         </ul>
       </section>
-      <p class="net-note">组内全可用时的占比，权重 0 按 1 计算。<template v-if="groups.some(g => g.backup)">无可用主节点时启用备用组。</template></p>
+      <p v-if="groups.length" class="net-note">按草案预估组内占比，排除维护节点，权重 0 按 1 计算。<template v-if="groups.some(g => g.backup)">无可用主节点时启用备用组。</template></p>
+      <p v-else class="net-note">无节点可分配。</p>
       <h3 class="net-subtitle"><Route :size="16"/>关联影响</h3>
       <div v-if="linked.length" class="impact">
         <strong>{{ linked.length }} 条路由</strong>
@@ -246,12 +312,28 @@ function save() {
 .note-label,.net-node-heading{justify-content:space-between}
 .note-label span,.acl summary span{font-size:12px;font-weight:450;color:var(--net-muted)}
 .net-nodes{border-block:1px solid var(--subline);padding:14px 0 16px;display:grid;gap:10px}
+.net-node-heading{flex-wrap:wrap}
 .net-node-heading h3 span{border-radius:6px;padding:1px 7px;font-size:12px;background:var(--net-tone);color:var(--net-accent)}
-.net-node{display:grid;grid-template-columns:minmax(0,1fr) 94px 80px auto auto;align-items:end;gap:10px}
+.read-nodes{display:inline-flex;align-items:center;gap:5px;margin-left:auto;font-size:12px;font-weight:550;color:var(--net-accent);padding:5px 7px;border-radius:6px}
+.read-nodes:hover{background:var(--net-tone)}
+.sample-meta,.node-health{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;font-size:12px;font-variant-numeric:tabular-nums;color:var(--net-muted)}
+.sample-meta{background:#f5f8ff;border-radius:8px;padding:8px 10px}
+.sample-meta b{font-weight:570;color:var(--net-accent)}
+.net-node{display:grid;grid-template-columns:minmax(0,1fr) 88px 76px auto auto auto;align-items:end;gap:6px 10px}
 .net-node .net-check,.net-node .net-icon{min-height:38px}
-.limits{display:grid;grid-template-columns:1fr 1fr 1.45fr;gap:12px}
-.limits.single{grid-template-columns:1fr}
+.node-health{grid-column:1/-1;gap:2px 9px}
+.node-health b{font-weight:560;color:#117766}
+.node-health b::before{content:"";display:inline-block;border-radius:50%;width:6px;height:6px;vertical-align:2px;margin-right:5px;background:currentColor}
+.maintenance.selected,.node-health.paused b{color:#966014}
+.node-health.down b{color:var(--danger)}
+.node-health .pending,.drain-count{padding:1px 7px;border-radius:5px;font-size:12px;color:var(--net-accent);background:var(--net-tone)}
+.drain-count{margin-left:auto;font-weight:550}
+.drain-rule{font-size:12px}
+.drain-alert{padding:9px 11px;background:#fff6e7;color:#8a5307;border-radius:8px;font-size:13px}
+.limits{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.limits.pair{grid-template-columns:repeat(2,minmax(0,1fr))}
 .limits-note{margin-top:-6px;font-size:12px}
+.net-main input:disabled{background:#f5f7fb;color:var(--net-muted);cursor:not-allowed}
 .service-flags{flex-wrap:wrap;gap:10px 24px}
 .service-flags .net-check{font-weight:500;min-height:22px}
 .isolation{display:grid;gap:10px;border-radius:11px;border:1px solid #dfe8f8;background:#f7faff;padding:13px 14px}
@@ -289,13 +371,16 @@ function save() {
 .net-foot{align-items:center}
 .net-foot .net-error{flex:1 1 220px;padding:6px 10px;margin-right:auto}
 @media(max-width:620px){
-  .net-node{grid-template-columns:1fr 1fr auto}
+  .net-node{grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto}
   .net-node+.net-node{padding-top:12px;border-top:1px dashed var(--net-stroke)}
-  .net-node label:first-child,.limits label:nth-child(3){grid-column:1/-1}
-  .net-node label:nth-child(4){grid-column:1/3}
-  .limits:not(.single){grid-template-columns:1fr 1fr}
+  .net-node label:first-child{grid-column:1/3}
+  .net-node .net-icon{grid-column:3;grid-row:1}
+  .net-node label:nth-child(3),.net-node label:nth-child(5){grid-column:2/4}
+  .limits{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .limits label:nth-child(3){grid-column:1/-1}
 }
 @media(max-width:420px){
+  .read-nodes{order:1;flex-basis:100%;justify-content:center;min-height:34px;background:var(--net-tone)}
   .acl summary{flex-wrap:wrap}
   .acl summary span{order:1;margin-left:24px;width:100%}
   .acl summary svg:last-child{margin-left:auto}
