@@ -7,8 +7,10 @@ mod http1;
 mod network_tests;
 #[cfg(test)]
 mod tests;
+mod websocket;
 
 use crate::{
+    metrics::WsContext,
     model::{Endpoint, Service},
     pool::{AttemptBudget, NodeFlight, Pool},
 };
@@ -97,7 +99,10 @@ async fn exchange(
             req.headers_mut().insert("x-request-id", id.header());
         }
     }
-    let downstream = ws.then(|| hyper::upgrade::on(&mut req));
+    let downstream = ws.then(|| {
+        let context = req.extensions_mut().remove::<WsContext>();
+        (hyper::upgrade::on(&mut req), context)
+    });
     *req.version_mut() = if service.protocol == "h2c" {
         Version::HTTP_2
     } else {
@@ -111,7 +116,7 @@ async fn exchange(
             ws && headers::is_websocket(reply.headers()),
             "上游返回未经请求的协议切换"
         );
-        if let Some(downstream) = downstream {
+        if let Some((downstream, context)) = downstream {
             let upstream = hyper::upgrade::on(&mut reply);
             let cancel = cancel.clone();
             // 101 has no HTTP response body. Transfer the slot before the
@@ -121,15 +126,7 @@ async fn exchange(
                 let _slot = slot;
                 let bridge = async move {
                     let (a, b) = tokio::try_join!(downstream, upstream)?;
-                    // Unlike raw TCP forwarding, an upgraded WebSocket ends
-                    // on transport EOF. Do not wait for a silent peer to close
-                    // the other direction after the client has disappeared.
-                    let (mut ar, mut aw) = tokio::io::split(TokioIo::new(a));
-                    let (mut br, mut bw) = tokio::io::split(TokioIo::new(b));
-                    tokio::select! {
-                        done = tokio::io::copy(&mut ar, &mut bw) => done?,
-                        done = tokio::io::copy(&mut br, &mut aw) => done?,
-                    };
+                    websocket::relay(TokioIo::new(a), TokioIo::new(b), context).await?;
                     Ok::<_, anyhow::Error>(())
                 };
                 tokio::select! {

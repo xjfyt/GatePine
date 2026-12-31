@@ -3,7 +3,7 @@ pub(crate) mod grpc;
 use crate::{
     files,
     index::Index,
-    metrics::{Active, Trace},
+    metrics::{Active, GrpcStatus, Metrics, Trace, Upload, WsContext},
     model::{Config, Listener, Route},
     policy, proxy, routing,
     runtime::Runtime,
@@ -29,10 +29,7 @@ use std::{
     convert::Infallible,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -72,18 +69,21 @@ struct Access {
     incomplete: bool,
     upstream: String,
     status: u16,
-    received: Option<Arc<AtomicU64>>,
+    received: Option<Arc<Upload>>,
     sent: u64,
 }
+
 impl Drop for Access {
     fn drop(&mut self) {
-        let received = self
-            .received
-            .as_ref()
-            .map_or(0, |r| r.load(Ordering::Relaxed));
+        let received = self.received.take().map_or(0, |upload| {
+            upload.finish(&self.route, &self.service, self.method.as_str())
+        });
         if self.incomplete {
             self.status = 499;
             self.trace.reason = "cancelled";
+            if self.trace.grpc_status.is_some() {
+                self.trace.grpc_status = Some(GrpcStatus::CANCELLED);
+            }
         }
         let usage = self.llm.take().and_then(|tracker| {
             tracker.finish_with_reason(self.status, received, self.sent, self.trace.reason)
@@ -122,7 +122,7 @@ impl Drop for Access {
 // Wrap data frames without decoding or buffering them. gRPC trailers must pass unchanged.
 struct Measured {
     body: Body,
-    received: Option<Arc<AtomicU64>>,
+    received: Option<Arc<Upload>>,
     access: Option<Access>,
 }
 impl HttpBody for Measured {
@@ -139,26 +139,43 @@ impl HttpBody for Measured {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
-        if frame.is_ready()
-            && (matches!(frame, Poll::Ready(None)) || self.body.is_end_stream())
-            && let Some(log) = &mut self.access
-        {
+        let ended =
+            frame.is_ready() && (matches!(frame, Poll::Ready(None)) || self.body.is_end_stream());
+        if ended && let Some(log) = &mut self.access {
             log.incomplete = false;
         }
         match &frame {
             Poll::Ready(Some(Ok(f))) => {
                 if let Some(bytes) = f.data_ref() {
-                    if let Some(count) = &self.received {
-                        count.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    let n = bytes.len() as u64;
+                    if let Some(received) = &self.received {
+                        received.observe(n);
                     }
                     if let Some(log) = &mut self.access {
-                        log.sent += bytes.len() as u64;
+                        log.sent += n;
+                        // A single, final DATA frame is already accounted for
+                        // by Access::drop. Other streams report every frame,
+                        // including their final one, in the transfer minute.
+                        if log.incomplete || log.trace.streamed_out {
+                            log.trace.streamed_out = true;
+                            log.active.stream_bytes(0, n);
+                        }
                         if !bytes.is_empty()
                             && let Some(tracker) = &mut log.llm
                         {
                             tracker.chunk(bytes, log.start.elapsed());
                         }
                     }
+                } else if let Some(trailers) = f.trailers_ref()
+                    && let Some(log) = &mut self.access
+                    && let Some(code) = &mut log.trace.grpc_status
+                {
+                    log.incomplete = false;
+                    *code = if *code == GrpcStatus::MISSING {
+                        grpc::status(trailers, true)
+                    } else {
+                        GrpcStatus::INVALID
+                    };
                 }
             }
             Poll::Ready(Some(Err(error))) => {
@@ -172,6 +189,9 @@ impl HttpBody for Measured {
                 }
             }
             _ => {}
+        }
+        if ended && self.received.is_some() {
+            self.received = None;
         }
         frame
     }
@@ -261,10 +281,21 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 }
 async fn process(conn: &Connection, req: Request) -> Response<Measured> {
+    let (req, mut log) = measure_request(&conn.rt.metrics, req);
+    let response = dispatch(conn, req, &mut log).await;
+    measure_response(log, response)
+}
+
+fn measure_request(metrics: &Arc<Metrics>, req: Request) -> (Request, Access) {
+    let rpc = grpc::native(&req);
     let mut log = Access {
-        active: conn.rt.metrics.enter(),
+        active: metrics.enter(),
         start: Instant::now(),
-        trace: Trace::default(),
+        trace: Trace {
+            http: true,
+            grpc_status: rpc.then_some(GrpcStatus::MISSING),
+            ..Trace::default()
+        },
         method: req.method().clone(),
         route: String::new(),
         service: String::new(),
@@ -283,7 +314,8 @@ async fn process(conn: &Connection, req: Request) -> Response<Measured> {
         if body.is_end_stream() {
             body
         } else {
-            log.received = Some(Arc::default());
+            log.trace.streamed_in = true;
+            log.received = Some(Upload::new(metrics));
             Body::new(Measured {
                 body,
                 received: log.received.clone(),
@@ -291,16 +323,24 @@ async fn process(conn: &Connection, req: Request) -> Response<Measured> {
             })
         }
     });
-    let rpc = grpc::native(&req);
-    let mut response = dispatch(conn, req, &mut log).await;
+    (req, log)
+}
+
+fn measure_response(mut log: Access, mut response: Response) -> Response<Measured> {
     if let Some(id) = log.trace.request_id {
         response
             .headers_mut()
             .insert("x-request-id", RequestId(id).header());
     }
     log.status = response.status().as_u16();
-    if rpc && log.status >= 500 {
-        grpc::failure(&mut response, log.trace.reason);
+    if log.trace.grpc_status.is_some() {
+        if log.status >= 500 {
+            grpc::failure(&mut response, log.trace.reason);
+        }
+        log.trace.grpc_status = Some(grpc::status(
+            response.headers(),
+            response.body().is_end_stream(),
+        ));
     }
     response.map(|body| {
         log.incomplete = log.method != http::Method::HEAD
@@ -534,6 +574,23 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
                     };
                     let service = backend.service;
                     let observation = service.llm.then(|| rt.llm.clone());
+                    // Hyper installs the upgrade handle only on eligible
+                    // connections. Leave it for proxy::exchange to consume
+                    // after checking the WebSocket headers. Most requests
+                    // have no extensions, avoiding another header lookup.
+                    if req
+                        .extensions()
+                        .get::<hyper::upgrade::OnUpgrade>()
+                        .is_some()
+                        && req.method() == http::Method::GET
+                        && req.version() == http::Version::HTTP_11
+                    {
+                        req.extensions_mut().insert(WsContext::new(
+                            Arc::clone(&rt.metrics),
+                            &log.route,
+                            &log.service,
+                        ));
+                    }
                     let (res, target) = proxy::forward_tracked(
                         &rt.client,
                         &rt.pool,
@@ -598,6 +655,90 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn streaming_upload_and_sse_are_visible_live_and_settle_once_on_cancel() {
+        let metrics = Arc::new(Metrics::new());
+        let payload = || {
+            Body::from_stream(futures_util::stream::iter([
+                Ok::<_, Infallible>("one"),
+                Ok("more"),
+                Ok("unread"),
+            ]))
+        };
+        let req = Request::post("/stream").body(payload()).unwrap();
+        let (mut req, mut log) = measure_request(&metrics, req);
+        log.route = "feed".into();
+        log.service = "events".into();
+        req.body_mut().frame().await.unwrap().unwrap();
+        let mut response = Response::new(payload());
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        let mut body = measure_response(log, response).into_body();
+        body.frame().await.unwrap().unwrap();
+        body.frame().await.unwrap().unwrap();
+        let live = metrics.snapshot();
+        assert_eq!(live["bytesIn"], 3);
+        assert_eq!(live["bytesOut"], 7);
+        assert_eq!(live["requests"], 0);
+        assert_eq!(live["active"], 1);
+        assert_eq!(live["services"], serde_json::json!([]));
+        drop(req);
+        drop(body);
+        let end = metrics.snapshot();
+        assert_eq!(end["active"], 0);
+        assert_eq!(end["bytesIn"], 3);
+        assert_eq!(end["bytesOut"], 7);
+        assert_eq!(end["services"][0]["bytesIn"], 3);
+        assert_eq!(end["services"][0]["bytesOut"], 7);
+        assert_eq!(end["requests"], 1);
+        assert_eq!(end["logs"][0]["status"], 499);
+        assert!(end["logs"][0].get("grpcStatus").is_none());
+    }
+
+    #[tokio::test]
+    async fn single_frame_get_uses_only_the_completion_counter() {
+        let metrics = Arc::new(Metrics::new());
+        let (_, log) = measure_request(&metrics, Request::new(Body::empty()));
+        let mut body = measure_response(log, Response::new(Body::from("short"))).into_body();
+        body.frame().await.unwrap().unwrap();
+        assert!(body.is_end_stream());
+        assert_eq!(metrics.snapshot()["bytesOut"], 0);
+        drop(body);
+        let view = metrics.snapshot();
+        assert_eq!(view["bytesOut"], 5);
+        assert_eq!(view["http"]["samples"], 1);
+        assert_eq!(view["errors"], 0);
+    }
+
+    #[tokio::test]
+    async fn late_upload_data_keeps_its_original_attribution_after_response_eof() {
+        let metrics = Arc::new(Metrics::new());
+        let body = Body::from_stream(futures_util::stream::iter([
+            Ok::<_, Infallible>("one"),
+            Ok("late"),
+        ]));
+        let (mut req, mut log) =
+            measure_request(&metrics, Request::post("/upload").body(body).unwrap());
+        log.route = "original".into();
+        log.service = "old".into();
+        req.body_mut().frame().await.unwrap().unwrap();
+        drop(measure_response(log, Response::new(Body::empty())));
+        assert_eq!(metrics.snapshot()["services"][0]["bytesIn"], 3);
+        req.body_mut().frame().await.unwrap().unwrap();
+        drop(req);
+        let view = metrics.snapshot();
+        assert_eq!(view["bytesIn"], 7);
+        assert_eq!(view["http"]["samples"], 1);
+        assert_eq!(view["logs"].as_array().unwrap().len(), 1);
+        for key in ["apis", "routes", "services"] {
+            assert_eq!(view[key][0]["bytesIn"], 7);
+            assert_eq!(view[key][0]["requests"], 1);
+        }
+    }
 
     #[test]
     fn proxy_selects_the_requested_share_and_enforces_both_service_acls() {
