@@ -24,6 +24,19 @@ export function removesAiKey(
     !route.policyIds.some(id=>id!==next.id && authenticated(policies.get(id)))
 }
 
+// A single shared API key has no per-caller identity. Check the edited policy
+// alongside existing bindings before mutating any route in a shared draft.
+export function removesAffinityIdentity(
+  route:Pick<Route,'affinity'|'policyIds'>,
+  policies:ReadonlyMap<string,Auth>,
+  next:Auth & {id:string},
+  bound:boolean,
+) {
+  return route.affinity?.source==='consumer' && route.policyIds.includes(next.id) &&
+    !!policies.get(next.id)?.consumers?.length && (!bound || !next.consumers?.length) &&
+    !route.policyIds.some(id=>id!==next.id && policies.get(id)?.consumers?.length)
+}
+
 type Plugin = NonNullable<Policy['plugin']>
 export type PluginDraft = Plugin & { enabled:boolean }
 

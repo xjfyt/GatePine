@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { actions, outcomes, sources, type Simulation } from './samples'
+import { affinityLabel } from '../net/affinity'
 defineProps<{ result:Simulation, compare?:boolean }>()
 </script>
 
@@ -17,7 +18,15 @@ defineProps<{ result:Simulation, compare?:boolean }>()
       {{ sources[result.peerSource] }}
       <template v-if="result.policyIds?.length"> · 策略 {{ result.policyIds.join(' → ') }}</template>
     </p>
-    <div v-for="(branch,i) in result.branches" :key="i" class="branch">
+    <div v-if="result.affinity" class="affinity">
+      <strong>{{ affinityLabel(result.affinity, !!result.canaryServiceId) }}</strong>
+      <p v-if="result.affinity.source === 'consumer'">在线认证后按调用方选择节点，试算不读取凭据。</p>
+      <p v-else-if="result.affinity.candidateServiceId">候选服务 <code>{{ result.affinity.candidateServiceId }}</code> · 请核对该分支的检查结果。</p>
+      <p v-else-if="result.canaryServiceId">未确定候选服务。请核对样例 IP、转发链和主服务访问规则。</p>
+      <p v-if="result.affinity.sticky && result.affinity.source !== 'consumer'">节点由在线健康状态和权重决定。</p>
+    </div>
+    <div v-for="(branch,i) in result.branches" :key="i" class="branch"
+      :class="{ candidate:branch.serviceId === result.affinity?.candidateServiceId && !!branch.serviceId }">
       <div class="status">
         <span v-if="result.branches.length>1">{{ i?'灰度':'主服务' }} {{ branch.serviceId }} · {{ branch.percent }}%</span>
         <span class="badge" :class="{'bad':branch.outcome==='deny','warn':branch.outcome==='unknown','ok':branch.outcome==='pass'}">
@@ -39,6 +48,10 @@ defineProps<{ result:Simulation, compare?:boolean }>()
 b{font-size:13px}
 code{color:var(--navy)}
 .branch{display:grid;gap:3px}
+.affinity,.candidate{padding:7px 10px;background:#fff;border-radius:7px;border:1px solid #d6e3fc}
+.affinity strong{color:var(--navy)}
+.affinity p{color:#50617d}
+.candidate{border-left:3px solid var(--blue)}
 .source,.branch p{color:#50617d}
 .branch p.online{color:#84500d}
 .status{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-weight:550}

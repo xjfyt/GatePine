@@ -50,6 +50,13 @@ export function planSiteCopy(config: Config, source: Site, input: string) {
   if (!current.length || current.length !== source.routes.length ||
       current.some((route,i) => route.id !== source.routes[i].id))
     throw new Error('源站点路由已变更，请重新选择站点。')
+  if (current.some(route => route.affinity)) {
+    const consumers = consumerPolicies(config)
+    for (const route of current) {
+      const issue = affinityIssue(route, true, !!route.canaryServiceId, consumers)
+      if (issue) throw new Error(route.id + ' · ' + issue)
+    }
+  }
   if (config.routes.length + current.length > 32768) throw new Error('复制后路由数量将超过 32768 条。')
   let cursor = 0
   const ids = current.map(() => {
@@ -179,7 +186,34 @@ export function routeBehavior(r: Route) {
   if (r.action === 'redirect') return '重定向 ' + (r.redirectCode || 307)
   const type = r.action === 'static' ? '静态目录' : '代理'
   const rewrite = r.rewritePrefix ? '改写至 ' + r.rewritePrefix : r.stripPrefix ? '去前缀' : ''
-  return [type, rewrite, r.spa ? 'SPA' : ''].filter(Boolean).join(' · ')
+  const grouping = r.affinity && (r.affinity.source === 'consumer' ? '调用方保持' : r.affinity.sticky ? 'IP 保持' : 'IP 分流')
+  return [type, rewrite, r.spa ? 'SPA' : '', grouping].filter(Boolean).join(' · ')
+}
+
+export function consumerPolicies(config: Config) {
+  return new Set(config.policies.filter(policy => policy.consumers?.length).map(policy => policy.id))
+}
+
+// The checkbox owns rollout state. A previously selected service and percent
+// may still be in the editor when the user switches the rollout off.
+export function affinityIssue(route: Route, http: boolean, rollout: boolean, consumers: ReadonlySet<string>) {
+  const value = route.affinity
+  if (!value) return ''
+  if (!http || route.action !== 'proxy') return '分组设置仅适用于 HTTP 或 HTTPS 反向代理。'
+  if (!['clientIp','consumer'].includes(value.source) ||
+      (value.sticky !== undefined && typeof value.sticky !== 'boolean') ||
+      Object.keys(value).some(key => key !== 'source' && key !== 'sticky'))
+    return '分组设置含有未知或无效字段，请重新选择分组依据。'
+  if (value.source === 'clientIp') {
+    if (!rollout && !value.sticky) return '关闭灰度后，请开启节点保持或选择默认轮询。'
+    return ''
+  }
+  if (!value.sticky) return '按调用方分组需要开启节点保持。'
+  if (rollout && route.canaryPercent !== 100) return '按调用方保持节点仅支持关闭灰度或 100% 切换。部分灰度请选择按来源 IP。'
+  if (!consumers.size) return '请先到访问策略创建含业务调用方的策略，再返回绑定。'
+  if (route.policyIds.filter(id => consumers.has(id)).length !== 1)
+    return '请为该路由绑定一项业务调用方策略。单密钥和外部插件无法提供调用方身份。'
+  return ''
 }
 
 export function checkId(id: string, items: { id: string }[], original?: string) {
@@ -197,12 +231,15 @@ export function httpService(service: Service) {
 }
 
 /** Only emit optional fields for the active protocol and action. */
-export function routeOptions(draft: Route, http: boolean, enabled: boolean, services: Service[]) {
-  const result: Pick<Route, 'requestId' | 'exactPath' | 'canaryServiceId' | 'canaryPercent'> = {}
+export function routeOptions(draft: Route, http: boolean, enabled: boolean, services: Service[], consumers: ReadonlySet<string> = new Set()) {
+  const issue = affinityIssue(draft, http, enabled, consumers)
+  if (issue) throw new Error(issue)
+  const result: Pick<Route, 'requestId' | 'exactPath' | 'canaryServiceId' | 'canaryPercent' | 'affinity'> = {}
   if (!http) return result
   if (draft.requestId) result.requestId = true
   if (draft.action === 'ai') return result
   if (draft.exactPath) result.exactPath = true
+  if (draft.affinity) result.affinity = { ...draft.affinity }
   if (!enabled || draft.action !== 'proxy') return result
   const { serviceId, canaryServiceId, canaryPercent } = draft
   if (!serviceId || !canaryServiceId || serviceId === canaryServiceId)
@@ -227,6 +264,9 @@ export function checkListener(value: Listener, config: Config, original?: string
   if (original && !['http', 'https'].includes(value.protocol) &&
       config.routes.some(r => r.listenerId === original && r.requestId))
     return '关联路由已启用请求 ID，请保留 HTTP 或 HTTPS 协议。'
+  if (original && !['http', 'https'].includes(value.protocol) &&
+      config.routes.some(r => r.listenerId === original && r.affinity))
+    return '关联路由已启用分组设置，请保留 HTTP 或 HTTPS 协议。'
   if (value.trustedProxies?.length) {
     if (!['http','https'].includes(value.protocol)) return '可信代理仅适用于 HTTP 或 HTTPS 监听器。'
     const issue = trustedProxyIssue(value.trustedProxies)
@@ -256,6 +296,8 @@ export function checkService(value: Service, config: Config, original?: string) 
   if (original && !httpService(value) && config.routes.some(r =>
     r.canaryServiceId && (r.canaryServiceId === original || r.serviceId === original)))
     return '该服务用于灰度分流，请保留 HTTP、HTTPS 或 H2C 协议。'
+  if (original && !httpService(value) && config.routes.some(r => r.serviceId === original && r.affinity))
+    return '该服务用于节点保持，请保留 HTTP、HTTPS 或 H2C 协议。'
   if (value.llm && !['http','https','h2c'].includes(value.protocol)) return '推理统计仅适用于 HTTP、HTTPS 和 H2C 服务。'
   if (!inRange(value.maxInFlight ?? 0, 0, 1_000_000)) return '服务并发上限须为 0–1,000,000 的整数。'
   if (!inRange(value.responseIdleMs ?? 0, 0, 86_400_000)) return '响应体空闲超时须为 0–86,400,000 毫秒的整数。'

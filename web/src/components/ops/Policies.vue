@@ -14,7 +14,7 @@ import {
   authConflict, bindingChanges, consumerRows, consumerFields, ConsumerIssue, type ConsumerRow,
   corsConflict, corsDraft, corsFields, headerFields, headerRows, parseAddresses,
   pluginConflict, pluginDraft, pluginFields,
-  policyOrder, policyOrigins, policyTerms, removesAiKey, selectBindings, type HeaderRow,
+  policyOrder, policyOrigins, policyTerms, removesAffinityIdentity, removesAiKey, selectBindings, type HeaderRow,
 } from './PolicyRules'
 import { checkNote } from '../net/resources'
 import { usePage, matches, message } from './shared'
@@ -203,6 +203,10 @@ function save() {
     const policies = new Map(config.value.policies.map(item => [item.id, item]))
     const checked = new Set<string>()
     for (const route of eligible.value) {
+      if (removesAffinityIdentity(route,policies,p,selected.has(route.id))) {
+        if (selected.has(route.id)) tab='consumers'
+        throw Error('路由 '+route.id+' 按调用方保持节点。请保留业务调用方，或先在路由中调整绑定。')
+      }
       if (removesAiKey(route,policies,p,selected.has(route.id))) {
         if (selected.has(route.id)) tab='access'
         throw Error('AI 路由 '+route.id+' 需要 API Key 或业务调用方。请保留鉴权规则或调整路由绑定。')

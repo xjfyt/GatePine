@@ -84,6 +84,7 @@ function save() {
         <p>沿用原入口和匹配条件。服务、策略和静态目录继续共享，修改它们可能同时影响两个站点。调用方身份与策略额度保持共用。</p>
         <p v-if="plugins.length" class="important">新流量也会经过策略引用的插件 {{ plugins.join('、') }}。请核对身份校验与用量上报范围。</p>
         <p v-if="hasRedirect">原有重定向目标保持不变，请检查是否仍指向原域名。</p>
+        <p v-if="site.routes.some(r => r.affinity)" class="important">分组设置会保留。新路由标识会参与分组，同一来源或调用方可能进入不同版本或节点。</p>
         <p v-if="ai" class="important">仅复制 AI 路由。发布前请单独添加模型部署，供应商凭据引用不会复制。</p>
         <label class="net-check">
           <input v-model="checked" type="checkbox" :disabled="!host" required/>

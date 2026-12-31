@@ -7,6 +7,7 @@ import {
 import type { Config, Context, Preview, Revision } from './types'
 import { ApiError } from './client'
 import ComparePanel from './components/simulation/ComparePanel.vue'
+import { affinityLabel } from './components/net/affinity'
 import { clearSamples } from './components/simulation/session'
 import RecoveryCopy from './components/merge/RecoveryCopy.vue'
 import { readCopy, type PausedDraft } from './components/ops/DraftRecovery'
@@ -67,10 +68,12 @@ const changes = computed(() => {
     const limits = [s.maxInFlight && '并发 ' + s.maxInFlight, s.responseIdleMs && '空闲 ' + s.responseIdleMs + ' ms'].filter(Boolean)
     hints.set('服务 · ' + s.id, {summary:limits.join(' · ') || s.note || s.protocol.toUpperCase() + ' · ' + s.endpoints.length + ' 个节点', note:s.note})
   }
+  const previouslyGrouped = new Set(props.published.routes.filter(r => r.affinity).map(r => r.id))
   for (const r of config.routes) {
     const match = (r.exactPath ? '精确 ' : '') + (r.pathPrefix || r.listenerId)
     const share = r.canaryServiceId ? ' · 灰度 ' + r.canaryPercent + '% → ' + r.canaryServiceId : ''
-    hints.set('路由 · ' + r.id, {summary:match + share + (r.requestId ? ' · 请求 ID' : ''), note:r.note})
+    const grouping = affinityLabel(r.affinity, !!r.canaryServiceId) || (previouslyGrouped.has(r.id) ? '移除分组设置' : '')
+    hints.set('路由 · ' + r.id, {summary:[match + share, grouping, r.requestId && '请求 ID'].filter(Boolean).join(' · '), note:r.note})
   }
   for (const p of config.policies) {
     const removals = (p.removeRequestHeaders?.length || 0) + (p.removeResponseHeaders?.length || 0)

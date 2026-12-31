@@ -57,6 +57,8 @@ function chainError(route:Route, ids:string[], policies:Map<string,Policy>, rule
       cors = p
     }
   }
+  if (route.affinity?.source==='consumer' && !key?.consumers?.length)
+    return '按调用方保持节点时必须保留一项含业务调用方的策略'
   return route.action==='ai' && !key ? 'AI 路由必须保留 API Key 或业务调用方' : ''
 }
 

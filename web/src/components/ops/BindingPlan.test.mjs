@@ -24,6 +24,28 @@ const owner = ()=>({
 const review = ctx=>reviewBindings(ctx,['quota'],new Set(['orders']),'append',rules)
 const mounted = ()=>true
 
+test('consumer affinity keeps its caller identity in both single and batch policy edits',()=>{
+  const cfg=sample()
+  const route=cfg.routes[0]
+  route.affinity={source:'consumer',sticky:true}
+  const original=cfg.policies[0]
+  original.consumers=[{id:'team',keyEnvs:['GATEPINE_KEY_FIRST']}]
+  const map=new Map(cfg.policies.map(p=>[p.id,p]))
+  const change=(next,bound)=>rules.removesAffinityIdentity(route,map,next,bound)
+  assert.equal(change(original,false),true)
+  assert.equal(change({...original,consumers:[],apiKeyEnv:'GATEPINE_KEY_SHARED'},true),true)
+  assert.equal(change({...original,consumers:[{id:'team',keyEnvs:['GATEPINE_KEY_SECOND']}]},true),false)
+  assert.equal(change(cfg.policies[1],false),false)
+  const report=plan(cfg,['base'],['orders','other'],'remove')
+  assert.equal(report.blocked,1)
+  assert.match(report.rows[0].conflict,/调用方/)
+  assert.deepEqual(route.policyIds,['base','cors'])
+  assert.equal(plan(cfg,['quota']).blocked,0)
+  route.affinity={source:'clientIp',sticky:true}
+  assert.equal(change(original,false),false)
+  assert.equal(plan(cfg,['base'],['orders'],'remove').blocked,0)
+})
+
 test('ordered addition retains existing slots and distinguishes partial skips from no-op routes',()=>{
   const cfg = sample(), copy = structuredClone(cfg)
   const plan1 = plan(cfg,['audit','base','quota'],['orders','private'])

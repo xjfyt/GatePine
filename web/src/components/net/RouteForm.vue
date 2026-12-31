@@ -2,8 +2,10 @@
 import { computed, reactive, ref } from 'vue'
 import { ArrowRightLeft, BrainCircuit, ChevronDown, CornerUpRight, Files, GitFork, KeyRound, Network, Route as RouteIcon, ShieldCheck, SlidersHorizontal } from 'lucide-vue-next'
 import type { Context, Policy, Route } from '../../types'
-import { address, aiApiPath, checkId, checkNote, httpService, prepareRoutePolicy, routeOptions, validSite } from './resources'
+import { address, affinityIssue, aiApiPath, checkId, checkNote, consumerPolicies, httpService, prepareRoutePolicy, routeOptions, validSite } from './resources'
+import { affinityLabel } from './affinity'
 import TrafficSplit from './TrafficSplit.vue'
+import RouteAffinity from './RouteAffinity.vue'
 import { tasks, operations } from '../ai/targets'
 import {
   checkPrefix, exampleRewrite, readPairs, redirectIssue, redirectOptions, writePairs, type PrefixMode
@@ -42,6 +44,8 @@ const services = computed(() => config.value.services.filter(s => http.value
   : s.protocol === (tls.value ? 'tcp' : protocol.value)))
 const target = computed(() => services.value.find(s => s.id === draft.serviceId))
 const action = computed(() => http.value ? draft.action : 'proxy')
+const consumers = computed(() => consumerPolicies(config.value))
+const groupingIssue = computed(() => affinityIssue(draft, http.value, rollout.value, consumers.value))
 const exact = computed(() => http.value && action.value !== 'ai' && !!draft.exactPath)
 const candidates = computed(() => services.value.filter(s => s.id !== draft.serviceId))
 const canary = computed(() => candidates.value.find(s => s.id === draft.canaryServiceId))
@@ -77,6 +81,7 @@ function build(): Route {
   if (!protocol.value) throw new Error('请先创建监听器。')
   // Rebuild instead of saving hidden fields after a protocol or action change.
   const route = { ...blank(), host:'', id: draft.id, note: note.value, listenerId: draft.listenerId, action: action.value }
+  Object.assign(route, routeOptions(draft, http.value, rollout.value, config.value.services, consumers.value))
   if (http.value || tls.value) {
     route.host = draft.host.toLowerCase().replace(/\.$/, '')
     if (!validSite(route.host))
@@ -84,7 +89,6 @@ function build(): Route {
   }
   if (http.value) {
     if (prefixIssue.value) throw new Error('匹配路径 · ' + prefixIssue.value)
-    Object.assign(route, routeOptions(draft, http.value, rollout.value, config.value.services))
     route.pathPrefix = draft.pathPrefix
     route.priority = draft.priority
     route.methods = [...new Set(methods.value.toUpperCase().split(/[,，\s]+/).filter(Boolean))]
@@ -206,6 +210,10 @@ function submit() {
             </button>
           </div>
         </template>
+        <div v-if="draft.affinity && (!http || action !== 'proxy')" class="net-error incompatible" role="alert">
+          <span>{{ groupingIssue }}切回原设置，或移除分组后再保存。</span>
+          <button type="button" class="btn" @click="draft.affinity = undefined; error = ''">移除分组设置</button>
+        </div>
         <template v-if="action === 'proxy'">
           <label>上游服务
             <select v-model="draft.serviceId" required>
@@ -218,7 +226,7 @@ function submit() {
           <p v-if="!services.length" class="net-note">请先创建 {{ http ? 'HTTP、HTTPS 或 H2C' : tls ? 'TCP' : protocol.toUpperCase() }} 服务。</p>
           <p v-else-if="draft.serviceId && !target" class="net-error">原服务与当前入口不兼容，请重新选择。</p>
           <template v-if="http">
-            <section class="rollout" :class="{ enabled:rollout }">
+            <section class="rollout" :class="{ enabled:rollout || draft.affinity }">
               <label class="net-check">
                 <input type="checkbox" v-model="rollout">启用灰度分流
               </label>
@@ -237,8 +245,9 @@ function submit() {
                 </div>
                 <p v-if="draft.canaryServiceId && !canary" class="net-error">灰度服务已失效或与主服务相同，请重新选择。</p>
                 <p v-if="draft.canaryPercent === 100" class="rollout-all">全部请求将发往灰度服务。关闭分流并发布可切回主服务。</p>
-                <p class="net-note">每次请求随机分流，重试留在原服务。所有请求都需通过主服务 IP 规则，灰度请求还需通过灰度服务的规则，拒绝时不会回退。</p>
+                <p class="net-note">重试留在原服务。所有请求都需通过主服务 IP 规则，灰度请求还需通过灰度服务的规则，拒绝时不会回退。</p>
               </template>
+              <RouteAffinity v-model="draft.affinity" :rollout="rollout" :issue="groupingIssue"/>
             </section>
             <div class="net-grid">
               <label>回源路径
@@ -295,6 +304,9 @@ function submit() {
         <template v-if="http && config.policies.length">
           <h3 class="net-subtitle"><ShieldCheck :size="16"/>绑定策略</h3>
           <p v-if="action === 'ai' && !needsPolicy" class="net-note">请选择带密钥图标的策略。业务调用方与单密钥策略不能混用。</p>
+          <p v-if="action === 'proxy' && draft.affinity?.source === 'consumer'" class="net-note">
+            按调用方保持节点需要绑定一项标有调用方数量的策略。
+          </p>
           <div class="policies">
             <label v-for="p in config.policies" :key="p.id" class="net-check" :title="p.consumers?.length ? '按业务调用方鉴权' : p.apiKeyEnv">
               <input v-model="draft.policyIds" :value="p.id" type="checkbox">{{ p.id }}{{ p.note ? ' · ' + p.note : '' }}
@@ -331,6 +343,7 @@ function submit() {
           </template>
           <small v-else-if="action==='redirect'">{{ redirectOptions.get(code) }}</small>
           <small v-else-if="action==='static'">{{ draft.spa ? 'SPA 首页回退' : '未命中返回 404' }}</small>
+          <small v-if="draft.affinity && !groupingIssue" class="grouping">{{ affinityLabel(draft.affinity, rollout) }}</small>
         </li>
       </ol>
       <template v-if="http && action === 'proxy'">
@@ -351,7 +364,7 @@ function submit() {
     <div class="net-foot">
       <div v-if="error" class="net-error" role="alert">{{ error }}</div>
       <button type="button" class="btn" @click="emit('cancel')">取消</button>
-      <button type="submit" class="btn primary" :disabled="!protocol || (action === 'proxy' && !services.length)">保存到草案</button>
+      <button type="submit" class="btn primary" :disabled="!protocol || !!groupingIssue || (action === 'proxy' && !services.length)">保存到草案</button>
     </div>
   </form>
 </template>
@@ -364,6 +377,8 @@ function submit() {
 .rollout{display:grid;gap:12px;border-radius:10px;border:1px solid var(--net-stroke);padding:12px 14px}
 .rollout.enabled{background:var(--hover,#f6f9ff);border-color:#d8e5ff}
 .rollout-all{font-size:13px;color:#91530e}
+.incompatible{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.route-map li .grouping{color:var(--net-accent);font-weight:560}
 @media(min-width:561px){.rollout-fields{grid-template-columns:minmax(0,1fr) 122px}}
 @media(max-width:560px){.match-options button{min-height:32px}.match-options{margin-block:0}}
 .note-label{display:flex;align-items:center;justify-content:space-between}

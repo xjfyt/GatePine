@@ -1,3 +1,5 @@
+import type { Affinity } from '../../types'
+
 // Samples are synthetic routing inputs. They never carry an HTTP body or an
 // arbitrary request object. Keep their portable representation deliberately small.
 export interface Sample {
@@ -25,6 +27,7 @@ export interface Simulation {
   redirectCode?: number
   canaryServiceId?: string
   canaryPercent?: number
+  affinity?: Required<Affinity> & { candidateServiceId?: string }
   target: string
   path: string
   reasons: string[]
