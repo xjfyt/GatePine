@@ -1,18 +1,24 @@
 """Offline checks for native proxy comparisons. No Docker daemon required."""
 import contextlib
+import http.server
 import importlib.util
 import io
 import json
 from pathlib import Path
+import shutil
+import socketserver
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("native_compare", ROOT / "scripts/native-comparison/run.py")
 run = importlib.util.module_from_spec(spec)
-with patch.object(sys, "path", list(sys.path)):
+with patch.object(sys, "path", [str(ROOT), *sys.path]):
     spec.loader.exec_module(run)
+    from scripts.smoke import running_server
 
 
 def sample(rps):
@@ -33,6 +39,165 @@ def report(baseline, pairs):
     if baseline == "reference":
         result["referenceMetrics"] = {"errors": 0}
     return result
+
+
+def paced(scheduled=1):
+    return dict(sample(1000), warmupSuccess=100, dispatched=1000, notDispatched=0,
+                ioErrors=0, incorrectReplies=0, warmupIoErrors=0, warmupIncorrectReplies=0,
+                warmupNotDispatched=0, ms=1000, warmupMs=100,
+                dispatchLagMs={"p99": 0.1}, scheduledLatencyMs={"p99": scheduled})
+
+
+def fixed_report(pairs, baseline="nginx"):
+    return {
+        "baseline": baseline, "direct": dict(paced(), host="origin"),
+        "parameters": {"rounds": len(pairs), "rate": 1000, "windowMs": 1000, "warmupMs": 100},
+        "fixed": [dict(paced(p99), host=h, round=n)
+                  for n, pair in enumerate(pairs, 1)
+                  for h, p99 in zip((baseline, "gatepine"), pair)],
+        "gatepineMetrics": {"errors": 0}, "referenceMetrics": {"errors": 0},
+    }
+
+
+class FixedRateTests(unittest.TestCase):
+    def test_modes_are_exclusive_and_each_lane_gets_a_slot(self):
+        self.assertIsNone(run.parse_args([])[0].rate)
+        self.assertEqual(run.planned(333, 101), 34)
+        self.assertEqual(run.parse_args(["--rate", "2000", "--require-p99"])[0].rate, 2000)
+        for flags in (["--require-p99"], ["--rate", "100", "--require-throughput"],
+                      ["--rate", "99"], ["--rate", "20001"],
+                      ["--rate", "100", "--concurrency", "1,64"],
+                      ["--rate", "100", "--window-ms", "100"]):
+            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    run.parse_args(flags)
+
+    def test_schedule_to_finish_not_wire_or_rounded_ratio_controls_the_gate(self):
+        data = fixed_report([(0.5, 0.6), (2.5, 3)])
+        run.summarize_fixed(data)
+        self.assertTrue(data["fixedP99WithinLimit"])
+        self.assertEqual(data["median"]["gatepine"]["fixedScheduledP99Ms"], 1.8)
+        data = fixed_report([(30, 36.001)])
+        run.summarize_fixed(data)
+        self.assertEqual(data["ratio"]["fixedScheduledP99Ms"], 1.2)
+        self.assertEqual(data["ratio"]["fixedP99Ms"], 1.0)
+        self.assertFalse(data["fixedP99WithinLimit"])
+
+    def test_empty_and_missed_windows_never_disappear_from_the_median(self):
+        data = fixed_report([(1, 1), (1, 1)])
+        data["fixed"][1].update(errors=1000, notDispatched=1000, dispatched=0, rps=0,
+                                latencyMs={"p99": None}, scheduledLatencyMs={"p99": None},
+                                dispatchLagMs={"p99": None})
+        run.summarize_fixed(data)
+        self.assertIsNone(data["median"]["gatepine"]["fixedScheduledP99Ms"])
+        self.assertIsNone(data["ratio"]["fixedP99Ms"])
+        self.assertEqual(data["median"]["gatepine"]["notDispatched"], 1000)
+        self.assertFalse(data["errorFree"])
+        self.assertTrue(data["overloaded"])
+        self.assertFalse(data["fixedP99WithinLimit"])
+
+    def test_direct_warmup_reference_and_drain_affect_eligibility(self):
+        for change, overloaded, error_free in [
+                (dict(warmupSuccess=99, warmupErrors=1, warmupIoErrors=1), False, False),
+                (dict(warmupSuccess=99, warmupErrors=1, warmupNotDispatched=1), True, False),
+                (dict(ms=1100.001), True, True), (dict(warmupMs=110.01), True, True)]:
+            data = fixed_report([(1, 1)])
+            data["direct"].update(change)
+            run.summarize_fixed(data)
+            self.assertEqual(data["overloaded"], overloaded)
+            self.assertEqual(data["errorFree"], error_free)
+            self.assertFalse(data["fixedP99WithinLimit"])
+        data = fixed_report([(1, 1)], "reference")
+        data["referenceMetrics"]["errors"] = 1
+        run.summarize_fixed(data)
+        self.assertFalse(data["errorFree"])
+        self.assertFalse(data["fixedP99WithinLimit"])
+
+    def test_fixed_samples_require_complete_slots_and_pairs(self):
+        data = fixed_report([(1, 1)])
+        data["fixed"][1]["dispatched"] -= 1
+        with self.assertRaisesRegex(ValueError, "count mismatch"):
+            run.summarize_fixed(data)
+        data["fixed"].pop()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            run.summarize_fixed(data)
+
+    def test_cli_fixed_rate_uses_internal_targets_and_preserves_exit_status(self):
+        hosts = []
+
+        def docker(*args, **kwargs):
+            if args[:2] == ("image", "inspect"):
+                return json.dumps([{"Id": args[2], "Os": "linux", "Architecture": "amd64"}])
+            if args[:2] == ("run", "-d"):
+                self.assertIn("--pull=never", args)
+                self.assertIn("--network", args)
+                self.assertNotIn("-p", args)
+                return args[args.index("--network-alias") + 1]
+            if args[0] == "inspect":
+                return args[-1]
+            if args[:3] == ("exec", "client", "/bench/load"):
+                self.assertEqual(args[5:], ("origin:9001", "4", "16", "100", "1000", "1000"))
+                hosts.append(args[4])
+                return json.dumps(paced(1.3 if args[4] == "gatepine:8080" else 1))
+            return ""
+
+        for required in (True, False):
+            argv = ["run.py", "--rate", "1000", "--rounds", "2",
+                    "--warmup-ms", "100", "--window-ms", "1000"]
+            if required:
+                argv.append("--require-p99")
+            hosts.clear()
+            stdout = io.StringIO()
+            metrics = lambda: dict(errors=0, requests=2200, rssBytes=123)
+            with patch.object(run, "docker", docker), patch.object(sys, "argv", argv), \
+                    patch.object(run, "configure", return_value=("local", metrics)), \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(run.main(), int(required))
+            data = json.loads(stdout.getvalue())
+            self.assertEqual(data["mode"], "fixed")
+            self.assertNotIn("throughput", data)
+            self.assertFalse(data["fixedP99WithinLimit"])
+            self.assertEqual(hosts, ["origin:9000", "nginx:8080", "gatepine:8080",
+                                     "gatepine:8080", "nginx:8080"])
+
+    @unittest.skipUnless(shutil.which("rustc"), "native client requires rustc")
+    def test_native_client_measures_loopback_and_rejects_a_bad_body(self):
+        class Origin(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n" + self.server.body)
+
+        class Stats(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.sendall(bytes(8))
+
+        with contextlib.ExitStack() as stack:
+            binary = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "load"
+            subprocess.run(["rustc", "--edition=2024", run.ROOT / "load.rs", "-o", binary],
+                           check=True, timeout=60)
+            origin = running_server(stack, http.server.ThreadingHTTPServer, Origin)
+            stats = running_server(stack, socketserver.TCPServer, Stats)
+            for content in (b"pong", b"oops"):
+                origin.body = content
+                cmd = [binary, "client", "%s:%s" % origin.server_address,
+                       "%s:%s" % stats.server_address, "4", "2", "100", "100", "100"]
+                row = json.loads(subprocess.check_output(cmd, timeout=15))
+                self.assertEqual(row["requests"], 10)
+                self.assertEqual(row["dispatched"] + row["notDispatched"], 10)
+                self.assertEqual(row["warmupErrors"] + row["warmupSuccess"], 10)
+                self.assertGreaterEqual(row["ms"], 100)
+                if content == b"pong":
+                    self.assertGreater(row["rps"], 0)
+                    self.assertGreaterEqual(row["scheduledLatencyMs"]["p99"], row["latencyMs"]["p99"])
+                else:
+                    self.assertEqual(row["errors"], 10)
+                    self.assertGreater(row["incorrectReplies"], 0)
+                    self.assertIsNone(row["scheduledLatencyMs"]["p99"])
+                    self.assertEqual(row["rps"], 0)
 
 
 class NativeComparisonTests(unittest.TestCase):

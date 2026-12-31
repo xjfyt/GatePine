@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HTTP/1.1 throughput comparison with parallel native Rust fixtures, no host ports."""
+"""HTTP/1.1 throughput or fixed-rate comparison with isolated native Rust fixtures."""
 import argparse
 import datetime as dt
 import itertools
@@ -136,6 +136,80 @@ def summarize(report):
         report["medianAtLeastReference"] = report["medianAtLeastBaseline"]
 
 
+def planned(rate, milliseconds):
+    return (rate * milliseconds + 999) // 1000
+
+
+def summarize_fixed(report):
+    """A missed deadline remains in the denominator, including on the direct path."""
+    params = report["parameters"]
+    baseline = report["baseline"]
+    if baseline not in ("nginx", "reference") or report["direct"]["host"] != "origin":
+        raise ValueError("unexpected comparison host")
+    hosts = (baseline, "gatepine")
+    rows = report["fixed"]
+    expected = {(host, n) for host in hosts for n in range(1, params["rounds"] + 1)}
+    if len(rows) != len(expected) or {(s["host"], s["round"]) for s in rows} != expected:
+        raise ValueError("incomplete or duplicate fixed-rate round set")
+    measured = planned(params["rate"], params["windowMs"])
+    warm = planned(params["rate"], params["warmupMs"])
+    warnings = report["warnings"] = []
+    overloaded = False
+    error_free = not any(report[h + "Metrics"]["errors"] for h in hosts if h != "nginx")
+    for row in [report["direct"], *rows]:
+        if (row["requests"] != measured or row["dispatched"] + row["notDispatched"] != measured
+                or row["warmupSuccess"] + row["warmupErrors"] != warm
+                or row["errors"] != row["ioErrors"] + row["incorrectReplies"] + row["notDispatched"]
+                or row["warmupErrors"] != sum(row[key] for key in (
+                    "warmupIoErrors", "warmupIncorrectReplies", "warmupNotDispatched"))):
+            raise ValueError("fixed-rate count mismatch")
+        for field, count in (("latencyMs", measured - row["errors"]),
+                             ("scheduledLatencyMs", measured - row["errors"]),
+                             ("dispatchLagMs", row["dispatched"])):
+            if count < 0 or (row[field]["p99"] is None) != (count == 0):
+                raise ValueError("inconsistent fixed-rate percentile")
+        label = f'{row["host"]} round {row.get("round", "direct")}'
+        row["overloaded"] = bool(
+            row["notDispatched"] or row["warmupNotDispatched"]
+            or row["ms"] * 10 > params["windowMs"] * 11
+            or row["warmupMs"] * 10 > params["warmupMs"] * 11)
+        if row["overloaded"]:
+            overloaded = True
+            warnings.append(f"{label} missed slots or exceeded a window by more than 10%")
+        if (row["dispatchLagMs"]["p99"] or 0) > 1:
+            warnings.append(f"{label} dispatch P99 above 1 ms. Check client scheduling.")
+        if row["errors"] or row["warmupErrors"]:
+            error_free = False
+
+    values = report["median"] = {}
+    for host in hosts:
+        samples = [s for s in rows if s["host"] == host]
+        totals = values[host] = {
+            "fixedRps": statistics.median(s["rps"] for s in samples),
+            "bodyMiBps": statistics.median(s["bodyMiBps"] for s in samples),
+            "measuredSuccess": sum(s["requests"] - s["errors"] for s in samples),
+            "measuredErrors": sum(s["errors"] for s in samples),
+            "notDispatched": sum(s["notDispatched"] for s in samples),
+            "warmupErrors": sum(s["warmupErrors"] for s in samples),
+            "originConnectionsAdded": sum(s["originConnectionsAdded"] for s in samples),
+        }
+        for name, field in (("fixedP99Ms", "latencyMs"),
+                            ("fixedScheduledP99Ms", "scheduledLatencyMs"),
+                            ("fixedLagP99Ms", "dispatchLagMs")):
+            tails = [s[field]["p99"] for s in samples]
+            totals[name] = None if None in tails else statistics.median(tails)
+    report["ratio"] = {key: ratio(values["gatepine"][key], values[baseline][key])
+                       for key in ("fixedRps", "fixedP99Ms", "fixedScheduledP99Ms", "fixedLagP99Ms")}
+    report["errorFree"] = error_free
+    report["overloaded"] = overloaded
+    # Compare twice the median in integer microseconds, including for even rounds.
+    # The rounded display ratio must never turn a near miss into a pass.
+    current, base = (values[h]["fixedScheduledP99Ms"] for h in ("gatepine", baseline))
+    report["fixedP99WithinLimit"] = (
+        error_free and not overloaded and current is not None and base is not None and base > 0
+        and round(current * 2000) * 5 <= round(base * 2000) * 6)
+
+
 def affinity(args, role):
     if not args.pin_cpus:
         return LIMITS
@@ -157,6 +231,12 @@ def compare(args, size, concurrency, images, volume):
                              "concurrency": concurrency, "rounds": args.rounds,
                              "warmupMs": args.warmup_ms, "windowMs": args.window_ms},
               "limits": {"cpus": workers, "memoryMiB": 512, "pinCpus": args.pin_cpus}, "throughput": []}
+    mode = "throughput"
+    if args.rate is not None:
+        mode = "fixed"
+        report["mode"] = mode
+        report["parameters"].update(rate=args.rate, maxDispatchLagMs=100)
+        report[mode] = report.pop("throughput")
 
     def launch(name, image, flags, *command, env=None):
         names[name] = docker("run", "-d", *affinity(args, name), "--network", network, "--network-alias", name,
@@ -167,9 +247,11 @@ def compare(args, size, concurrency, images, volume):
 
     def measure(host):
         port = 9000 if host == "origin" else 8080
+        rate = () if args.rate is None else (str(args.rate),)
         result = docker("exec", names["client"], "/bench/load", "client", f"{ips[host]}:{port}",
                         f"{ips['origin']}:9001", str(size), str(concurrency), str(args.warmup_ms),
-                        str(args.window_ms), timeout=(args.warmup_ms + args.window_ms) // 1000 + 45)
+                        str(args.window_ms), *rate,
+                        timeout=(args.warmup_ms + args.window_ms) // 1000 + 45)
         return {"host": host, **json.loads(result)}
 
     try:
@@ -205,12 +287,15 @@ def compare(args, size, concurrency, images, volume):
         for n in range(args.rounds):
             for host in (("gatepine", baseline) if n % 2 else (baseline, "gatepine")):
                 row = {"round": n + 1, **measure(host)}
-                report["throughput"].append(row)
+                report[mode].append(row)
                 print(json.dumps(row), file=sys.stderr, flush=True)
         for host, read in metrics.items():
             snapshot = read()
             report[host + "Metrics"] = {key: snapshot[key] for key in ("requests", "errors", "rssBytes")}
-        summarize(report)
+        if mode == "fixed":
+            summarize_fixed(report)
+        else:
+            summarize(report)
         return report
     finally:
         try:
@@ -238,6 +323,10 @@ def parse_args(argv):
     parser.add_argument("--response-bytes", default="4", help="1..1048576, comma separated")
     parser.add_argument("--concurrency", default="16", help="1..64, comma separated")
     parser.add_argument("--require-throughput", action="store_true")
+    parser.add_argument("--rate", type=int,
+                        help="fixed arrivals/s across all lanes (100..20000) instead of saturation")
+    parser.add_argument("--require-p99", action="store_true",
+                        help="require fixed scheduled P99 median <= 1.2x baseline")
     args = parser.parse_args(argv)
     if args.pin_cpus is not None:
         cpus = args.pin_cpus.split(",")
@@ -266,6 +355,15 @@ def parse_args(argv):
     sizes, levels = values(args.response_bytes, 1048576), values(args.concurrency, 64)
     if len(sizes) * len(levels) > 16:
         parser.error("use at most 16 combinations")
+    if args.rate is not None:
+        if not 100 <= args.rate <= 20000:
+            parser.error("--rate requires 100..20000 total arrivals/s")
+        if args.require_throughput:
+            parser.error("--require-throughput applies only to saturation")
+        if planned(args.rate, min(args.warmup_ms, args.window_ms)) < max(levels):
+            parser.error("both warmup and measured windows need at least one slot per lane")
+    elif args.require_p99:
+        parser.error("--require-p99 requires --rate")
     return args, sizes, levels
 
 
@@ -292,6 +390,9 @@ def main():
             docker("rm", "-f", *builders, timeout=30)
         docker("volume", "rm", volume)
     print(json.dumps(cases[0] if len(cases) == 1 else {"cases": cases}, indent=2))
+    if args.rate is not None:
+        return int(any(not r["errorFree"] or r["overloaded"]
+                       or args.require_p99 and not r["fixedP99WithinLimit"] for r in cases))
     return int(any(not r["errorFree"] or args.require_throughput and not r["medianAtLeastBaseline"]
                    for r in cases))
 

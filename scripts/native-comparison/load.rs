@@ -258,6 +258,212 @@ struct Window {
     span: Duration,
 }
 
+// The open-loop schedule is independent of completions. Represent the backlog
+// by a slot index, never by a queue of allocated requests.
+const MAX_LAG: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy)]
+struct Schedule {
+    start: Instant,
+    span: Duration,
+    rate: u64,
+}
+
+impl Schedule {
+    fn count(&self) -> u64 {
+        (self.rate * self.span.as_millis() as u64).div_ceil(1000)
+    }
+    fn due(&self, slot: u64) -> Instant {
+        self.start + Duration::from_nanos(slot * 1_000_000_000 / self.rate)
+    }
+}
+
+// Fixed mode is limited to 20,000 arrivals/s × 30 s. Keep exact microseconds
+// until all requests drain so outliers need no clipping or hot-path sorting.
+#[derive(Default)]
+struct Fixed {
+    connections: u64,
+    missed: u64,
+    io_errors: u64,
+    invalid: u64,
+    last: Option<Instant>,
+    lag: Vec<u64>,
+    wire: Vec<u64>,
+    scheduled: Vec<u64>,
+}
+
+fn micros(duration: Duration) -> u64 {
+    duration.as_nanos().div_ceil(1000) as u64
+}
+
+fn sleep_until(due: Instant) {
+    if let Some(wait) = due.checked_duration_since(Instant::now()) {
+        thread::sleep(wait);
+    }
+}
+
+fn percentiles(samples: &mut [u64]) -> String {
+    samples.sort_unstable();
+    let p = |percent: usize| {
+        if samples.is_empty() {
+            return "null".to_owned();
+        }
+        let index = (samples.len() * percent).div_ceil(100) - 1;
+        format!("{:.3}", samples[index] as f64 / 1000.)
+    };
+    format!(r#"{{"p50":{},"p95":{},"p99":{}}}"#, p(50), p(95), p(99))
+}
+
+impl Fixed {
+    fn admit(&mut self, due: Instant, start: Instant) -> bool {
+        let late = start.duration_since(due) > MAX_LAG;
+        self.missed += u64::from(late);
+        !late
+    }
+    fn errors(&self) -> u64 {
+        self.missed + self.io_errors + self.invalid
+    }
+    fn elapsed(&self, plan: Schedule) -> Duration {
+        plan.span
+            .max(self.last.unwrap_or(plan.start).duration_since(plan.start))
+    }
+    fn merge(&mut self, part: Self) {
+        self.connections += part.connections;
+        self.missed += part.missed;
+        self.io_errors += part.io_errors;
+        self.invalid += part.invalid;
+        self.last = self.last.max(part.last);
+        self.lag.extend(part.lag);
+        self.wire.extend(part.wire);
+        self.scheduled.extend(part.scheduled);
+    }
+}
+
+impl Lane {
+    fn paced(&mut self, body: &[u8], plan: Schedule, first: u64, next: &AtomicU64) -> Fixed {
+        let mut row = Fixed::default();
+        let mut slot = first;
+        while slot < plan.count() {
+            let due = plan.due(slot);
+            sleep_until(due);
+            let start = Instant::now();
+            if row.admit(due, start) {
+                let reply = self.request(body);
+                let end = Instant::now();
+                row.last = Some(end);
+                row.lag.push(micros(start.duration_since(due)));
+                match reply {
+                    Ok(()) => {
+                        row.wire.push(micros(end.duration_since(start)));
+                        row.scheduled.push(micros(end.duration_since(due)));
+                    }
+                    Err(err) => {
+                        self.stream = None;
+                        if err.kind() == io::ErrorKind::InvalidData {
+                            row.invalid += 1;
+                        } else {
+                            row.io_errors += 1;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+            slot = next.fetch_add(1, Relaxed);
+        }
+        row.connections = std::mem::take(&mut self.connections);
+        row
+    }
+}
+
+fn measure_fixed(w: Window, rate: u64) -> io::Result<()> {
+    assert!((1..=64).contains(&w.concurrency) && (100..=20_000).contains(&rate));
+    assert!((100..=30_000).contains(&w.span.as_millis()));
+    assert!((100..=10_000).contains(&w.warm.as_millis()));
+    let body = Arc::new(payload(w.size));
+    let ready = Arc::new(Barrier::new(w.concurrency + 1));
+    let mut lanes = Vec::new();
+    let n = w.concurrency as u64;
+    let warm_next = Arc::new(AtomicU64::new(n));
+    let run_next = Arc::new(AtomicU64::new(n));
+    for first in 0..n {
+        let (tx, rx) = mpsc::channel();
+        let body = body.clone();
+        let ready = ready.clone();
+        let warm_next = warm_next.clone();
+        let run_next = run_next.clone();
+        let handle = thread::spawn(move || {
+            let mut lane = Lane::new(w.addr, body.len());
+            ready.wait();
+            let warm = lane.paced(&body, rx.recv().unwrap(), first, &warm_next);
+            ready.wait();
+            let row = lane.paced(&body, rx.recv().unwrap(), first, &run_next);
+            (warm, row)
+        });
+        lanes.push((tx, handle));
+    }
+    let begin = |span| {
+        let plan = Schedule {
+            start: Instant::now() + Duration::from_millis(20),
+            span,
+            rate,
+        };
+        assert!(plan.count() >= n);
+        for (tx, _) in &lanes {
+            tx.send(plan).unwrap();
+        }
+        sleep_until(plan.start + plan.span);
+        plan
+    };
+    ready.wait();
+    let warm = begin(w.warm);
+    ready.wait();
+    let before = opened(w.stats)?;
+    let plan = begin(w.span);
+    let mut preheat = Fixed::default();
+    let mut row = Fixed::default();
+    for (_, thread) in lanes {
+        let (pre, part) = thread.join().unwrap();
+        preheat.merge(pre);
+        row.merge(part);
+    }
+    let after = opened(w.stats)?;
+    for (counts, scheduled) in [(&preheat, warm), (&row, plan)] {
+        assert_eq!(counts.wire.len() as u64 + counts.errors(), scheduled.count());
+        assert_eq!(counts.lag.len() as u64 + counts.missed, scheduled.count());
+    }
+    let seconds = row.elapsed(plan).as_secs_f64();
+    let rps = row.wire.len() as f64 / seconds;
+    println!(
+        concat!(
+            r#"{{"requests":{},"dispatched":{},"notDispatched":{},"errors":{},"ioErrors":{},"incorrectReplies":{},"#,
+            r#""warmupSuccess":{},"warmupErrors":{},"warmupNotDispatched":{},"warmupIoErrors":{},"warmupIncorrectReplies":{},"warmupMs":{:.6},"#,
+            r#""clientConnectionsAdded":{},"originConnectionsAdded":{},"ms":{:.6},"rps":{:.3},"bodyMiBps":{:.4},"#,
+            r#""latencyMs":{},"scheduledLatencyMs":{},"dispatchLagMs":{}}}"#
+        ),
+        plan.count(),
+        row.lag.len(),
+        row.missed,
+        row.errors(),
+        row.io_errors,
+        row.invalid,
+        preheat.wire.len(),
+        preheat.errors(),
+        preheat.missed,
+        preheat.io_errors,
+        preheat.invalid,
+        preheat.elapsed(warm).as_secs_f64() * 1000.,
+        row.connections,
+        after - before,
+        seconds * 1000.,
+        rps,
+        rps * w.size as f64 / 1048576.,
+        percentiles(&mut row.wire),
+        percentiles(&mut row.scheduled),
+        percentiles(&mut row.lag)
+    );
+    Ok(())
+}
+
 fn measure(w: Window) -> io::Result<()> {
     assert!((1..=64).contains(&w.concurrency));
     let body = Arc::new(payload(w.size));
@@ -328,14 +534,20 @@ fn main() -> io::Result<()> {
     let size = args[4].parse().unwrap();
     match args[1].as_str() {
         "origin" => origin(TcpListener::bind(addr)?, TcpListener::bind(stats)?, size),
-        "client" => measure(Window {
-            addr,
-            stats,
-            size,
-            concurrency: args[5].parse().unwrap(),
-            warm: Duration::from_millis(args[6].parse().unwrap()),
-            span: Duration::from_millis(args[7].parse().unwrap()),
-        }),
+        "client" => {
+            let w = Window {
+                addr,
+                stats,
+                size,
+                concurrency: args[5].parse().unwrap(),
+                warm: Duration::from_millis(args[6].parse().unwrap()),
+                span: Duration::from_millis(args[7].parse().unwrap()),
+            };
+            match args.get(8) {
+                Some(rate) => measure_fixed(w, rate.parse().unwrap()),
+                None => measure(w),
+            }
+        }
         _ => unreachable!(),
     }
 }
@@ -343,6 +555,44 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_schedule_uses_global_slots_and_never_rounds_down_the_last_arrival() {
+        let start = Instant::now();
+        let plan = Schedule {
+            start,
+            span: Duration::from_millis(101),
+            rate: 333,
+        };
+        assert_eq!(plan.count(), 34);
+        assert_eq!(plan.due(0), start);
+        assert!(plan.due(33) < start + plan.span);
+        assert!(plan.due(34) >= start + plan.span);
+        assert_eq!(plan.due(333), start + Duration::from_secs(1));
+        let mut row = Fixed::default();
+        assert!(row.admit(start, start + MAX_LAG));
+        assert!(!row.admit(start, start + MAX_LAG + Duration::from_nanos(1)));
+        assert_eq!(row.missed, 1);
+        assert_eq!(row.elapsed(plan), plan.span);
+        row.last = Some(start + Duration::from_millis(112));
+        assert_eq!(row.elapsed(plan), Duration::from_millis(112));
+    }
+
+    #[test]
+    fn fixed_percentiles_use_exact_ranks_including_empty_and_long_samples() {
+        assert_eq!(
+            percentiles(&mut []),
+            r#"{"p50":null,"p95":null,"p99":null}"#
+        );
+        let mut samples = vec![1; 100];
+        samples[0] = 9_000_002;
+        samples[1] = 9_000_001;
+        assert_eq!(
+            percentiles(&mut samples),
+            r#"{"p50":0.001,"p95":0.001,"p99":9000.001}"#
+        );
+        assert_eq!(micros(Duration::from_nanos(1001)), 2);
+    }
 
     #[test]
     fn verifies_real_responses_and_reuses_connection() {
