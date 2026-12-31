@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ArrowUpRight, Gauge, Layers3, Pencil, Plus, Search, ShieldCheck, SlidersHorizontal, Trash2 } from 'lucide-vue-next'
+import { ArrowUpRight, Gauge, Globe2, Info, Layers3, Pencil, Plus, Search, ShieldCheck, SlidersHorizontal, Trash2 } from 'lucide-vue-next'
 import Pager from './Pager.vue'
 import type { Context, Policy } from '../../types'
 import Dialog from './Dialog.vue'
 import PolicyHeaders from './PolicyHeaders.vue'
+import PolicyCors from './PolicyCors.vue'
+import { corsConflict, corsDraft, corsFields, parseAddresses, policyOrigins } from './PolicyRules'
 import { usePage, matches, message } from './shared'
 
 const props = defineProps<{ ctx: Context }>()
@@ -13,9 +15,10 @@ const readOnly = computed(() => props.ctx.role === 'viewer')
 const keyword = ref('')
 const group = ref('')
 const fields = [
-  { id: 'access', icon: ShieldCheck, title: '访问控制', detail: 'IP 白名单与 API Key' },
+  { id: 'access', icon: ShieldCheck, title: '访问控制', detail: 'IP 黑白名单与 API Key' },
   { id: 'limits', icon: Gauge, title: '流量限制', detail: '请求速率与正文大小' },
-  { id: 'headers', icon: SlidersHorizontal, title: '跨域与请求头', detail: 'CORS 与双向头改写' },
+  { id: 'cors', icon: Globe2, title: '跨域 CORS', detail: '多来源、凭据与预检' },
+  { id: 'headers', icon: SlidersHorizontal, title: '头改写', detail: '请求头和响应头' },
   { id: 'routes', icon: Layers3, title: '绑定路由', detail: '选择策略作用范围' },
 ]
 const section = ref('access')
@@ -29,6 +32,7 @@ type HeaderRow = { name: string; value: string }
 const request = ref<HeaderRow[]>([])
 const response = ref<HeaderRow[]>([])
 const ipText = ref('')
+const denyText = ref('')
 function blank(): Policy {
   return {
     id: '', allowIps: [], ratePerSecond: 0, maxBodyBytes: 0, apiKeyEnv: '',
@@ -36,12 +40,15 @@ function blank(): Policy {
   }
 }
 const form = ref(blank())
+const cors = ref(corsDraft(form.value))
 
 function features(p: Policy) {
+  const origins = policyOrigins(p)
   return [
-    p.allowIps.length && 'IP 白名单', p.apiKeyEnv && 'API Key',
+    p.allowIps.length && 'IP 白名单', p.denyIps?.length && 'IP 黑名单', p.apiKeyEnv && 'API Key',
     p.ratePerSecond && p.ratePerSecond + ' 次/秒', p.maxBodyBytes && '正文限制',
-    p.corsOrigin && 'CORS', Object.keys(p.requestHeaders).length && '请求头',
+    origins.length && (origins[0] === '*' ? 'CORS · 所有来源' : 'CORS · ' + origins.length + ' 个来源'),
+    p.corsCredentials && '允许凭据', Object.keys(p.requestHeaders).length && '请求头',
     Object.keys(p.responseHeaders).length && '响应头',
   ].filter((v): v is string => typeof v === 'string' && !!v)
 }
@@ -59,7 +66,7 @@ const rows = computed(() => config.value.policies.map(policy => ({
   policy, tags: features(policy), routes: routesByPolicy.value.get(policy.id) || [],
 })).filter(({ policy, tags, routes }) =>
   (!group.value || group.value === (routes.length ? 'used' : 'unused')) &&
-  matches(keyword.value, policy.id, ...tags, ...routes)
+  matches(keyword.value, policy.id, ...tags, ...routes, ...policyOrigins(policy), ...policy.allowIps, ...(policy.denyIps ?? []))
 ))
 watch(routeFilter, () => { shownRoutes.value = 50 })
 const eligible = computed(() => {
@@ -76,6 +83,9 @@ function open(source?: Policy, tab = 'access') {
   section.value = tab
   ipText.value = form.value.allowIps.join('\n')
   const pairs = (headers: Record<string, string>) => Object.entries(headers).map(([name, value]) => ({ name, value }))
+  denyText.value = (form.value.denyIps ?? []).join('\n')
+  cors.value = corsDraft(form.value)
+  if (!source && tab==='cors') cors.value.mode='specific'
   request.value = pairs(form.value.requestHeaders)
   response.value = pairs(form.value.responseHeaders)
   routeFilter.value = ''
@@ -97,22 +107,6 @@ function remove() {
 }
 watch([config, () => props.ctx.revision], () => { dialog.value = undefined })
 
-function validNetwork(input: string) {
-  const [address, bits, ...extra] = input.split('/')
-  const v6 = address.includes(':')
-  if (extra.length || (bits != null && (!/^\d{1,3}$/.test(bits) || +bits > (v6 ? 128 : 32)))) return false
-  if (v6) {
-    if (!/^[0-9a-f:.]+$/i.test(address)) return false
-    try { new URL('http://[' + address + ']/'); return true } catch { return false }
-  }
-  const octets = address.split('.')
-  return octets.length === 4 && octets.every(v => /^(0|[1-9]\d{0,2})$/.test(v) && +v < 256)
-}
-function validOrigin(origin: string) {
-  if (!origin || origin === '*') return true
-  if (!/^https?:\/\/[^\s/?#@*\\]+$/.test(origin)) return false
-  try { return new URL(origin).origin === origin } catch { return false }
-}
 function headers(rows: HeaderRow[], label: string) {
   if (rows.length > 32) throw Error(label + '最多 32 项')
   const map = new Map<string, string>()
@@ -140,33 +134,34 @@ function save() {
     const index = config.value.policies.findIndex(item => item.id === p.id)
     if (index < 0 && config.value.policies.length >= 4096) throw Error('策略数量已达 4096 项上限')
     if (index >= 0 && !sourceId.value) throw Error('已存在同名策略')
-    p.allowIps = [...new Set(ipText.value.split(/[\s,，]+/).filter(Boolean))]
-    if (p.allowIps.length > 256) throw Error('IP 白名单最多允许 256 项')
-    const invalid = p.allowIps.find(ip => !validNetwork(ip))
-    if (invalid) throw Error('无效的 IP 或网段 ' + invalid)
+    p.allowIps = parseAddresses(ipText.value, 'IP 白名单')
+    p.denyIps = parseAddresses(denyText.value, 'IP 黑名单')
     if (p.apiKeyEnv && !/^GATEPINE_KEY_[A-Z0-9_]{1,115}$/.test(p.apiKeyEnv)) throw Error('密钥引用应以 GATEPINE_KEY_ 开头，仅限大写字母、数字和下划线，最多 128 位')
     tab = 'limits'
     if (!Number.isInteger(p.ratePerSecond) || p.ratePerSecond < 0 || p.ratePerSecond > 1000000) throw Error('每秒请求数需为 0–1000000 的整数')
     if (!Number.isSafeInteger(p.maxBodyBytes) || p.maxBodyBytes < 0 || p.maxBodyBytes > 17179869184) throw Error('正文上限需为非负整数，最多 16 GiB')
+    tab = 'cors'
+    Object.assign(p, corsFields(cors.value))
     tab = 'headers'
-    if (p.corsOrigin.length > 512 || !validOrigin(p.corsOrigin)) throw Error('请用 * 或小写 HTTP(S) 源，省略默认端口、路径与尾斜线')
     p.requestHeaders = headers(request.value, '请求头')
     p.responseHeaders = headers(response.value, '响应头')
     if (!features(p).length) { tab = section.value; throw Error('请至少配置一项策略规则') }
     tab = 'routes'
     const selected = new Set(bound.value)
     const policies = new Map(config.value.policies.map(item => [item.id, item]))
+    const checked = new Set<string>()
     for (const route of eligible.value) {
       if (!selected.has(route.id)) continue
       const existing = route.policyIds.filter(id => id !== p.id)
       if (existing.length >= 16) throw Error('路由 ' + route.id + ' 最多可绑定 16 项策略')
       for (const id of existing) {
         const rule = policies.get(id)
-        if (!rule) continue
+        if (!rule || checked.has(id)) continue
+        checked.add(id)
         if (p.apiKeyEnv && rule.apiKeyEnv && rule.apiKeyEnv !== p.apiKeyEnv)
           throw Error('路由 ' + route.id + ' 的策略 ' + id + ' 已指定另一 API Key')
-        if (p.corsOrigin && rule.corsOrigin && rule.corsOrigin !== p.corsOrigin)
-          throw Error('路由 ' + route.id + ' 的策略 ' + id + ' 已指定另一跨域来源')
+        if (corsConflict(p, rule))
+          throw Error('路由 ' + route.id + ' 的策略 ' + id + ' 的跨域规则不同，请先统一设置')
       }
     }
     if (index >= 0) config.value.policies[index] = p
@@ -197,7 +192,7 @@ const { page, visible } = usePage(keyword, group)
       </select>
       <button v-if="!readOnly" type="button" class="op-btn primary" @click="open()"><Plus :size="16" />新建策略</button>
     </div>
-    <div v-if="rows.length" class="ops-scroll">
+    <div v-if="rows.length" class="ops-scroll op-mobile-list">
       <table>
         <thead><tr><th>策略标识</th><th>已配置规则</th><th>绑定路由</th><th>操作</th></tr></thead>
         <tbody>
@@ -237,7 +232,7 @@ const { page, visible } = usePage(keyword, group)
   </div>
 
   <Dialog v-if="dialog === 'edit'" wide :title="readOnly ? '策略详情' : sourceId ? '编辑策略' : '新建策略'"
-    subtitle="每项规则独立启用。保存到草案后，需发布配置才会生效。"
+    subtitle="策略保存到草案，发布后生效。"
     :submit="readOnly ? undefined : '保存到草案'" :error="error" @submit="save" @close="dialog = undefined">
     <label>策略标识<input v-model.trim="form.id" :readonly="readOnly || !!sourceId" maxlength="64" placeholder="portal-access"></label>
     <div class="policy-tabs" role="group" aria-label="策略设置">
@@ -245,10 +240,17 @@ const { page, visible } = usePage(keyword, group)
         @click="section = tab.id"><component :is="tab.icon" :size="14" />{{ tab.title }}{{ tab.id === 'routes' ? ' · ' + bound.length : '' }}</button>
     </div>
     <template v-if="section === 'access'">
-      <label>IP 白名单
-        <textarea v-model="ipText" :readonly="readOnly" :spellcheck="false" rows="4" placeholder="192.168.10.0/24&#10;2001:db8::1"></textarea>
-        <span class="ops-tip">每行一个 IP 或 CIDR。按直连地址判断，留空则不限来源。</span>
-      </label>
+      <div class="ops-grid">
+        <label>IP 白名单
+          <textarea v-model="ipText" :readonly="readOnly" :spellcheck="false" rows="4" placeholder="192.168.10.0/24&#10;2001:db8::1"></textarea>
+          <span class="ops-tip">留空时接受黑名单以外的全部地址。</span>
+        </label>
+        <label>IP 黑名单
+          <textarea v-model="denyText" :readonly="readOnly" :spellcheck="false" rows="4" placeholder="192.168.10.8&#10;2001:db8::8"></textarea>
+          <span class="ops-tip">拒绝匹配的地址，优先于白名单。</span>
+        </label>
+      </div>
+      <div class="policy-tip"><Info :size="15"/><span>按直连客户端 IP 判定。每行一个 IPv4、IPv6 或 CIDR，每份清单最多 256 项。服务上的访问限制仍然生效。</span></div>
       <label>API Key 环境变量
         <input v-model.trim="form.apiKeyEnv" :readonly="readOnly" placeholder="GATEPINE_KEY_PORTAL" maxlength="128" :spellcheck="false">
         <span class="ops-tip">只填服务器环境变量名。客户端使用 X-API-Key 请求头，留空关闭校验。</span>
@@ -261,11 +263,8 @@ const { page, visible } = usePage(keyword, group)
       </div>
       <p class="ops-tip">同一策略绑定的路由共享每秒配额。正文上限作用于单个请求。填 0 表示不限。</p>
     </template>
+    <PolicyCors v-else-if="section === 'cors'" :draft="cors" :read-only="readOnly"/>
     <template v-else-if="section === 'headers'">
-      <label>跨域来源（CORS）
-        <input v-model.trim="form.corsOrigin" :readonly="readOnly" :spellcheck="false" placeholder="https://portal.example.com" maxlength="512">
-        <span class="ops-tip">指定单一来源或 *，不含路径。留空关闭跨域处理。</span>
-      </label>
       <PolicyHeaders label="请求头改写" :rows="request" :read-only="readOnly" />
       <PolicyHeaders label="响应头改写" :rows="response" :read-only="readOnly" />
       <p class="ops-tip">仅配置非敏感字段。禁止填写密钥、Cookie 等凭据与协议控制头。</p>
@@ -296,6 +295,9 @@ const { page, visible } = usePage(keyword, group)
 </template>
 
 <style scoped>
+.policy-tip {display:flex;align-items:flex-start;gap:8px;background:var(--hover);padding:11px 13px;font-size:12px;color:var(--navy);line-height:1.65;border-radius:8px}
+.policy-tip svg {margin-top:2px}
+.ops-grid textarea {font-family:ui-monospace,Consolas,monospace;line-height:1.65}
 .op-btn.policy-bound { color:var(--blue); background:var(--hover); border-color:var(--line) }
 .op-btn.policy-bound:hover { background:var(--soft); border-color:#b8cdf5 }
 .policy-starters { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; width:min(100%,588px); margin-top:14px }
@@ -329,6 +331,11 @@ const { page, visible } = usePage(keyword, group)
   .policy-start { grid-template-columns:auto 1fr auto; align-items:center; padding:12px; gap:0 10px }
   .policy-start-icon { grid-row:span 2; margin:0 }
   .policy-start-arrow { position:static; grid-column:3; grid-row:1 / span 2 }
-  .policy-tabs button { flex:1 1 42% }
+  .policy-tabs button {flex:1 1 29%;font-size:12px;padding:7px 4px;gap:3px}
+}
+@media(max-width:720px) {
+  .ops-scroll td:first-child {grid-column:1/3}
+  .ops-scroll td:nth-child(2) {grid-column:1/3}
+  .ops-scroll td:last-child {justify-self:end}
 }
 </style>
