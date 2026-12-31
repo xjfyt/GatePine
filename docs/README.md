@@ -30,7 +30,7 @@
 | 05 | [证书轮换](./05-maintenance/03-certificates.md) | 外部签发、证书导入和客户端验证 |
 | 05 | [性能验证](./05-maintenance/04-performance.md) | 本机采样、压测口径与长稳检查 |
 | 05 | [长流负载验证](./05-maintenance/05-stream-bench.md) | 高并发、长时间输出、慢读、取消与换版 |
-| 05 | [Docker 发现](./05-maintenance/06-discovery.md) | 主机侧筛选标签、离线预览与按组同步 |
+| 05 | [Docker 发现](./05-maintenance/06-discovery.md) | 筛选标签、预览、核准范围、按组同步和版本冲突恢复 |
 | 05 | [恢复预检](./05-maintenance/07-recovery.md) | 冷复制、完整性、外部依赖与新目录恢复 |
 | 05 | [固定到达率测试](./05-maintenance/08-fixed-rate.md) | 对比客户端调度、漏发和双方端到端延迟 |
 | 05 | [真实客户端验收](./05-maintenance/09-clients.md) | PostgreSQL、MySQL、Redis 与 SSH 的切换、断开、重连和超时 |

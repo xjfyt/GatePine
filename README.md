@@ -16,7 +16,7 @@ GatePine 是面向自托管网站、API 和内网端口的 Rust 网关。一个�
 - 代理 HTTP/1.1、HTTP/2、HTTPS、WebSocket、SSE、gRPC、TCP、UDP 和基于 SNI 的 TLS 透传。
 - 给服务、路由和策略添加中文备注，配置 IP 与 CIDR 黑白名单、跨域、前缀重写与重定向。按权重和主备调度上游。可精确匹配单一接口，按百分比或[可信来源稳定灰度](./docs/03-config/06-affinity.md)，按需保持上游节点。
 - 按服务、接口和路由查看流量与错误。区分 HTTP 耗时、TCP、UDP、TLS 和 WebSocket 会话时长，按传输进度查看长流的分钟流量，可选[跨重启小时合计](./docs/05-maintenance/12-hourly.md)，从日志核对 gRPC 业务结果。
-- 在[服务管理](./docs/11-hosts/05-service.md)配置探活 Host、单次尝试时限和节点排空。可用[离线容器发现](./docs/05-maintenance/06-discovery.md)生成草案，无需给网关挂载 Docker 套接字。
+- 在[服务管理](./docs/11-hosts/05-service.md)配置探活 Host、单次尝试时限和节点排空。可用[容器发现](./docs/05-maintenance/06-discovery.md)生成草案，也可在主机上单独批准并启动节点同步。无需给网关挂载 Docker 套接字。
 - 为 HTTP 监听器配置可信前置代理，按服务限制并发和响应体空闲时间。按需生成请求 ID，通过概览区分服务满载、回源超时和上游错误。
 - 在业务策略中按调用方授权，[批量预览绑定与解绑](./docs/11-hosts/11-bindings.md)，限制请求频率和并发数，支持并行轮换凭据、模型别名白名单和已知 Token 软限。
 - 按需安装[独立 Rust 插件](./docs/10-developer-api/04-plugins.md)，对接自己的认证系统、记录用量或演练[点数预留与结算](./docs/10-developer-api/06-credits.md)。默认不启动插件进程，示例不处理真实款项。

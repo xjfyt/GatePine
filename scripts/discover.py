@@ -298,12 +298,27 @@ def write_draft(path, config):
         out.write(b"\n")
 
 
-def publish(api, candidate):
-    op = secrets.token_hex(16)
+def preview_candidate(api, candidate, changes, sync):
+    require(len(json.dumps(candidate, allow_nan=False).encode()) <= MAX_BYTES - 256, "候选配置过大")
+    if api is None:
+        return
+    preview = api("/preview", candidate)
+    require(preview["trustedProxyChanges"] == [] and preview["warnings"] == [],
+            "管理预览有警告，需人工检查")
+    if sync:
+        require(preview["config"] == candidate["config"] and isinstance(preview["changes"], list)
+                and len(preview["changes"]) == len(changes)
+                and all(isinstance(item, str) for item in preview["changes"]),
+                "预览与节点更新不一致")
+
+
+def publish(api, candidate, *, operation_id=None):
+    op = operation_id or secrets.token_hex(16)
     print(f"operationId={op}", file=sys.stderr, flush=True)
     try:
         result = api("/publish", dict(candidate, operationId=op, reason="同步 Docker 服务节点"))
-        require(result["ready"] is True and result["revision"] == candidate["baseRevision"] + 1
+        require(result["ready"] is True and type(result["revision"]) is int
+                and result["revision"] == candidate["baseRevision"] + 1
                 and result["config"] == candidate["config"], "发布结果与预期不一致")
     except (Problem, KeyError, TypeError) as exc:
         cause = str(exc) if isinstance(exc, Problem) else "发布响应不完整"
@@ -332,15 +347,9 @@ def run(args):
     config, changes = plan(base, rows, args.network, args.listener, rules, nets)
     report = {"changes": changes, "preview": "admin" if args.admin else "offline"}
     candidate = {"baseRevision": state.get("revision"), "config": config}
-    require(len(json.dumps(candidate, allow_nan=False).encode()) <= MAX_BYTES - 256, "候选配置过大")
+    preview_candidate(api if args.admin else None, candidate, changes, rules)
     if args.admin:
-        preview = api("/preview", candidate)
-        require(preview["trustedProxyChanges"] == [] and preview["warnings"] == [],
-                "管理预览有警告，需人工检查")
         report["baseRevision"] = candidate["baseRevision"]
-        if rules:
-            require(preview["config"] == config and len(preview["changes"]) == len(changes),
-                    "预览与节点更新不一致")
         if changes and may_apply:
             # Bind approval to a specific snapshot and scope. Rebuilding from
             # live config avoids publishing an old or edited exported draft.
