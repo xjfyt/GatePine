@@ -10,11 +10,14 @@ use openidconnect::{
 };
 use std::{
     io,
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, Semaphore};
 use url::{Host, Url};
+
+type Fetch = Pin<Box<dyn Future<Output = io::Result<HttpResponse>> + Send>>;
 
 pub(super) type Client = CoreClient<
     EndpointSet,
@@ -140,14 +143,7 @@ impl Provider {
         .unwrap()
     }
 
-    fn transport(
-        &self,
-    ) -> impl Fn(
-        HttpRequest,
-    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<HttpResponse>> + Send>>
-    + Send
-    + Sync
-    + use<> {
+    fn transport(&self) -> impl Fn(HttpRequest) -> Fetch + use<> {
         let http = self.http.clone();
         let allow_local = self.issuer.starts_with("http://");
         move |req| Box::pin(Self::fetch(http.clone(), allow_local, req))
@@ -231,7 +227,11 @@ impl Provider {
 
     pub(super) async fn start(&self) -> Option<(Url, String)> {
         let _permit = self.requests.try_acquire().ok()?;
-        let client = self.discover().await?;
+        // The discovery lock also covers both remote calls. Bound waiting
+        // behind a slow or unavailable provider, including the lock wait.
+        let client = tokio::time::timeout(Duration::from_secs(16), self.discover())
+            .await
+            .ok()??;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let (url, state, nonce) = client
             .authorize_url(
@@ -283,9 +283,73 @@ impl Provider {
             }
         }
         let sub = claims.subject().as_str();
-        if sub.is_empty() || sub.len() > 255 || !sub.is_ascii() || sub.contains(char::is_control) {
+        if sub.is_empty()
+            || sub.len() > 255
+            || sub != sub.trim()
+            || !sub.is_ascii()
+            || sub.contains(char::is_control)
+        {
             return None;
         }
         self.tickets.insert(sub.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_complete_configuration_and_exact_callback() {
+        assert!(
+            Provider::configure(|_| Ok(String::new()))
+                .unwrap()
+                .is_none()
+        );
+        let configured = |redirect: &str| {
+            Provider::configure(|name| {
+                Ok(match name {
+                    "GATEPINE_OIDC_ISSUER" => "https://login.example/realm",
+                    "GATEPINE_OIDC_CLIENT_ID" => "site",
+                    "GATEPINE_OIDC_CLIENT_SECRET" => "fixture",
+                    "GATEPINE_OIDC_REDIRECT_URI" => redirect,
+                    _ => "",
+                }
+                .to_owned())
+            })
+        };
+        for redirect in [
+            "",
+            "https://host/ui",
+            "http://host/admin/v1/oidc/callback",
+            "https://foo@host/admin/v1/oidc/callback",
+            "https://host/admin/v1/oidc/callback?redirect=abc",
+            "https://host/admin/v1/oidc/callback#oidc",
+            "https://host/other/../admin/v1/oidc/callback",
+        ] {
+            assert!(configured(redirect).is_err());
+        }
+        let config = configured("https://host/admin/v1/oidc/callback")
+            .unwrap()
+            .unwrap();
+        assert_eq!(config.origin, "https://host");
+        assert_eq!(config.label, "企业登录");
+    }
+
+    #[test]
+    fn no_cleartext_discovery_or_token_endpoint_except_local_development() {
+        for raw in ["http://localhost:4888", "http://127.0.0.1", "http://[::1]"] {
+            let url = Url::parse(raw).unwrap();
+            assert!(!permitted(&url, false));
+            assert!(permitted(&url, true));
+        }
+        for raw in [
+            "http://localhost.example",
+            "http://10.0.0.1",
+            "ftp://localhost",
+            "https://a:b@host",
+        ] {
+            assert!(!permitted(&Url::parse(raw).unwrap(), true));
+        }
     }
 }

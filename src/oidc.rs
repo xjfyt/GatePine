@@ -144,3 +144,6 @@ async fn exchange(State(auth): State<Arc<Auth>>, headers: HeaderMap) -> Response
     provider.set_cookie(&mut response, TICKET, "", Duration::ZERO);
     response
 }
+
+#[cfg(test)]
+mod tests;
