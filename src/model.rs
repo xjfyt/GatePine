@@ -120,7 +120,20 @@ pub struct Certificate {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Consumer {
+    pub id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    pub key_envs: Vec<String>,
+    pub models: Vec<String>,
+    pub rpm: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Policy {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub consumers: Vec<Consumer>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]

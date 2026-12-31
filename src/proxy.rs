@@ -20,7 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 pub use client::Client;
-pub(crate) use guarded::is_idle_timeout;
+pub(crate) use guarded::{IdleTimeout, is_idle_timeout};
 use hyper::body::Body as _;
 use hyper_util::rt::TokioIo;
 use std::{net::SocketAddr, time::Duration};

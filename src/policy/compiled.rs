@@ -1,7 +1,7 @@
 //! Construct the immutable part of all HTTP policies at publication time.
 //! A route stores only positions. Even a large ACL attached to many routes
 //! exists once per snapshot, and the same chain is used on both directions.
-use super::{Config, Policy, Route, cors};
+use super::{Config, Policy, Route, consumer::Credentials, cors};
 use crate::acl::Acl;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use std::collections::{BTreeMap, HashMap};
@@ -52,6 +52,7 @@ impl Edits {
 
 struct Rule {
     acl: Acl,
+    credentials: Credentials,
     request: Edits,
     response: Edits,
 }
@@ -59,6 +60,7 @@ impl Rule {
     fn new(policy: &Policy) -> Option<Self> {
         Some(Self {
             acl: Acl::from_rules(&policy.allow_ips, &policy.deny_ips)?,
+            credentials: Credentials::load(policy, |name| std::env::var(name).ok()),
             request: Edits::new(&policy.request_headers, &policy.remove_request_headers)?,
             response: Edits::new(&policy.response_headers, &policy.remove_response_headers)?,
         })
@@ -121,7 +123,7 @@ impl Table {
                 if cors::enabled(p) {
                     plan.cors.get_or_insert(pos);
                 }
-                if !p.api_key_env.is_empty() {
+                if !p.api_key_env.is_empty() || !p.consumers.is_empty() {
                     plan.key.get_or_insert(pos);
                 }
                 if p.max_body_bytes > 0 {
@@ -184,8 +186,10 @@ impl<'a> Chain<'a> {
     pub(crate) fn cors(self) -> Option<&'a Policy> {
         self.plan.cors.map(|i| &self.specs[i])
     }
-    pub(super) fn key(self) -> Option<&'a str> {
-        self.plan.key.map(|i| self.specs[i].api_key_env.as_str())
+    pub(super) fn authentication(self) -> Option<(usize, &'a Policy, &'a Credentials)> {
+        self.plan
+            .key
+            .map(|i| (i, &self.specs[i], &self.rules[i].credentials))
     }
     pub(super) fn request(self, h: &mut HeaderMap) -> Result<(), StatusCode> {
         for &i in &self.plan.steps {

@@ -61,12 +61,82 @@ fn headers_ok(fields: &BTreeMap<String, String>, remove: &[String]) -> bool {
         })
 }
 
-fn check(policy: &Policy) -> Result<()> {
+fn valid_note(note: &str) -> bool {
+    note.chars().count() <= 512
+        && !note.contains(char::is_control)
+        && !note.contains(['\u{2028}', '\u{2029}'])
+}
+
+fn valid_key_env(env: &str) -> bool {
+    env.len() <= 128
+        && env.strip_prefix("GATEPINE_KEY_").is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        })
+}
+
+fn check_consumers(policy: &Policy) -> Result<()> {
     let id = &policy.id;
     ensure!(
-        policy.note.chars().count() <= 512
-            && !policy.note.contains(char::is_control)
-            && !policy.note.contains(['\u{2028}', '\u{2029}']),
+        policy.api_key_env.is_empty(),
+        "策略 {id} 不可混用调用方和单个 API 密钥"
+    );
+    ensure!(
+        policy.consumers.len() <= 64,
+        "策略 {id} 最多允许 64 个调用方"
+    );
+    let mut ids = HashSet::new();
+    let mut keys = HashSet::new();
+    for c in &policy.consumers {
+        ensure!(
+            (1..=64).contains(&c.id.len())
+                && !matches!(c.id.as_str(), "." | "..")
+                && c.id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                && ids.insert(&c.id),
+            "策略 {id} 调用方标识无效或重复"
+        );
+        ensure!(
+            valid_note(&c.note),
+            "策略 {id} 调用方 {} 备注须为单行且不超过 512 个字符",
+            c.id
+        );
+        ensure!(
+            (1..=4).contains(&c.key_envs.len())
+                && c.key_envs
+                    .iter()
+                    .all(|name| valid_key_env(name) && keys.insert(name)),
+            "策略 {id} 调用方 {} 需 1 至 4 个合法 GATEPINE_KEY_ 引用，且策略内不得重复",
+            c.id
+        );
+        ensure!(
+            c.rpm <= 1_000_000,
+            "策略 {id} 调用方 {} 每分钟请求数超出上限",
+            c.id
+        );
+        let mut aliases = HashSet::new();
+        ensure!(
+            c.models.len() <= 128
+                && c.models
+                    .iter()
+                    .all(|alias| crate::ai::valid_alias(alias) && aliases.insert(alias)),
+            "策略 {id} 调用方 {} 最多允许 128 个有效且不重复的模型别名",
+            c.id
+        );
+    }
+    Ok(())
+}
+
+fn check(policy: &Policy) -> Result<()> {
+    let id = &policy.id;
+    if !policy.consumers.is_empty() {
+        check_consumers(policy)?;
+    }
+    ensure!(
+        valid_note(&policy.note),
         "策略 {id} 备注须为单行且不超过 512 个字符"
     );
     ensure!(
@@ -83,16 +153,8 @@ fn check(policy: &Policy) -> Result<()> {
             "策略 {id} 的 IP 黑白名单各允许最多 256 项 IP 或 CIDR"
         );
     }
-    let env = &policy.api_key_env;
     ensure!(
-        env.is_empty()
-            || (env.len() <= 128
-                && env
-                    .strip_prefix("GATEPINE_KEY_")
-                    .is_some_and(|suffix| !suffix.is_empty()
-                        && suffix
-                            .bytes()
-                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))),
+        policy.api_key_env.is_empty() || valid_key_env(&policy.api_key_env),
         "策略 {id} 的密钥环境变量须以 GATEPINE_KEY_ 开头，只允许大写字母、数字和下划线"
     );
     ensure!(
@@ -182,6 +244,15 @@ pub fn validate(config: &Config) -> Result<()> {
         config.policies.len() <= MAX_POLICIES,
         "最多允许 {MAX_POLICIES} 个策略"
     );
+    ensure!(
+        config
+            .policies
+            .iter()
+            .map(|p| p.consumers.len())
+            .sum::<usize>()
+            <= 1024,
+        "所有策略合计最多允许 1024 个调用方"
+    );
     let mut index = HashMap::new();
     for p in &config.policies {
         ensure!(
@@ -199,6 +270,7 @@ pub fn validate(config: &Config) -> Result<()> {
             route.id
         );
         let mut key = "";
+        let mut has_consumers = false;
         let mut cors_rule = None;
         for (i, id) in ids.iter().enumerate() {
             ensure!(
@@ -209,7 +281,20 @@ pub fn validate(config: &Config) -> Result<()> {
             let (p, cors) = index
                 .get(id.as_str())
                 .ok_or_else(|| anyhow::anyhow!("路由 {} 缺失策略 {id}", route.id))?;
+            if !p.consumers.is_empty() {
+                ensure!(
+                    !has_consumers && key.is_empty(),
+                    "路由 {} 不能绑定多组调用方或混用单个 API 密钥",
+                    route.id
+                );
+                has_consumers = true;
+            }
             if !p.api_key_env.is_empty() {
+                ensure!(
+                    !has_consumers,
+                    "路由 {} 不能混用调用方和单个 API 密钥",
+                    route.id
+                );
                 ensure!(
                     key.is_empty() || key == p.api_key_env,
                     "路由 {} 指定了多个不同密钥",

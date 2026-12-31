@@ -252,6 +252,25 @@ pub struct Lease {
 }
 
 impl Lease {
+    // Only used when the proxy rejected a request before selecting a node.
+    // A previous window's reservation must never release another request's RPM.
+    pub(super) fn unattempted(mut self) {
+        if let Some(state) = self.state.take() {
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            state.active -= 1;
+            state.requests = state.requests.saturating_sub(1);
+            if state
+                .window_start
+                .is_some_and(|start| self.admitted_at >= start)
+            {
+                state.admitted = state.admitted.saturating_sub(1);
+                if state.admitted == 0 {
+                    state.window_start = None;
+                }
+            }
+        }
+    }
+
     // Cooldown starts at the provider's response head, before any attempt
     // to select a fallback. Local 503s must not penalize a healthy provider.
     pub(super) fn backoff(&mut self, headers: &HeaderMap) {
@@ -309,6 +328,33 @@ mod tests {
         };
         registry.reconcile(&cfg);
         (registry, cfg)
+    }
+
+    #[test]
+    fn service_rejection_refunds_only_the_unattempted_reservation() {
+        let (registry, cfg) = setup();
+        let target = &cfg.ai_targets[0];
+        let lease = registry.try_acquire(target).unwrap();
+        lease.unattempted();
+        let row = &registry.snapshot(&cfg).unwrap()["targets"][0];
+        for field in [
+            "active",
+            "requests",
+            "windowRequests",
+            "windowRemainingSeconds",
+            "errors",
+            "cooldownSeconds",
+        ] {
+            assert_eq!(row[field], 0, "{field}");
+        }
+        let stale = registry.try_acquire(target).unwrap();
+        let state = stale.state.as_ref().unwrap().clone();
+        let next = stale.admitted_at + WINDOW;
+        assert!(state.lock().unwrap().admit(target, next));
+        stale.unattempted();
+        let entry = state.lock().unwrap();
+        assert_eq!(entry.window_start, Some(next));
+        assert_eq!((entry.active, entry.requests, entry.admitted), (1, 1, 1));
     }
 
     #[test]

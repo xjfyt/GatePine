@@ -165,6 +165,7 @@ async fn metrics(State(rt): Shared) -> Json<Value> {
     view["connections"] = json!({"active":active,"limit":limit});
     view["health"] = rt.pool.health(&snapshot.config);
     view["serviceLimits"] = rt.pool.service_limits(&snapshot.config);
+    view["consumers"] = rt.policies.consumer_metrics(&snapshot.config);
     view["ready"] = json!(snapshot.ready);
     Json(view)
 }

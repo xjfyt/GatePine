@@ -196,7 +196,8 @@ pub(super) fn translate(
             }
             // Neither protocol failures nor error bodies may reveal prompts,
             // credentials, or provider details. Never synthesize a clean EOF.
-            _ => Err(std::io::Error::other("AI stream interrupted")),
+            Ok(Err(cause)) => Err(crate::ai::adapters::stream_failure(Some(&cause))),
+            Err(_) => Err(crate::ai::adapters::stream_failure(None)),
         }
     });
     Ok(Body::from_stream(events))

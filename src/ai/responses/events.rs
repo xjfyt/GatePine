@@ -145,7 +145,8 @@ pub(super) fn translate(body: Body, output: Output, usage: crate::llm::StreamUsa
         };
         match timeout(TIMEOUT, decoder.next()).await {
             Ok(Ok((bytes, done))) => Ok(Some((bytes, (!done).then_some(decoder)))),
-            _ => Err(std::io::Error::other("AI stream interrupted")),
+            Ok(Err(cause)) => Err(crate::ai::adapters::stream_failure(Some(&cause))),
+            Err(_) => Err(crate::ai::adapters::stream_failure(None)),
         }
     }))
 }

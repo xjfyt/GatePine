@@ -8,6 +8,7 @@ pub mod stats;
 mod tests;
 mod validation;
 
+pub(crate) use validation::name as valid_alias;
 pub use validation::validate;
 
 use crate::{
@@ -95,12 +96,20 @@ fn reject(status: StatusCode, code: &'static str) -> Outcome {
     local(error(status, code))
 }
 
-fn models(snap: &Snapshot, route: &Route, peer: SocketAddr) -> Outcome {
+fn permitted(models: &[String], alias: &str) -> bool {
+    models.is_empty() || models.iter().any(|name| name == alias)
+}
+
+fn models(snap: &Snapshot, route: &Route, peer: SocketAddr, allowed: &[String]) -> Outcome {
     let names: BTreeSet<&str> = snap
         .config
         .ai_targets
         .iter()
-        .filter(|t| t.route_id == route.id && snap.index.allows(&t.service_id, peer.ip()))
+        .filter(|t| {
+            t.route_id == route.id
+                && permitted(allowed, &t.alias)
+                && snap.index.allows(&t.service_id, peer.ip())
+        })
         .map(|t| t.alias.as_str())
         .collect();
     let data: Vec<_> = names
@@ -258,8 +267,10 @@ pub async fn forward(
     if req.uri().query().is_some() {
         return reject(StatusCode::BAD_REQUEST, "unsupported_query");
     }
+    let allowed = crate::policy::consumer_models(&req, &snap.config);
+    let request_id = req.extensions().get::<crate::web::RequestId>().copied();
     let task = match (req.method(), req.uri().path()) {
-        (&Method::GET, "/v1/models") => return models(snap, route, peer),
+        (&Method::GET, "/v1/models") => return models(snap, route, peer, allowed),
         (&Method::POST, "/v1/chat/completions") => Task::Chat,
         (&Method::POST, "/v1/embeddings") => Task::Embeddings,
         (&Method::POST, "/v1/responses") => Task::Responses,
@@ -280,6 +291,9 @@ pub async fn forward(
     let Some((alias, stream)) = request_shape(&input, task) else {
         return reject(StatusCode::BAD_REQUEST, "invalid_request");
     };
+    if !permitted(allowed, alias) {
+        return reject(StatusCode::FORBIDDEN, "model_forbidden");
+    }
     let mut choices = match match_model(snap, route, peer, alias, task) {
         Ok(list) => list,
         Err(status) => return reject(status, "model_unavailable"),
@@ -309,9 +323,12 @@ pub async fn forward(
             unsupported = true;
             continue;
         };
-        let Some(next) = request::build(path, bytes, headers) else {
+        let Some(mut next) = request::build(path, bytes, headers) else {
             return reject(StatusCode::BAD_GATEWAY, "invalid_provider_request");
         };
+        if let Some(id) = request_id {
+            next.headers_mut().insert("x-request-id", id.header());
+        }
         let Some(mut lease) = rt.ai.try_acquire(t) else {
             continue;
         };
@@ -322,12 +339,29 @@ pub async fn forward(
         let (response, endpoint) =
             proxy::forward(&rt.client, &rt.pool, shutdown, service, next, peer, https).await;
         let status = response.status();
+        let failure = response.extensions().get::<proxy::Failure>().copied();
+        if endpoint.is_empty()
+            && let Some(local @ proxy::Failure("service_busy" | "no_healthy")) = failure
+        {
+            // Service admission and selection precede all network activity.
+            // Keep the consumer's admission, but do not charge the deployment.
+            lease.unattempted();
+            let code = if local.0 == "service_busy" {
+                "service_busy"
+            } else {
+                "provider_error"
+            };
+            let mut res = error(status, code);
+            res.extensions_mut().insert(local);
+            return (res, endpoint, service.id.clone(), None);
+        }
         // Never replay a POST on a timeout, transport error, decode failure,
         // or after accepting a provider's stream.
         let retryable = matches!(
             status,
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-        ) && !endpoint.is_empty()
+        ) && failure.is_none()
+            && !endpoint.is_empty()
             && !shutdown.is_cancelled();
         if retryable {
             lease.backoff(response.headers());
@@ -337,10 +371,19 @@ pub async fn forward(
             continue;
         }
         drop(input);
-        let result = if status.is_success() {
+        let mut result = if status.is_success() {
             task.decode(t, response, stream)
                 .await
-                .unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "invalid_provider_response"))
+                .unwrap_or_else(|cause| {
+                    let mut res = error(StatusCode::BAD_GATEWAY, "invalid_provider_response");
+                    if cause
+                        .downcast_ref::<axum::Error>()
+                        .is_some_and(proxy::is_idle_timeout)
+                    {
+                        res.extensions_mut().insert(proxy::Failure("idle_timeout"));
+                    }
+                    res
+                })
         } else {
             let safe = if status.is_client_error() || status.is_server_error() {
                 status
@@ -349,6 +392,9 @@ pub async fn forward(
             };
             error(safe, "provider_error")
         };
+        if let Some(failure) = failure {
+            result.extensions_mut().insert(failure);
+        }
         return (
             result,
             endpoint,

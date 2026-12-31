@@ -296,6 +296,7 @@ impl Runtime {
         } = p;
         self.pool.reconcile(&config);
         self.ai.reconcile(&config);
+        self.policies.reconcile(&config);
         self.snapshot.store(Arc::new(Snapshot {
             ready: true,
             index: crate::index::Index::new(&config),

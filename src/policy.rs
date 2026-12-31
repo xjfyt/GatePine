@@ -18,6 +18,7 @@ use subtle::ConstantTimeEq;
 
 mod compiled;
 pub(crate) use compiled::{Chain, Table};
+mod consumer;
 mod cors;
 mod validate;
 pub use validate::validate;
@@ -30,6 +31,19 @@ const KEY_HEADER: &str = "x-api-key";
 
 pub struct Policies {
     window: Mutex<Window>,
+    consumers: consumer::Registry,
+}
+
+// Positions always refer to the same snapshot that matched this request.
+// HTTP headers cannot supply an extension or influence either position.
+#[derive(Clone, Copy)]
+struct ConsumerRef(usize, usize);
+
+pub(crate) fn consumer_models<'a>(req: &Request, cfg: &'a Config) -> &'a [String] {
+    match req.extensions().get::<ConsumerRef>() {
+        Some(ConsumerRef(p, c)) => &cfg.policies[*p].consumers[*c].models,
+        None => &[],
+    }
 }
 
 struct Window {
@@ -151,11 +165,20 @@ impl Default for Policies {
 impl Policies {
     pub fn new() -> Self {
         Self {
+            consumers: consumer::Registry::default(),
             window: Mutex::new(Window {
                 start: Instant::now(),
                 counts: HashMap::new(),
             }),
         }
+    }
+
+    pub fn reconcile(&self, cfg: &Config) {
+        self.consumers.reconcile(cfg);
+    }
+
+    pub fn consumer_metrics(&self, cfg: &Config) -> serde_json::Value {
+        self.consumers.snapshot(cfg)
     }
 
     /// Err is a terminal local response, including successful CORS preflights.
@@ -192,12 +215,25 @@ impl Policies {
         {
             return Err(response);
         }
-        if let Some(key) = chain.key() {
+        if let Some((pos, policy, credentials)) = chain.authentication() {
             if route.action == "ai" {
                 ai_credential(req.headers_mut()).map_err(IntoResponse::into_response)?;
             }
-            let value = std::env::var(key).ok();
-            check_key(req.headers_mut(), value.as_deref()).map_err(IntoResponse::into_response)?;
+            if policy.consumers.is_empty() {
+                let value = std::env::var(&policy.api_key_env).ok();
+                check_key(req.headers_mut(), value.as_deref())
+                    .map_err(IntoResponse::into_response)?;
+            } else {
+                let i = credentials
+                    .identify(req.headers_mut())
+                    .map_err(IntoResponse::into_response)?;
+                self.consumers
+                    .admit(policy, &policy.consumers[i])
+                    .map_err(IntoResponse::into_response)?;
+                if route.action == "ai" {
+                    req.extensions_mut().insert(ConsumerRef(pos, i));
+                }
+            }
         }
         chain
             .request(req.headers_mut())

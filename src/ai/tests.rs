@@ -153,10 +153,16 @@ async fn catalog_and_selection_obey_route_and_service_acl() {
     };
     let route = &snap.config.routes[0];
     let peer = "127.0.0.1:10000".parse().unwrap();
-    let body = models(&snap, route, peer).0.into_body();
+    let body = models(&snap, route, peer, &[]).0.into_body();
     let catalog: Value = serde_json::from_slice(&to_bytes(body, 1024).await.unwrap()).unwrap();
     assert_eq!(catalog["data"].as_array().unwrap().len(), 1);
     assert_eq!(catalog["data"][0]["id"], "demo");
+    let restricted = ["private-only".to_string(), "unrelated".to_string()];
+    let body = models(&snap, route, peer, &restricted).0.into_body();
+    let catalog: Value = serde_json::from_slice(&to_bytes(body, 1024).await.unwrap()).unwrap();
+    assert_eq!(catalog["data"], json!([]));
+    assert!(!permitted(&restricted, "demo"));
+    assert!(permitted(&restricted, "private-only"));
     assert_eq!(
         match_model(&snap, route, peer, "demo", Task::Chat).unwrap(),
         [&snap.config.ai_targets[0]]

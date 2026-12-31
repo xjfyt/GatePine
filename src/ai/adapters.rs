@@ -24,6 +24,18 @@ pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 const JSON: &str = "application/json";
 const SSE: &str = "text/event-stream";
 
+/// Preserve the kind of an internal deadline without passing upstream error
+/// strings through either SSE adapter. Do not turn partial output into EOF.
+pub(super) fn stream_failure(cause: Option<&anyhow::Error>) -> axum::BoxError {
+    if cause
+        .and_then(|e| e.downcast_ref::<axum::Error>())
+        .is_some_and(crate::proxy::is_idle_timeout)
+    {
+        return Box::new(crate::proxy::IdleTimeout);
+    }
+    Box::new(std::io::Error::other("AI stream interrupted"))
+}
+
 /// Deployment validation has already checked path syntax and model names.
 /// Gemini is the only wire protocol where the model enters the URI.
 pub(super) fn encode(

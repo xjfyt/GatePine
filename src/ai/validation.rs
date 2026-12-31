@@ -10,7 +10,7 @@ use std::{
     net::IpAddr,
 };
 
-fn name(value: &str) -> bool {
+pub(crate) fn name(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value.split('/').all(|s| !matches!(s, "" | "."))
         && !value.contains("..")
@@ -136,7 +136,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
     let protected: HashSet<_> = cfg
         .policies
         .iter()
-        .filter(|p| !p.api_key_env.is_empty())
+        .filter(|p| !p.api_key_env.is_empty() || !p.consumers.is_empty())
         .map(|p| p.id.as_str())
         .collect();
     for r in cfg.routes.iter().filter(|r| r.action == "ai") {
@@ -148,7 +148,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
         ensure!(r.query.is_empty(), "AI 路由 {} 不支持查询参数匹配", r.id);
         ensure!(
             r.policy_ids.iter().any(|p| protected.contains(p.as_str())),
-            "AI 路由 {} 须绑定包含客户端 API 密钥的策略",
+            "AI 路由 {} 须绑定包含客户端 API 密钥或调用方的策略",
             r.id
         );
     }
