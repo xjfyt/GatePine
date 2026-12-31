@@ -5,6 +5,7 @@ import Pager from './Pager.vue'
 import SearchBar from './Search.vue'
 import type { Context, Policy } from '../../types'
 import Dialog from './Dialog.vue'
+import BindingDialog from './BindingDialog.vue'
 import PolicyHeaders from './PolicyHeaders.vue'
 import PolicyCors from './PolicyCors.vue'
 import PolicyConsumers from './PolicyConsumers.vue'
@@ -34,7 +35,7 @@ const fields = [
 ]
 const section = ref('access')
 const shownRoutes = ref(50)
-const dialog = ref<'edit'|'remove'>()
+const dialog = ref<'edit'|'remove'|'batch'>()
 const sourceId = ref('')
 const error = ref('')
 const bound = ref<string[]>([])
@@ -156,7 +157,7 @@ function remove() {
   dialog.value = undefined
   props.ctx.toast('策略已从草案移除', 'success')
 }
-watch([config, () => props.ctx.revision], () => { dialog.value = undefined })
+watch([config, () => props.ctx.revision, () => props.ctx.role, () => props.ctx.draftOwnerId], () => { dialog.value = undefined })
 
 function save() {
   if (readOnly.value) return
@@ -242,10 +243,11 @@ const { page, visible } = usePage(keyword, group)
   <div class="ops-card">
     <SearchBar v-model="keyword" local placeholder="搜索策略、备注、头名称或路由">
       <template #filters>
-        <select v-model="group" aria-label="绑定状态">
+        <select v-model="group" aria-label="绑定状态" class="policy-scope">
           <option value="">全部策略</option><option value="used">已绑定</option><option value="unused">未绑定</option>
         </select>
       </template>
+      <button v-if="!readOnly && catalog.length" type="button" class="op-btn policy-batch" @click="dialog='batch'"><Layers3 :size="15" />批量绑定与解绑</button>
       <button v-if="!readOnly" type="button" class="op-btn primary" @click="open()"><Plus :size="16" />新建策略</button>
     </SearchBar>
     <div v-if="rows.length" class="ops-scroll op-mobile-list">
@@ -294,6 +296,7 @@ const { page, visible } = usePage(keyword, group)
     <Pager v-model="page" :count="rows.length" />
   </div>
 
+  <BindingDialog v-if="dialog === 'batch' && !readOnly" :ctx="ctx" @close="dialog=undefined"/>
   <Dialog v-if="dialog === 'edit'" wide :icon="ShieldCheck" :title="readOnly ? '策略详情' : sourceId ? '编辑策略' : '新建策略'"
     :subtitle="readOnly ? '当前策略绑定了 ' + bound.length + ' 条路由。' : '保存到草案后，变更将在发布时应用到所有绑定路由。'"
     :submit="readOnly ? undefined : '保存到草案'" :error="error" @submit="save" @close="dialog = undefined">
@@ -440,6 +443,13 @@ const { page, visible } = usePage(keyword, group)
   .policy-start { grid-template-columns:auto 1fr auto; align-items:center; padding:12px; gap:0 10px }
   .policy-start-icon { grid-row:span 2; margin:0 }
   .policy-start-arrow { position:static; grid-column:3; grid-row:1 / span 2 }
+}
+@container ops (max-width:510px) {
+  .ops-tools:has(.policy-batch)>select.policy-scope {flex:1 0 100%;width:100%}
+  .op-btn.policy-batch {padding-inline:10px}
+}
+@container ops (max-width:295px) {
+  .ops-tools:has(.policy-batch)>.op-btn {flex:1 0 100%}
 }
 @media(max-width:680px) {
   .policy-tabs { grid-template-columns:repeat(3,minmax(0,1fr)) }
