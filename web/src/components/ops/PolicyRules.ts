@@ -24,10 +24,68 @@ export function removesAiKey(
     !route.policyIds.some(id=>id!==next.id && authenticated(policies.get(id)))
 }
 
-export type ConsumerRow = { id:string; note:string; keyEnvs:string; models:string; rpm:number }
+type Plugin = NonNullable<Policy['plugin']>
+export type PluginDraft = Plugin & { enabled:boolean }
+
+// The dialog never writes through to an existing policy while editing.
+export function pluginDraft(plugin?:Plugin):PluginDraft {
+  return {
+    enabled:!!plugin, id:plugin?.id ?? '', timeoutMs:plugin?.timeoutMs ?? 0,
+    credential:plugin?.credential === '' ? 'none' : plugin?.credential ?? 'none',
+    report:plugin?.report ?? false,
+  }
+}
+
+export function pluginFields(draft:PluginDraft, aiBound:boolean):Plugin|undefined {
+  if (!draft.enabled) return undefined
+  const { id, timeoutMs, credential, report } = draft
+  if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,32}$/.test(id))
+    throw Error('插件标识需为 1–32 位英文字母、数字、横线或下划线。')
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 5_000)
+    throw Error('插件超时需为 0–5000 的整数，填 0 使用默认的 500 毫秒。')
+  if (credential !== 'none' && credential !== 'bearer')
+    throw Error('请选择要发送给插件的凭据范围。')
+  if (credential === 'bearer' && aiBound)
+    throw Error('本策略绑定了 AI 路由。请选择「仅请求信息」或解除 AI 路由绑定。')
+  if (typeof report !== 'boolean') throw Error('插件完成报告设置无效。')
+  return { id, timeoutMs, credential, report }
+}
+
+export function pluginConflict(a:Pick<Policy,'plugin'>, b:Pick<Policy,'plugin'>) {
+  return Boolean(a.plugin && b.plugin)
+}
+
+export function bindingChanges(current:readonly string[], next:readonly string[]) {
+  const old = new Set(current)
+  const chosen = new Set(next)
+  return {
+    added:next.filter(id => !old.has(id)),
+    removed:current.filter(id => !chosen.has(id)),
+  }
+}
+
+// Only change rows actually displayed, even when the search matches more than one page.
+export function selectBindings(current:readonly string[], displayed:readonly Pick<Route,'id'>[], select:boolean) {
+  const next = new Set(current)
+  for (const route of displayed) {
+    if (select) next.add(route.id)
+    else next.delete(route.id)
+  }
+  return [...next]
+}
+
+export function policyOrder(ids:string[], id:string, enabled:boolean):string[] {
+  if (enabled === ids.includes(id)) return ids
+  return enabled ? [...ids, id] : ids.filter(item => item !== id)
+}
+
+export type ConsumerRow = {
+  id:string; note:string; keyEnvs:string; models:string; rpm:number; maxConcurrency:number; tpm:number
+}
 export function consumerRows(consumers: Consumer[] = []): ConsumerRow[] {
   return consumers.map(c => ({
     id:c.id, note:c.note ?? '', keyEnvs:c.keyEnvs.join('\n'), models:c.models.join('\n'), rpm:c.rpm,
+    maxConcurrency:c.maxConcurrency ?? 0, tpm:c.tpm ?? 0,
   }))
 }
 
@@ -45,7 +103,7 @@ export function consumerFields(rows: ConsumerRow[], apiKeyEnv: string, others: n
   if (rows.length + others > 1024) throw Error('全部策略合计最多允许 1024 个调用方。')
   const ids = new Set<string>()
   const keys = new Set<string>()
-  return rows.map(({id,note,keyEnvs:refs,models:aliases,rpm}, i) => {
+  return rows.map(({id,note,keyEnvs:refs,models:aliases,rpm,maxConcurrency=0,tpm=0}, i) => {
     if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(id) || id === '.' || id === '..')
       throw new ConsumerIssue(i, '标识需为 1–64 位英文字母、数字、点、横线或下划线，不能为 . 或 ..。')
     if (ids.has(id)) throw new ConsumerIssue(i, '标识重复。')
@@ -67,7 +125,14 @@ export function consumerFields(rows: ConsumerRow[], apiKeyEnv: string, others: n
       throw new ConsumerIssue(i, '模型别名需为 1–128 位英文、数字或 . _ : / - ，请检查路径分隔符。')
     if (!Number.isInteger(rpm) || rpm < 0 || rpm > 1_000_000)
       throw new ConsumerIssue(i, '每分钟请求数需为 0–1,000,000 的整数。')
-    return {id, ...(note ? {note} : {}), keyEnvs, models, rpm}
+    if (!Number.isInteger(maxConcurrency) || maxConcurrency < 0 || maxConcurrency > 1_000_000)
+      throw new ConsumerIssue(i, '并发上限需为 0–1,000,000 的整数。')
+    if (!Number.isInteger(tpm) || tpm < 0 || tpm > 4_294_967_295)
+      throw new ConsumerIssue(i, '每分钟 Token 数需为 0–4,294,967,295 的整数。')
+    return {
+      id, ...(note ? {note} : {}), keyEnvs, models, rpm,
+      ...(maxConcurrency ? {maxConcurrency} : {}), ...(tpm ? {tpm} : {}),
+    }
   })
 }
 
@@ -226,7 +291,7 @@ export function headerFields(rows: HeaderRow[], label: string) {
 // Index names, never header values. A policy may contain internal routing metadata.
 export function policyTerms(p: Policy) {
   return [
-    p.id, p.note ?? '', p.apiKeyEnv, ...policyOrigins(p), ...p.allowIps, ...(p.denyIps ?? []),
+    p.id, p.note ?? '', p.apiKeyEnv, p.plugin?.id ?? '', ...policyOrigins(p), ...p.allowIps, ...(p.denyIps ?? []),
     ...(p.consumers ?? []).flatMap(c => [c.id, c.note ?? '', ...c.models]),
     ...Object.keys(p.requestHeaders), ...Object.keys(p.responseHeaders),
     ...(p.removeRequestHeaders ?? []), ...(p.removeResponseHeaders ?? []),

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ArrowUpRight, Gauge, Globe2, Info, Layers3, Pencil, Plus, Search, ShieldCheck, SlidersHorizontal, Trash2, UsersRound } from 'lucide-vue-next'
+import { ArrowUpRight, Gauge, Globe2, Info, Layers3, Pencil, Plug, Plus, Search, ShieldCheck, SlidersHorizontal, Trash2, UsersRound } from 'lucide-vue-next'
 import Pager from './Pager.vue'
 import SearchBar from './Search.vue'
 import type { Context, Policy } from '../../types'
@@ -8,10 +8,12 @@ import Dialog from './Dialog.vue'
 import PolicyHeaders from './PolicyHeaders.vue'
 import PolicyCors from './PolicyCors.vue'
 import PolicyConsumers from './PolicyConsumers.vue'
+import PluginBinding from './PluginBinding.vue'
 import {
-  authConflict, consumerRows, consumerFields, ConsumerIssue, type ConsumerRow,
+  authConflict, bindingChanges, consumerRows, consumerFields, ConsumerIssue, type ConsumerRow,
   corsConflict, corsDraft, corsFields, headerFields, headerRows, parseAddresses,
-  policyOrigins, policyTerms, removesAiKey, type HeaderRow,
+  pluginConflict, pluginDraft, pluginFields,
+  policyOrder, policyOrigins, policyTerms, removesAiKey, selectBindings, type HeaderRow,
 } from './PolicyRules'
 import { checkNote } from '../net/resources'
 import { usePage, matches, message } from './shared'
@@ -27,6 +29,7 @@ const fields = [
   { id: 'limits', icon: Gauge, title: '流量限制', detail: '请求速率与正文大小' },
   { id: 'cors', icon: Globe2, title: '跨域 CORS', detail: '多来源、凭据与预检' },
   { id: 'headers', icon: SlidersHorizontal, title: '头改写', detail: '请求头和响应头' },
+  { id: 'plugin', icon: Plug, title: '本机插件', detail: '外部认证与完成报告' },
   { id: 'routes', icon: Layers3, title: '绑定路由', detail: '选择策略作用范围' },
 ]
 const section = ref('access')
@@ -54,6 +57,7 @@ function blank(): Policy {
 const form = ref(blank())
 const noteSize = computed(() => [...(form.value.note ?? '')].length)
 const cors = ref(corsDraft(form.value))
+const plugin = ref(pluginDraft())
 
 function features(p: Policy) {
   const origins = policyOrigins(p)
@@ -63,6 +67,7 @@ function features(p: Policy) {
   if (p.denyIps?.length) add('access', 'IP 黑名单')
   if (p.apiKeyEnv) add('access', 'API Key')
   if (p.consumers?.length) add('consumers', p.consumers.length + ' 个调用方')
+  if (p.plugin) add('plugin', '插件 · ' + p.plugin.id)
   if (p.ratePerSecond) add('limits', p.ratePerSecond + ' 次/秒')
   if (p.maxBodyBytes) add('limits', '正文限制')
   if (origins.length) add('cors', origins[0] === '*' ? 'CORS · 所有来源' : 'CORS · ' + origins.length + ' 个来源')
@@ -98,19 +103,27 @@ const eligible = computed(() => {
   const ids = new Set(config.value.listeners.filter(l => ['http', 'https'].includes(l.protocol)).map(l => l.id))
   return config.value.routes.filter(route => ids.has(route.listenerId))
 })
-const aiBound = computed(() => {
-  const selected = new Set(bound.value)
-  return eligible.value.some(r => r.action === 'ai' && selected.has(r.id))
-})
+const chosen = computed(() => new Set(bound.value))
+const aiBound = computed(() => eligible.value.some(r => r.action === 'ai' && chosen.value.has(r.id)))
 const aliases = computed(() => {
-  const selected = new Set(bound.value)
-  return [...new Set((config.value.aiTargets ?? []).filter(t => selected.has(t.routeId)).map(t => t.alias))]
+  return [...new Set((config.value.aiTargets ?? []).filter(t => chosen.value.has(t.routeId)).map(t => t.alias))]
 })
 const options = computed(() => {
-  const selected=onlyBound.value ? new Set(bound.value) : undefined
+  const selected=onlyBound.value ? chosen.value : undefined
   return eligible.value.filter(r => (!selected || selected.has(r.id)) &&
     matches(routeFilter.value, r.id, r.note ?? '', r.host, r.pathPrefix, r.listenerId))
 })
+const bindings = computed(() => bindingChanges(routesByPolicy.value.get(sourceId.value) ?? [], bound.value))
+const displayed = computed(() => options.value.slice(0, shownRoutes.value))
+const reviewed = computed(() => displayed.value.map(route => {
+  const selected = chosen.value.has(route.id)
+  const order = policyOrder(route.policyIds, sourceId.value || form.value.id || '新策略', selected)
+  return { route, order, change:order === route.policyIds ? '' : selected ? '新增' : '解绑' }
+}))
+function selectDisplayed(selected:boolean) {
+  if (readOnly.value) return
+  bound.value = selectBindings(bound.value, displayed.value, selected)
+}
 
 function open(source?: Policy, tab = 'access') {
   sourceId.value = source?.id || ''
@@ -121,6 +134,7 @@ function open(source?: Policy, tab = 'access') {
   consumers.value = consumerRows(form.value.consumers)
   consumerIndex.value = 0
   cors.value = corsDraft(form.value)
+  plugin.value = pluginDraft(form.value.plugin)
   if (!source && tab==='cors') cors.value.mode='specific'
   request.value = headerRows(form.value.requestHeaders, form.value.removeRequestHeaders)
   response.value = headerRows(form.value.responseHeaders, form.value.removeResponseHeaders)
@@ -164,6 +178,10 @@ function save() {
     if (consumers.value.length)
       p.consumers = consumerFields(consumers.value, p.apiKeyEnv, otherConsumers.value)
     else delete p.consumers
+    tab = 'plugin'
+    const binding = pluginFields(plugin.value, aiBound.value)
+    if (binding) p.plugin = binding
+    else delete p.plugin
     tab = 'limits'
     if (!Number.isInteger(p.ratePerSecond) || p.ratePerSecond < 0 || p.ratePerSecond > 1000000) throw Error('每秒请求数需为 0–1000000 的整数')
     if (!Number.isSafeInteger(p.maxBodyBytes) || p.maxBodyBytes < 0 || p.maxBodyBytes > 17179869184) throw Error('正文上限需为非负整数，最多 16 GiB')
@@ -180,7 +198,7 @@ function save() {
     else delete p.removeResponseHeaders
     if (!features(p).length) { tab = section.value; throw Error('请至少配置一项策略规则') }
     tab = 'routes'
-    const selected = new Set(bound.value)
+    const selected = chosen.value
     const policies = new Map(config.value.policies.map(item => [item.id, item]))
     const checked = new Set<string>()
     for (const route of eligible.value) {
@@ -197,6 +215,8 @@ function save() {
         checked.add(id)
         if (authConflict(p, rule))
           throw Error('路由 ' + route.id + ' 的策略 ' + id + ' 已设置鉴权。每条路由只能使用一组调用方或同一 API Key。')
+        if (pluginConflict(p, rule))
+          throw Error('路由 ' + route.id + ' 的策略 ' + id + ' 已绑定插件。每条路由最多绑定一个插件。')
         if (corsConflict(p, rule))
           throw Error('路由 ' + route.id + ' 的策略 ' + id + ' 的跨域规则不同，请先统一设置')
       }
@@ -204,9 +224,8 @@ function save() {
     if (index >= 0) config.value.policies[index] = p
     else config.value.policies.push(p)
     for (const route of eligible.value) {
-      const included = route.policyIds.includes(p.id)
-      if (selected.has(route.id) && !included) route.policyIds.push(p.id)
-      if (!selected.has(route.id) && included) route.policyIds = route.policyIds.filter(id => id !== p.id)
+      const order = policyOrder(route.policyIds, p.id, selected.has(route.id))
+      if (order !== route.policyIds) route.policyIds = order
     }
     dialog.value = undefined
     props.ctx.toast('策略已加入草案，发布后生效', 'success')
@@ -239,8 +258,8 @@ const { page, visible } = usePage(keyword, group)
               <span v-if="policy.note" class="ops-tip policy-note" :title="policy.note">{{ policy.note }}</span>
             </td>
             <td><div class="op-chips">
-              <button v-for="tag in tags" :key="tag.label" type="button" class="op-tag policy-rule"
-                :aria-label="policy.id + ' · ' + tag.label" @click="open(policy,tag.section)">{{ tag.label }}</button>
+              <button v-for="tag in tags" :key="tag.label" type="button" class="op-tag policy-rule" :class="{extension:tag.section==='plugin'}"
+                :aria-label="policy.id + ' · ' + tag.label" @click="open(policy,tag.section)"><Plug v-if="tag.section==='plugin'" :size="13" />{{ tag.label }}</button>
               <span v-if="!tags.length">—</span>
             </div></td>
             <td><button type="button" class="op-btn compact" :class="{ 'policy-bound':routes.length }" :title="routes.slice(0, 8).join('、') + (routes.length > 8 ? ' …' : '')" @click="open(policy,'routes')">
@@ -264,7 +283,7 @@ const { page, visible } = usePage(keyword, group)
       <ShieldCheck :size="28" /><strong>尚未配置路由策略</strong>
       <span>为多个 HTTP 或 HTTPS 路由复用同一组规则。</span>
       <div v-if="!readOnly" class="policy-starters">
-        <button v-for="tab in fields.slice(0,4)" :key="tab.id" type="button" class="policy-start" @click="open(undefined,tab.id)">
+        <button v-for="tab in fields.slice(0,-1)" :key="tab.id" type="button" class="policy-start" @click="open(undefined,tab.id)">
           <component :is="tab.icon" class="policy-start-icon" :size="18" />
           <strong>{{ tab.title }}</strong>
           <span>{{ tab.detail }}</span>
@@ -287,7 +306,9 @@ const { page, visible } = usePage(keyword, group)
     </div>
     <div class="policy-tabs" role="group" aria-label="策略设置">
       <button v-for="tab in fields" :key="tab.id" type="button" :aria-pressed="section === tab.id"
-        @click="section = tab.id"><component :is="tab.icon" :size="14" />{{ tab.title }}{{ tab.id === 'routes' ? ' · ' + bound.length : '' }}</button>
+        @click="section = tab.id"><component :is="tab.icon" :size="15" />
+        <span>{{ tab.title }}{{ tab.id === 'routes' ? ' · ' + bound.length : '' }}</span>
+      </button>
     </div>
     <template v-if="section === 'access'">
       <div class="ops-grid">
@@ -311,6 +332,8 @@ const { page, visible } = usePage(keyword, group)
     </template>
     <PolicyConsumers v-else-if="section === 'consumers'" v-model:index="consumerIndex"
       v-model:single="form.apiKeyEnv" :rows="consumers" :others="otherConsumers" :aliases="aliases" :read-only="readOnly"/>
+    <PluginBinding v-else-if="section === 'plugin'" :ctx="ctx" :draft="plugin" :was-enabled="!!form.plugin"
+      :ai-bound="aiBound" :read-only="readOnly"/>
     <template v-else-if="section === 'limits'">
       <div class="ops-grid">
         <label>每秒请求数<input v-model.number="form.ratePerSecond" type="number" min="0" step="1" :readonly="readOnly"></label>
@@ -335,10 +358,19 @@ const { page, visible } = usePage(keyword, group)
         </div>
         <label class="op-check"><input type="checkbox" v-model="onlyBound">只看已选</label>
       </div>
+      <div class="route-batch" v-if="!readOnly && (displayed.length || bindings.added.length || bindings.removed.length)">
+        <span>新增 <b>{{ bindings.added.length }}</b> · 解除 <b>{{ bindings.removed.length }}</b> 条绑定</span>
+        <template v-if="displayed.length">
+          <button type="button" class="op-btn compact" @click="selectDisplayed(true)">选中显示的 {{ displayed.length }} 条</button>
+          <button type="button" class="op-btn compact" @click="selectDisplayed(false)">取消显示项</button>
+        </template>
+      </div>
       <div class="policy-routes">
-        <label class="op-check" v-for="r in options.slice(0, shownRoutes)" :key="r.id">
+        <label class="op-check" v-for="{route:r,order,change} in reviewed" :key="r.id">
           <input v-model="bound" type="checkbox" :value="r.id" :disabled="readOnly">
-          <span><strong>{{ r.id }}</strong><small v-if="r.note">{{ r.note }}</small><small>{{ r.listenerId }} · {{ r.host }}{{ r.pathPrefix }}</small></span>
+          <span><strong>{{ r.id }} <b v-if="change" class="op-tag" :class="{warn:change==='解绑'}">{{ change }}</b></strong><small v-if="r.note">{{ r.note }}</small><small>{{ r.listenerId }} · {{ r.host }}{{ r.pathPrefix }}</small>
+            <small v-if="order.length || change">绑定顺序 · {{ order.join(' → ') || '无' }}</small>
+          </span>
           <b class="op-tag" v-if="r.action==='ai'">AI</b>
         </label>
         <button v-if="shownRoutes < options.length" type="button" class="op-btn compact" @click="shownRoutes += 50">
@@ -367,8 +399,9 @@ const { page, visible } = usePage(keyword, group)
 .policy-name {min-width:155px;max-width:320px}
 .policy-note {display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;white-space:normal;margin:4px 0 0 24px}
 .policy-rule {transition:color .15s,background .15s}
+.policy-rule.extension {background:var(--soft);color:var(--blue);white-space:normal;overflow-wrap:anywhere;max-width:100%}
 .policy-rule:is(:hover,:focus-visible) {color:var(--blue);background:#e2ecff}
-.policy-starters { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; width:min(100%,764px); margin-top:14px }
+.policy-starters { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; width:min(100%,700px); margin-top:14px }
 @container ops (max-width:800px) {
   .policy-starters {grid-template-columns:repeat(2,minmax(0,1fr));max-width:490px}
 }
@@ -383,11 +416,14 @@ const { page, visible } = usePage(keyword, group)
 .policy-start:is(:hover,:focus-visible) .policy-start-arrow { color:var(--blue) }
 .policy-start strong { font-size:14px; color:var(--text) }
 .policy-start span, .policy-routes small { color:var(--muted); font-size:12px }
-.policy-tabs { display:flex; flex-wrap:wrap; gap:4px; padding:4px; background:var(--bg); border:1px solid var(--subline); border-radius:10px }
-.policy-tabs button { flex:1; color:var(--muted); font-size:13px; gap:5px; white-space:nowrap; padding:8px; border-radius:7px }
+.policy-tabs { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)) minmax(104px,1.3fr); gap:3px; padding:4px; background:var(--bg); border:1px solid var(--subline); border-radius:10px }
+.policy-tabs button { flex-direction:column; color:var(--muted); font-size:12px; gap:4px; padding:7px 1px; border-radius:7px }
 .policy-tabs button:hover { color:var(--navy) }
 .policy-tabs button[aria-pressed=true] { color:var(--blue); background:var(--panel); box-shadow:0 1px 4px #153a8417; font-weight:600 }
 .policy-tools {display:flex;align-items:center;gap:14px}
+.route-batch {display:flex;align-items:center;flex-wrap:wrap;gap:6px;color:var(--muted);font-size:12px}
+.route-batch span {margin-right:auto}
+.route-batch b {color:var(--blue)}
 .policy-filter { position:relative;flex:1;min-width:0 }
 .policy-filter > svg { position:absolute; left:11px; top:50%; transform:translateY(-50%); color:var(--muted); pointer-events:none }
 .policy-filter input[type=search] { padding-left:34px }
@@ -398,17 +434,18 @@ const { page, visible } = usePage(keyword, group)
 .policy-routes label:has(:checked) { color:var(--navy); background:var(--soft); border-color:#b8cdf5 }
 .policy-routes input[type=checkbox] { width:16px; height:16px; flex:none; accent-color:var(--blue) }
 .policy-routes span { display:grid; gap:2px; overflow-wrap:anywhere;min-width:0 }
-.policy-routes .op-tag {margin-left:auto;background:#edf2ff;color:var(--blue)}
+.policy-routes .op-tag:not(.warn) {margin-left:auto;background:#edf2ff;color:var(--blue)}
 @container ops (max-width:620px) {
   .policy-starters { grid-template-columns:1fr; gap:8px }
   .policy-start { grid-template-columns:auto 1fr auto; align-items:center; padding:12px; gap:0 10px }
   .policy-start-icon { grid-row:span 2; margin:0 }
   .policy-start-arrow { position:static; grid-column:3; grid-row:1 / span 2 }
-  .policy-tabs button {flex:1 1 29%;font-size:12px;padding:7px 4px;gap:3px}
 }
 @media(max-width:680px) {
-  .policy-tabs { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)) }
-  .policy-tabs button { padding:8px 2px; font-size:12px; gap:3px }
+  .policy-tabs { grid-template-columns:repeat(3,minmax(0,1fr)) }
+  .policy-tabs button {flex-direction:row; padding:7px 1px;gap:4px}
+  .policy-tabs button:last-child {grid-column:1/-1}
+  .route-batch span {flex-basis:100%}
 }
 @media(max-width:380px) {
   .policy-tabs button svg { display:none }

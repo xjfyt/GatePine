@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { parseAddresses, corsDraft, corsFields, corsConflict, removesAiKey, headerRows, headerFields, policyTerms,
-  authConflict, consumerRows, consumerFields, ConsumerIssue } from './PolicyRules.ts'
+  authConflict, consumerRows, consumerFields, ConsumerIssue, pluginDraft, pluginFields, pluginConflict,
+  selectBindings, bindingChanges, policyOrder } from './PolicyRules.ts'
 
 test('an authenticated AI route retains a keyed policy after edits or unbinding', () => {
   const next={id:'key',apiKeyEnv:'GATEPINE_KEY_CHAT'}
@@ -27,6 +28,73 @@ const validation = { name: 'Error', message: /\p{Script=Han}/u }
 const customer = {id:'orders',note:'订单',keyEnvs:['GATEPINE_KEY_APP','GATEPINE_KEY_APP_V2'],rpm:60,models:['team/model:1']}
 const callerPolicy = {id:'teams',apiKeyEnv:'',consumers:[customer]}
 const caller = consumerRows([customer])[0]
+
+test('plugin binding defaults to no credentials and edits cannot mutate the source policy', () => {
+  const off = pluginDraft()
+  assert.equal(pluginFields(off,false), undefined)
+  assert.equal(pluginFields({...off,id:'auth',credential:'bearer',report:true},true), undefined)
+  assert.deepEqual(pluginFields(pluginDraft({id:'auth'}), false),
+    {id:'auth', credential:'none', timeoutMs:0, report:false})
+  const before = Object.freeze({id:'meter-1',timeoutMs:500,credential:'',report:true})
+  const draft = pluginDraft(before)
+  assert.equal(pluginFields(draft,true).credential, 'none')
+  draft.id = 'auth-2'
+  draft.credential = 'bearer'
+  draft.timeoutMs = 350
+  assert.deepEqual(pluginFields(draft,false), {id:'auth-2',credential:'bearer',timeoutMs:350,report:true})
+  assert.equal(before.id,'meter-1')
+  assert.equal(before.credential,'')
+})
+
+test('bearer opt-in requires a non-AI route, and a second plugin is rejected even for the same ID', () => {
+  const draft = pluginDraft({id:'auth',credential:'bearer'})
+  assert.throws(() => pluginFields(draft,true),/AI/)
+  const auth = {plugin:pluginFields(draft,false)}
+  assert.equal(pluginConflict(auth, auth), true)
+  assert.equal(pluginConflict(auth, {plugin:{id:'other'}}), true)
+  assert.equal(pluginConflict(auth, callerPolicy), false)
+  assert.equal(pluginConflict(callerPolicy, auth), false)
+  const ai = {action:'ai',policyIds:['teams']}
+  assert.equal(removesAiKey(ai, new Map([['teams',callerPolicy]]), {...auth,id:'teams'},true),true)
+})
+
+test('plugin form rejects paths, ambiguous credentials, malformed switches and invalid deadlines', () => {
+  const valid = pluginDraft({id:'Ab0_-'.repeat(6)+'v1', timeoutMs:5000})
+  for (const timeoutMs of [0,1,5000]) assert.equal(pluginFields({...valid,timeoutMs},false).timeoutMs, timeoutMs)
+  for (const invalid of [
+    ...['','x'.repeat(33),'a.b','..','a/b','a\\b','a b','凭据','a\n','K',123].map(id => ({id})),
+    ...[-1,5001,0.5,NaN,'',null].map(timeoutMs => ({timeoutMs})),
+    {credential:'Bearer'}, {credential:'token'}, {report:1}, {report:'false'},
+  ]) assert.throws(() => pluginFields({...valid,...invalid},false), validation)
+})
+
+test('binding multiple displayed routes leaves hidden rows and existing policy positions intact', () => {
+  const current = Object.freeze(['a','hidden'])
+  const page = [{id:'a'},{id:'b'},{id:'c'}]
+  const chosen = selectBindings(current, page, true)
+  assert.deepEqual(chosen,['a','hidden','b','c'])
+  assert.deepEqual(selectBindings(chosen, page, true),chosen)
+  assert.deepEqual(bindingChanges(current,chosen),{added:['b','c'],removed:[]})
+  const unbound = selectBindings(chosen, page, false)
+  assert.deepEqual(unbound,['hidden'])
+  assert.deepEqual(bindingChanges(current,unbound),{added:[],removed:['a']})
+  const order = Object.freeze(['headers','auth','cors'])
+  assert.equal(policyOrder(order,'auth',true),order)
+  assert.equal(policyOrder(order,'test',false),order)
+  assert.deepEqual(policyOrder(order,'auth',false),['headers','cors'])
+  assert.deepEqual(policyOrder(order,'rate',true),['headers','auth','cors','rate'])
+})
+
+test('caller quotas round trip and disabled limits do not expand legacy policy payloads', () => {
+  assert.equal(caller.maxConcurrency,0)
+  assert.equal(caller.tpm,0)
+  const limited = {...customer,maxConcurrency:1_000_000,tpm:4_294_967_295}
+  const [row] = consumerRows([limited])
+  assert.deepEqual(consumerFields([row], '',0),[limited])
+  assert.deepEqual(consumerFields([{...row,maxConcurrency:0,tpm:0}], '',0),[customer])
+  assert.deepEqual(consumerFields([{...row,tpm:0}], '',0),[{...customer,maxConcurrency:1_000_000}])
+  assert.deepEqual(consumerFields([{...row,maxConcurrency:0}], '',0),[{...customer,tpm:4_294_967_295}])
+})
 
 test('caller edits preserve the source, normalize lists and support overlapping rotation keys', () => {
   assert.deepEqual(consumerRows(), [])
@@ -71,6 +139,8 @@ test('invalid callers report the correct row without including supplied credenti
     {keyEnvs:'paste-test-do-not-echo'}, {keyEnvs:'GATEPINE_AI_PROVIDER'},
     {keyEnvs:Array.from({length:5},(_,n) => 'GATEPINE_KEY_' + n).join(',')},
     {rpm:-1},{rpm:1.2},{rpm:1_000_001},{rpm:NaN},{rpm:''},
+    ...[-1,1.1,1_000_001,'',NaN].map(maxConcurrency => ({maxConcurrency})),
+    ...[-1,0.7,4_294_967_296,'',Infinity].map(tpm => ({tpm})),
     ...['org//model','/','..','a/./b','x..y','a b','a,a',',','x'.repeat(129),
       Array.from({length:129},(_,n)=>String(n)).join(',')].map(models => ({models})),
   ]
@@ -287,6 +357,7 @@ test('policy search includes notes and header names but never header values', ()
   for (const term of ['gateway','订单团队','x-team','x-client','server']) assert.ok(terms.includes(term))
   assert.ok(!terms.includes('internal'))
   assert.ok(policyTerms(p).includes('gateway'))
+  assert.ok(policyTerms({...p,plugin:{id:'team-auth'}}).includes('team-auth'))
   const callers = policyTerms({...p,...callerPolicy})
   for (const term of ['orders','订单','team/model:1']) assert.ok(callers.includes(term))
   assert.ok(!callers.includes(customer.keyEnvs[0]))

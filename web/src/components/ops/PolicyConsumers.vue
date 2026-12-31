@@ -14,7 +14,7 @@ watch(index, () => { confirming.value = false })
 
 async function add() {
   if (props.readOnly || props.rows.length >= limit.value) return
-  props.rows.push({id:'', note:'', keyEnvs:single.value, models:'', rpm:0})
+  props.rows.push({id:'', note:'', keyEnvs:single.value, models:'', rpm:0, maxConcurrency:0, tpm:0})
   single.value = ''
   index.value = props.rows.length - 1
   await nextTick()
@@ -41,7 +41,7 @@ function allow(event: Event) {
     <span class="op-symbol"><UsersRound :size="19"/></span>
     <div>
       <strong>{{ single ? '当前共用一个 API Key' : '按应用授权与限流' }}</strong>
-      <p class="ops-tip">为每个调用方分配独立凭据、每分钟请求额度和可用模型。授权适用于此策略绑定的所有路由。</p>
+      <p class="ops-tip">为每个调用方分配独立凭据、并发上限、每分钟请求与 Token 额度和可用模型。授权适用于此策略绑定的所有路由。</p>
       <p v-if="single && !readOnly" class="ops-tip">转换时会把原变量名移到首个调用方。请先确认密钥值为 1–4096 个可见 ASCII 字符且不含空格。</p>
       <p v-if="!readOnly && !limit" class="ops-tip">全部策略合计已达 1024 个调用方。</p>
     </div>
@@ -63,10 +63,9 @@ function allow(event: Event) {
       <button type="button" class="op-btn compact" @click="confirming = false">保留</button>
       <button type="button" class="op-btn compact danger" @click="remove">确认移除</button>
     </div>
-    <div class="identity">
+    <div class="ops-grid">
       <label>调用方标识<input v-model.trim="row.id" ref="name" :readonly="readOnly" aria-label="调用方标识" maxlength="64" spellcheck="false" placeholder="billing-app"></label>
       <label>调用方备注<input v-model="row.note" :readonly="readOnly" aria-label="调用方备注" placeholder="例如，财务月报"></label>
-      <label>每分钟请求数<input v-model.number="row.rpm" :readonly="readOnly" aria-label="每分钟请求数" type="number" min="0" max="1000000" step="1"></label>
     </div>
     <div class="ops-grid">
       <label>密钥环境变量名
@@ -84,9 +83,17 @@ function allow(event: Event) {
         </select>
       </div>
     </div>
+    <div class="quota" role="group" aria-label="调用方额度">
+      <div>
+        <label>每分钟请求数<input v-model.number="row.rpm" :readonly="readOnly" aria-label="每分钟请求数" type="number" min="0" max="1000000" step="1"></label>
+        <label>并发上限<input v-model.number="row.maxConcurrency" :readonly="readOnly" aria-label="调用方并发上限" type="number" min="0" max="1000000" step="1"></label>
+        <label>每分钟 Token 数<input v-model.number="row.tpm" :readonly="readOnly" aria-label="每分钟 Token 数" type="number" min="0" max="4294967295" step="1"></label>
+      </div>
+      <span class="ops-tip">各项填 0 表示不限。流式请求持续占用并发名额。Token 额度仅限制 AI 请求，按本窗口内已成功上报的用量判断，实际用量可能超出设定值。</span>
+    </div>
     <p class="tip">
       <KeyRound :size="15"/>
-      <span>通过 X-API-Key 认证，AI 路由也可用 Bearer。每个调用方跨绑定路由共享额度，0 表示不限。模型列表请求计入额度，回源重试不重复计数。保留标识轮换凭据时，额度不重置。</span>
+      <span>通过 X-API-Key 认证，AI 路由也可用 Bearer。每个调用方跨绑定路由共享额度。模型列表计入请求数，回源重试不重复计数。保留标识轮换凭据时，额度不重置。</span>
     </p>
   </template>
 </template>
@@ -102,15 +109,17 @@ function allow(event: Event) {
 .toolbar select { flex:1; min-width:0; max-width:100%; font-size:13px }
 .confirm { flex-wrap:wrap; padding:10px 12px; color:#93501a; background:#fff5e8; border-radius:9px }
 .confirm span { flex:1 1 220px }
-.identity { display:grid; gap:14px; grid-template-columns:1fr 1.2fr minmax(130px,0.8fr) }
-.identity label,.models { min-width:0 }
+.quota {border:1px solid var(--line); border-radius:10px; padding:12px 14px; background:var(--hover)}
+.quota>div {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-bottom:8px}
+.quota label,.models { min-width:0 }
 .ops-grid { align-items:start }
 .models select { margin-top:8px; font-size:12px; max-width:100% }
 textarea { font:13px/1.65 ui-monospace,Consolas,monospace }
 .tip { align-items:flex-start; background:var(--hover); color:var(--navy); line-height:1.65; border-radius:8px; font-size:12px; padding:11px 13px }
 .tip svg { flex:none; margin-top:2px }
 @media (max-width:620px) {
-  .identity { grid-template-columns:minmax(0,1fr); gap:12px }
+  .quota>div {grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px}
+  .quota label:last-child {grid-column:1/-1}
   .intro { flex-wrap:wrap; padding:14px; align-items:flex-start; gap:10px }
   .intro>div { flex:1 1 150px }
   .intro .op-btn { width:100% }
