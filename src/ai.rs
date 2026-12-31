@@ -1,0 +1,318 @@
+//! Opt-in OpenAI-compatible ingress. One immutable snapshot supplies the route,
+//! deployment, service and client ACL throughout a request and its fallbacks.
+mod adapters;
+mod request;
+pub mod stats;
+#[cfg(test)]
+mod tests;
+mod validation;
+
+pub use validation::validate;
+
+use crate::{
+    model::{AiTarget, Route},
+    proxy,
+    runtime::{Runtime, Snapshot},
+};
+use axum::{
+    Json,
+    extract::Request,
+    http::{Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use rand::Rng;
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, net::SocketAddr, sync::Arc};
+
+type Outcome = (Response, String, String, Option<stats::Lease>);
+
+const MAX_ATTEMPTS: usize = 3;
+const CAPACITY_ENV: &str = "GATEPINE_AI_MAX_INFLIGHT";
+const CAPACITY_ERROR: &str = "GATEPINE_AI_MAX_INFLIGHT 须为 1 到 1024 的正整数";
+
+fn parse_capacity(value: &str) -> anyhow::Result<usize> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=1024).contains(n) && value.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| anyhow::anyhow!(CAPACITY_ERROR))
+}
+
+pub fn capacity() -> anyhow::Result<usize> {
+    match std::env::var(CAPACITY_ENV) {
+        Ok(value) => parse_capacity(&value),
+        Err(std::env::VarError::NotPresent) => Ok(32),
+        Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!(CAPACITY_ERROR),
+    }
+}
+
+// The raw byte bound alone cannot contain serde_json::Value amplification
+// for large arrays of very small elements. Count structural separators
+// outside strings before building either an input or output object tree.
+fn json_within_budget(bytes: &[u8], limit: usize) -> bool {
+    let mut quoted = false;
+    let mut escape = false;
+    let mut cost = 0;
+    for &b in bytes {
+        if escape {
+            escape = false;
+        } else if quoted && b == b'\\' {
+            escape = true;
+        } else if b == b'"' {
+            quoted = !quoted;
+        } else if !quoted && matches!(b, b',' | b'{' | b'[') {
+            cost += 1;
+            if cost > limit {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn error(status: StatusCode, code: &'static str) -> Response {
+    let kind = match status {
+        StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
+        status if status.is_client_error() => "invalid_request_error",
+        _ => "api_error",
+    };
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"error":{
+            "type":kind, "code":code, "message":status.canonical_reason().unwrap_or("Gateway error")
+        }})),
+    )
+        .into_response()
+}
+
+fn local(response: Response) -> Outcome {
+    (response, String::new(), String::new(), None)
+}
+
+fn reject(status: StatusCode, code: &'static str) -> Outcome {
+    local(error(status, code))
+}
+
+fn models(snap: &Snapshot, route: &Route, peer: SocketAddr) -> Outcome {
+    let names: BTreeSet<&str> = snap
+        .config
+        .ai_targets
+        .iter()
+        .filter(|t| t.route_id == route.id && snap.index.allows(&t.service_id, peer.ip()))
+        .map(|t| t.alias.as_str())
+        .collect();
+    let data: Vec<_> = names
+        .into_iter()
+        .map(|id| {
+            json!({
+                "id":id, "object":"model", "created":0, "owned_by":"gatepine"
+            })
+        })
+        .collect();
+    local(
+        (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"object":"list","data":data})),
+        )
+            .into_response(),
+    )
+}
+
+// Draw without replacement. Only the best remaining priority participates in
+// each weighted draw, so a standby cannot unexpectedly take primary traffic.
+fn take<'a>(
+    choices: &mut Vec<&'a AiTarget>,
+    draw: impl FnOnce(u32) -> u32,
+) -> Option<&'a AiTarget> {
+    if choices.len() <= 1 {
+        return choices.pop();
+    }
+    let priority = choices.iter().map(|t| t.priority).min()?;
+    let weight = |t: &AiTarget| u32::from(t.weight.max(1));
+    let total = choices
+        .iter()
+        .filter(|t| t.priority == priority)
+        .map(|t| weight(t))
+        .sum();
+    let mut ticket = draw(total);
+    let i = choices.iter().position(|t| {
+        if t.priority != priority {
+            return false;
+        }
+        if ticket < weight(t) {
+            return true;
+        }
+        ticket -= weight(t);
+        false
+    })?;
+    Some(choices.swap_remove(i))
+}
+
+fn match_model<'a>(
+    snap: &'a Snapshot,
+    route: &Route,
+    peer: SocketAddr,
+    alias: &str,
+    embeddings: bool,
+) -> Result<Vec<&'a AiTarget>, StatusCode> {
+    let mut choices = Vec::new();
+    let mut status = StatusCode::NOT_FOUND;
+    for t in snap
+        .config
+        .ai_targets
+        .iter()
+        .filter(|t| t.route_id == route.id && t.alias == alias)
+    {
+        if !snap.index.allows(&t.service_id, peer.ip()) {
+            if status == StatusCode::NOT_FOUND {
+                status = StatusCode::FORBIDDEN;
+            }
+        } else if embeddings && t.provider != "openai" {
+            status = StatusCode::BAD_REQUEST;
+        } else {
+            choices.push(t);
+        }
+    }
+    if choices.is_empty() {
+        Err(status)
+    } else {
+        Ok(choices)
+    }
+}
+
+fn request_shape(input: &Value, embeddings: bool) -> Option<(&str, bool)> {
+    let model = input.get("model")?.as_str()?;
+    let stream = match input.get("stream") {
+        Some(v) => v.as_bool()?,
+        None => false,
+    };
+    let valid_shape = if embeddings {
+        !stream
+            && input
+                .get("input")
+                .is_some_and(|v| v.is_string() || v.is_array())
+    } else {
+        input
+            .get("messages")?
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    };
+    (valid_shape && !model.is_empty()).then_some((model, stream))
+}
+
+pub async fn forward(
+    rt: Arc<Runtime>,
+    snap: Arc<Snapshot>,
+    route: &Route,
+    req: Request,
+    peer: SocketAddr,
+    https: bool,
+) -> Outcome {
+    if req.uri().query().is_some() {
+        return reject(StatusCode::BAD_REQUEST, "unsupported_query");
+    }
+    let embeddings = match (req.method(), req.uri().path()) {
+        (&Method::GET, "/v1/models") => return models(&snap, route, peer),
+        (&Method::POST, "/v1/chat/completions") => false,
+        (&Method::POST, "/v1/embeddings") => true,
+        (_, "/v1/models" | "/v1/chat/completions" | "/v1/embeddings") => {
+            return reject(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+        }
+        _ => return reject(StatusCode::NOT_FOUND, "unknown_endpoint"),
+    };
+    // Admit before reading any body. Hold the slot through downstream
+    // completion, including streaming and client cancellation.
+    let Ok(permit) = rt.ai_capacity.clone().try_acquire_owned() else {
+        return reject(StatusCode::TOO_MANY_REQUESTS, "gateway_busy");
+    };
+    let input = match request::read(req).await {
+        Ok(body) => body,
+        Err(status) => return reject(status, "invalid_body"),
+    };
+    let Some((alias, stream)) = request_shape(&input, embeddings) else {
+        return reject(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let mut choices = match match_model(&snap, route, peer, alias, embeddings) {
+        Ok(list) => list,
+        Err(status) => return reject(status, "model_unavailable"),
+    };
+    let mut attempts = 0;
+    let mut last: Option<(StatusCode, String, String, stats::Lease)> = None;
+    let mut unavailable = false;
+    while let Some(t) = take(&mut choices, |n| rand::thread_rng().gen_range(0..n)) {
+        let Some(service) = snap.index.service(&snap.config, &t.service_id) else {
+            return reject(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable");
+        };
+        let Some(headers) = request::headers(t, service, stream, |name| std::env::var(name).ok())
+        else {
+            unavailable = true;
+            continue;
+        };
+        let Some(lease) = rt.ai.try_acquire(t) else {
+            continue;
+        };
+        let Ok((path, bytes)) = adapters::encode(t, &input, embeddings, stream) else {
+            lease.finish(400, None);
+            if last.is_some() {
+                break;
+            }
+            return reject(StatusCode::BAD_REQUEST, "unsupported_request");
+        };
+        let Some(next) = request::build(path, bytes, headers) else {
+            lease.finish(502, None);
+            return reject(StatusCode::BAD_GATEWAY, "invalid_provider_request");
+        };
+        if let Some((status, _, _, previous)) = last.take() {
+            previous.finish(status.as_u16(), None);
+        }
+        attempts += 1;
+        let (response, endpoint) = proxy::forward(rt.clone(), service, next, peer, https).await;
+        let status = response.status();
+        // Never replay a POST on a timeout, transport error, decode failure,
+        // or after accepting a provider's stream.
+        if matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+        ) && !endpoint.is_empty()
+            && !rt.cancel.is_cancelled()
+            && attempts < MAX_ATTEMPTS
+            && !choices.is_empty()
+        {
+            last = Some((status, endpoint, service.id.clone(), lease));
+            continue;
+        }
+        drop(input);
+        let result = if status.is_success() {
+            adapters::decode(t, response, embeddings, stream)
+                .await
+                .unwrap_or_else(|_| error(StatusCode::BAD_GATEWAY, "invalid_provider_response"))
+        } else {
+            let safe = if status.is_client_error() || status.is_server_error() {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            error(safe, "provider_error")
+        };
+        return (
+            result,
+            endpoint,
+            service.id.clone(),
+            Some(lease.with_permit(permit)),
+        );
+    }
+    if let Some((status, endpoint, service, lease)) = last {
+        return (
+            error(status, "provider_error"),
+            endpoint,
+            service,
+            Some(lease.with_permit(permit)),
+        );
+    }
+    if unavailable {
+        reject(StatusCode::SERVICE_UNAVAILABLE, "provider_unavailable")
+    } else {
+        reject(StatusCode::TOO_MANY_REQUESTS, "target_unavailable")
+    }
+}

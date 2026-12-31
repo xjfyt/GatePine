@@ -1,0 +1,227 @@
+use super::*;
+use crate::model::Config;
+use axum::body::{Body, to_bytes};
+
+fn config() -> Config {
+    serde_json::from_value(json!({
+        "services":[{"id":"origin","protocol":"http","endpoints":[{"host":"::1","port":8000}]}],
+        "policies":[{"id":"auth","apiKeyEnv":"GATEPINE_KEY_DEMO"}],
+        "routes":[{"id":"private","action":"ai","policyIds":["auth"]}],
+        "aiTargets":[{"id":"a","routeId":"private","alias":"demo","provider":"openai",
+             "serviceId":"origin","model":"org/model:2"}]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn validates_only_explicit_authenticated_collections() {
+    let cfg = config();
+    validate(&Config::default()).unwrap();
+    validate(&cfg).unwrap();
+    let invalid: &[fn(&mut Config)] = &[
+        |c| c.routes.clear(),
+        |c| {
+            c.routes[0].query.insert("x".into(), "y".into());
+        },
+        |c| c.routes[0].action = "proxy".into(),
+        |c| c.routes[0].policy_ids.clear(),
+        |c| c.policies[0].api_key_env.clear(),
+        |c| c.ai_targets.clear(),
+        |c| c.ai_targets.push(c.ai_targets[0].clone()),
+        |c| c.ai_targets[0].route_id = "other".into(),
+        |c| c.ai_targets[0].service_id = "other".into(),
+        |c| c.ai_targets[0].model = "a/../b".into(),
+        |c| c.ai_targets[0].alias = "a//b".into(),
+        |c| c.ai_targets[0].base_path = "/v1/".into(),
+        |c| c.ai_targets[0].base_path = "/v1?x=2".into(),
+        |c| c.ai_targets[0].provider = "gemini".into(),
+        |c| c.ai_targets[0].key_env = "GATEPINE_KEY_DEMO".into(),
+        |c| c.ai_targets[0].priority = 1001,
+        |c| c.ai_targets[0].weight = 1001,
+        |c| c.ai_targets[0].rpm = 1_000_001,
+        |c| c.ai_targets[0].max_concurrency = 1025,
+        |c| c.services[0].preserve_host = true,
+        |c| c.services[0].protocol = "tcp".into(),
+        |c| c.services[0].server_name = "provider.example".into(),
+        |c| c.services[0].endpoints[0].host = "localhost".into(),
+    ];
+    for change in invalid {
+        let mut bad = cfg.clone();
+        change(&mut bad);
+        assert!(validate(&bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn remote_credentials_require_one_https_origin() {
+    let mut cfg = config();
+    cfg.services[0].endpoints[0].host = "upstream.example".into();
+    cfg.ai_targets[0].key_env = "GATEPINE_AI_DEMO".into();
+    assert!(validate(&cfg).is_err());
+    cfg.services[0].protocol = "https".into();
+    validate(&cfg).unwrap();
+    let mut ep = cfg.services[0].endpoints[0].clone();
+    ep.port += 1;
+    cfg.services[0].endpoints.push(ep);
+    assert!(validate(&cfg).is_err());
+    cfg.services[0].endpoints.pop();
+    cfg.ai_targets[0].key_env.clear();
+    assert!(validate(&cfg).is_err());
+}
+
+#[test]
+fn credential_lookup_is_origin_bound_and_provider_specific() {
+    let mut cfg = config();
+    let target = &mut cfg.ai_targets[0];
+    let svc = &cfg.services[0];
+    target.key_env = "GATEPINE_AI_DEMO".into();
+    let lookup = |k: &str| match k {
+        "GATEPINE_AI_DEMO_ORIGIN" => Some("http://[::1]:8000".to_owned()),
+        "GATEPINE_AI_DEMO" => Some("fixture".to_owned()),
+        _ => None,
+    };
+    for (provider, field) in [
+        ("openai", "authorization"),
+        ("anthropic", "x-api-key"),
+        ("gemini", "x-goog-api-key"),
+    ] {
+        target.provider = provider.into();
+        let h = request::headers(target, svc, true, lookup).unwrap();
+        assert!(h[field].is_sensitive());
+        assert_eq!(h["accept"], "text/event-stream");
+        assert!(!format!("{h:?}").contains("fixture"));
+        assert_eq!(h.contains_key("anthropic-version"), provider == "anthropic");
+    }
+    assert!(request::headers(target, svc, false, |_| None).is_none());
+    let mut moved = svc.clone();
+    moved.endpoints[0].port += 1;
+    assert!(request::headers(target, &moved, false, lookup).is_none());
+}
+
+#[test]
+fn priority_then_weight_draws_never_repeat() {
+    let a = AiTarget {
+        weight: 3,
+        ..Default::default()
+    };
+    let b = AiTarget::default();
+    let standby = AiTarget {
+        priority: 1,
+        weight: 1000,
+        ..Default::default()
+    };
+    let mut choices = vec![&a, &standby, &b];
+    assert_eq!(
+        take(&mut choices, |n| {
+            assert_eq!(n, 4);
+            3
+        }),
+        Some(&b)
+    );
+    assert_eq!(take(&mut choices, |n| n - 1), Some(&a));
+    assert_eq!(take(&mut choices, |_| 0), Some(&standby));
+    assert_eq!(take(&mut choices, |_| panic!()), None);
+}
+
+#[tokio::test]
+async fn catalog_and_selection_obey_route_and_service_acl() {
+    let mut cfg = config();
+    let mut denied = cfg.services[0].clone();
+    denied.id = "blocked".into();
+    denied.deny_ips = vec!["127.0.0.0/8".into()];
+    cfg.services.push(denied);
+    for (id, route, alias, service) in [
+        ("b", "private", "demo", "blocked"),
+        ("c", "private", "private-only", "blocked"),
+        ("d", "other", "unrelated", "origin"),
+    ] {
+        cfg.ai_targets.push(AiTarget {
+            id: id.into(),
+            route_id: route.into(),
+            alias: alias.into(),
+            service_id: service.into(),
+            ..cfg.ai_targets[0].clone()
+        });
+    }
+    let snap = Snapshot {
+        revision: 1,
+        ready: true,
+        index: crate::index::Index::new(&cfg),
+        tls: crate::tls::build(&cfg, std::path::Path::new(".")).unwrap(),
+        config: Arc::new(cfg),
+    };
+    let route = &snap.config.routes[0];
+    let peer = "127.0.0.1:10000".parse().unwrap();
+    let body = models(&snap, route, peer).0.into_body();
+    let catalog: Value = serde_json::from_slice(&to_bytes(body, 1024).await.unwrap()).unwrap();
+    assert_eq!(catalog["data"].as_array().unwrap().len(), 1);
+    assert_eq!(catalog["data"][0]["id"], "demo");
+    assert_eq!(
+        match_model(&snap, route, peer, "demo", false).unwrap(),
+        [&snap.config.ai_targets[0]]
+    );
+    assert_eq!(
+        match_model(&snap, route, peer, "private-only", false).unwrap_err(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        match_model(&snap, route, peer, "unrelated", false).unwrap_err(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[test]
+fn count_only_structural_separators_and_validate_request_shape() {
+    let sample = serde_json::to_vec(&json!({"text":"a, \"[b]{c}\\","ids":[1,2]})).unwrap();
+    assert!(json_within_budget(&sample, 4));
+    assert!(!json_within_budget(&sample, 3));
+    assert!(request_shape(&json!({"model":"m","messages":[]}), false).is_none());
+    assert!(request_shape(&json!({"model":"m","messages":[{}],"stream":"true"}), false).is_none());
+    assert!(request_shape(&json!({"model":"m","input":"a","stream":true}), true).is_none());
+    assert_eq!(
+        request_shape(&json!({"model":"m","messages":[{}]}), false),
+        Some(("m", false))
+    );
+}
+
+#[tokio::test]
+async fn ingress_rejects_unsupported_or_oversized_payloads() {
+    let read = |mime: &str, b: Body| {
+        request::read(
+            Request::post("/")
+                .header("content-type", mime)
+                .body(b)
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        read("text/plain", Body::from("{}")).await,
+        Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+    );
+    assert_eq!(
+        read("application/json", Body::from("{")).await,
+        Err(StatusCode::BAD_REQUEST)
+    );
+    assert_eq!(
+        read(
+            "application/json",
+            Body::from(vec![b' '; 2 * 1024 * 1024 + 1])
+        )
+        .await,
+        Err(StatusCode::PAYLOAD_TOO_LARGE)
+    );
+    assert_eq!(
+        read("application/json; charset=utf-8", Body::from("{}")).await,
+        Ok(json!({}))
+    );
+}
+
+#[test]
+fn instance_limit_is_a_bounded_positive_integer() {
+    for n in [1, 32, 1024] {
+        assert_eq!(parse_capacity(&n.to_string()).unwrap(), n);
+    }
+    for invalid in ["", "0", "-1", "1025", "32.0", "10 ", "one"] {
+        assert!(parse_capacity(invalid).is_err());
+    }
+}
