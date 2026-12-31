@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Offline PEM check and opt-in Certbot → GatePine certificate deployment."""
 import argparse
+from contextlib import ExitStack, contextmanager
 import copy
 from datetime import datetime, timezone
+import errno
 import http.client
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import socket
 import stat
@@ -24,6 +27,137 @@ import urllib.request
 
 class Problem(Exception):
     """Only explicitly sanitized messages from this class reach stderr."""
+
+
+class Attempt:
+    """Only controlled enum values and numeric revisions enter a status file."""
+
+    def __init__(self):
+        self.stage = "access"
+        self.status = "checking"
+        self.revision = None
+        self.warning = False
+
+
+def utc_stamp(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def previous_checks(directory, name, identifier):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(fd, "rb") as stream:
+        meta = os.fstat(fd)
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+                or meta.st_mode & 0o022 or meta.st_nlink != 1 or not 0 < meta.st_size <= 1024):
+            raise Problem("旧续期报告文件或权限无效，已停止本轮")
+        raw = stream.read(1025)
+    try:
+        old = json.loads(raw)
+        dates = {"attemptedAt", "lastSuccessAt", "lastVerifiedAt", "nextCheckAt"}
+        fields = dates | {"version", "id", "status", "warning", "revision", "errorCode"}
+        if (len(raw) != meta.st_size or not isinstance(old, dict)
+                or set(old) - fields or "attemptedAt" not in old or type(old.get("warning")) is not bool
+                or type(old.get("version")) is not int or old["version"] != 1
+                or old.get("id") != identifier or old.get("status") not in
+                ("checking", "not_due", "unchanged", "deployed", "failed")):
+            raise ValueError
+        if "revision" in old and (type(old["revision"]) is not int or not 0 <= old["revision"] < 2**64):
+            raise ValueError
+        if ((old["status"] == "failed") != ("errorCode" in old)
+                or "errorCode" in old and old["errorCode"] not in (
+                    "access", "metadata", "issue", "inspect", "import", "preview", "publish",
+                    "tls_rollback", "rollback_unconfirmed")):
+            raise ValueError
+        # Never copy arbitrary fields or text from an existing file.
+        for key in dates.intersection(old):
+            stamp = old[key]
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", stamp):
+                raise ValueError
+            datetime.fromisoformat(stamp[:-1] + "+00:00")
+        return {key: old[key] for key in ("lastSuccessAt", "lastVerifiedAt") if key in old}
+    except (TypeError, ValueError, RecursionError):
+        raise Problem("旧续期报告格式或证书 ID 无效，已停止本轮") from None
+
+
+def write_status(directory, name, row):
+    data = (json.dumps(row, separators=(",", ":")) + "\n").encode("ascii")
+    if len(data) > 1024:
+        raise Problem("续期报告超过大小上限")
+    temporary = "." + secrets.token_hex(16) + ".tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fchmod(fd, 0o640)
+            os.fsync(fd)
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+    try:
+        os.fsync(directory)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+            raise
+
+
+@contextmanager
+def reporting(args):
+    attempt = Attempt()
+    if args.status_dir is None:
+        yield attempt
+        return
+    import fcntl
+    with ExitStack() as stack:
+        name = args.id + ".json"
+        try:
+            directory = os.open(args.status_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, directory)
+            meta = os.fstat(directory)
+            if meta.st_uid != os.geteuid() or meta.st_mode & 0o022:
+                raise Problem("续期报告目录必须归运行账户所有且仅允许属主写入")
+            lock = os.open("." + args.id + ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
+                           | os.O_NONBLOCK, 0o600, dir_fd=directory)
+            stack.callback(os.close, lock)
+            meta = os.fstat(lock)
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid()
+                    or meta.st_nlink != 1 or meta.st_mode & 0o077):
+                raise Problem("续期报告锁文件或权限无效")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Problem("同一证书的续期检查正在进行，本轮跳过") from None
+            row = previous_checks(directory, name, args.id)
+            row.update(version=1, id=args.id, attemptedAt=utc_stamp(time.time()),
+                       status="checking", warning=False)
+            write_status(directory, name, row)
+        except OSError:
+            raise Problem("无法初始化续期报告，检查目录和权限，未开始本轮") from None
+        try:
+            yield attempt
+        except BaseException:
+            row.update(status="failed", errorCode=attempt.stage)
+            raise
+        else:
+            now = utc_stamp(time.time())
+            row.update(status=attempt.status, warning=attempt.warning, lastSuccessAt=now)
+            if attempt.status in ("deployed", "unchanged"):
+                row["lastVerifiedAt"] = now
+        finally:
+            if type(attempt.revision) is int and 0 <= attempt.revision < 2**64:
+                row["revision"] = attempt.revision
+            if args.watch:
+                row["nextCheckAt"] = utc_stamp(time.time() + args.interval_hours * 3600)
+            try:
+                write_status(directory, name, row)
+            except OSError:
+                raise Problem("无法写入续期结果，请先核对发布历史及入口证书") from None
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -215,24 +349,32 @@ def binding(args, config):
     return bound
 
 
-def deploy(args, api, state, material, previous_expiry=None):
+def deploy(args, api, state, material, previous_expiry=None, attempt=None):
+    attempt = attempt or Attempt()
     pem, key, der, expiry = material
     base = state["revision"]
     config = copy.deepcopy(state["config"])
     current = next((c for c in config["certificates"] if c["id"] == args.id), None)
+    attempt.stage = "metadata"
     bound = binding(args, config)
     if bound and current and current_cert(args) == der:
+        attempt.status, attempt.revision = "unchanged", base
         print("入口已经在使用该证书，跳过发布")
         return
     if previous_expiry is not None:
+        attempt.stage = "inspect"
         if expiry <= previous_expiry:
             raise Problem("候选证书未延长有效期，保留当前版本")
     elif current:
         infos = api("/certificates")
         old = next((c for c in infos if c["id"] == args.id), None)
+        if old and old.get("revision", base) != base:
+            raise Problem("检查证书期间配置版本发生变化，请重新检查")
         days = int((expiry - time.time()) // 86400)
+        attempt.stage = "inspect"
         if old and old["daysLeft"] > days:
             raise Problem("候选证书比在用证书更早到期，停止替换")
+    attempt.stage = "import"
     ref = api("/certificates/import", {"id": args.id, "certPem": pem, "keyPem": key})
     if set(ref) != {"id", "certFile", "keyFile"} or ref["id"] != args.id:
         raise Problem("证书导入响应不符合预期")
@@ -241,9 +383,11 @@ def deploy(args, api, state, material, previous_expiry=None):
     else:
         config["certificates"].append(ref)
     proposal = {"baseRevision": base, "config": config, "reason": "证书轮换 " + args.id}
+    attempt.stage = "preview"
     preview = api("/preview", proposal)
     if preview["warnings"] and not args.allow_warnings:
         raise Problem("预览存在警告，需人工核对后再授权发布")
+    attempt.stage = "publish"
     try:
         published = api("/publish", proposal)
     except Problem:
@@ -253,9 +397,11 @@ def deploy(args, api, state, material, previous_expiry=None):
         if published["revision"] != base + 1 or published["config"] != config:
             raise
     rev = published["revision"]
+    attempt.stage = "rollback_unconfirmed"
     for delay in (0, 1, 2):
         time.sleep(delay)
         if current_cert(args) == der:
+            attempt.status, attempt.revision = "deployed", rev
             print(f"版本 {rev} 已通过 TLS 验证")
             return
     try:
@@ -263,6 +409,8 @@ def deploy(args, api, state, material, previous_expiry=None):
                                      "reason": "证书轮换验证失败 " + args.id})
     except Problem:
         raise Problem(f"版本 {rev} TLS 核验未通过，回滚未确认。请立即核对当前版本及版本 {base}") from None
+    attempt.revision = restored["revision"]
+    attempt.stage = "tls_rollback"
     raise Problem(f"TLS 核验未通过，已以版本 {restored['revision']} 恢复版本 {base} 的配置")
 
 
@@ -290,6 +438,7 @@ def parser():
     p.add_argument("--admin", default="http://127.0.0.1:9080")
     p.add_argument("--admin-ca", type=Path)
     p.add_argument("--token-file", type=Path)
+    p.add_argument("--status-dir", type=Path, help="可选的续期报告目录，须为本机绝对路径且带 --apply")
     p.add_argument("--watch", action="store_true", help="持续轮换已绑定证书，须同时给出 --apply 和 --token-file")
     p.add_argument("--interval-hours", type=int, default=12, help="持续检查间隔 1 至 24 小时，默认 12")
     p.add_argument("--renew-before-days", type=int, help="仅在剩余指定天数以内轮换已绑定证书，1 至 90 天，持续模式默认 30")
@@ -300,6 +449,10 @@ def parser():
 
 
 def settings(args):
+    if args.status_dir is not None and (
+            not args.apply or os.name != "posix" or not args.status_dir.is_absolute()
+            or not args.status_dir.name or ".." in args.status_dir.parts):
+        raise Problem("续期报告要求 --apply 和已有的 POSIX 绝对路径目录")
     if args.watch:
         if not args.apply or not args.token_file:
             raise Problem("持续模式必须指定 --apply 和 --token-file")
@@ -335,6 +488,8 @@ def renewal_window(args, api, state, bound):
     cert = next((c for c in api("/certificates") if c["id"] == args.id), None)
     if not cert or not cert.get("expiresAt") or not cert.get("names"):
         raise Problem("无法确认当前证书和有效期，不自动签发")
+    if cert.get("revision", state["revision"]) != state["revision"]:
+        raise Problem("检查证书期间配置版本发生变化，请重新检查")
     names = {name.lower() for name in cert["names"]}
     host = args.sni.rstrip(".").lower()
     if host not in names and ("." not in host or "*." + host.split(".", 1)[1] not in names):
@@ -356,6 +511,13 @@ def warning(days, threshold):
 
 def run(args):
     directory = settings(args)
+    with reporting(args) as attempt:
+        result = check(args, directory, attempt)
+        attempt.warning = result == 2
+        return result
+
+
+def check(args, directory, attempt):
     if not args.apply and args.source != "pem" and not directory.exists():
         print("离线检查完成，尚无本地证书。未调用 Certbot 或管理 API")
         return 0
@@ -366,6 +528,7 @@ def run(args):
         api = Management(args.admin, token, args.admin_ca)
         if api("/me").get("role") != "admin":
             raise Problem("证书轮换需要管理员权限")
+        attempt.stage = "metadata"
         state = api("/config")
         bound = binding(args, copy.deepcopy(state["config"]))
         if args.renew_before_days is not None:
@@ -373,15 +536,18 @@ def run(args):
             left = previous_expiry - time.time()
             if left > args.renew_before_days * 86400:
                 days = int(left // 86400)
+                attempt.status, attempt.revision = "not_due", state["revision"]
                 print(f"在用证书剩余 {days} 个整日，未到续期窗口")
                 return warning(days, args.warn_days)
         if args.source != "pem":
+            attempt.stage = "issue"
             issue(args)
+    attempt.stage = "inspect"
     material = inspect(directory, args.sni, args.ca_file, names)
     days = int((material[3] - time.time()) // 86400)
     print(f"候选证书链和域名验证通过，剩余 {days} 个整日")
     if args.apply:
-        deploy(args, api, state, material, previous_expiry)
+        deploy(args, api, state, material, previous_expiry, attempt)
     else:
         print("离线检查完成，未执行签发、联网或发布")
     return warning(days, args.warn_days)

@@ -3,6 +3,7 @@ import contextlib
 import copy
 from datetime import datetime, timezone
 import io
+import json
 import os
 from pathlib import Path
 import shlex
@@ -266,6 +267,14 @@ class ScheduledRenewal(unittest.TestCase):
                 renew.run(self.args)
             issue.assert_not_called()
 
+    def test_issuance_never_uses_mixed_revisions(self):
+        self.expire(3600)
+        self.info["revision"] = self.state["revision"] + 1
+        with patch.object(renew, "Management", return_value=self.api), patch.object(renew, "issue") as issue:
+            with self.assertRaisesRegex(renew.Problem, "配置版本"):
+                renew.run(self.args)
+            issue.assert_not_called()
+
     def test_systemd_template_maps_to_watch_options(self):
         folder = Path(renew.__file__).resolve().parents[1] / "deploy/systemd"
         settings = dict(line.split("=", 1) for line in (folder / "portal.conf.example").read_text().splitlines()
@@ -311,6 +320,157 @@ class ScheduledRenewal(unittest.TestCase):
             with self.assertRaisesRegex(renew.Problem, "有效期"):
                 renew.deploy(self.args, self.api, self.state, ("", "", b"other", 10), 11)
             self.assertEqual(self.calls, [])
+
+
+@unittest.skipUnless(os.name == "posix", "requires POSIX lock and directory descriptors")
+class StatusReport(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.reports = self.root / "reports"
+        self.reports.mkdir(mode=0o750)
+        self.token = self.root / "key"
+        self.token.write_text("private-demo")
+        self.token.chmod(0o600)
+        self.args = cli("--apply", "--pem-dir", str(self.root), "--token-file", str(self.token),
+                        "--status-dir", str(self.reports))
+        self.path = self.reports / "demo.json"
+        self.api = API()
+        self.clock = 1700000000
+        self.material = ("private-certificate", "private-key", b"new", self.clock + 12 * 86400)
+        active = contextlib.ExitStack()
+        self.addCleanup(active.close)
+        active.enter_context(patch.object(renew.time, "time", side_effect=lambda: self.clock))
+        active.enter_context(patch.object(renew.time, "sleep"))
+        self.management = active.enter_context(patch.object(renew, "Management", return_value=self.call))
+        self.inspect = active.enter_context(patch.object(renew, "inspect", return_value=self.material))
+        self.probe = active.enter_context(patch.object(renew, "probe", return_value=b"new"))
+
+    def load(self):
+        data = self.path.read_bytes()
+        self.assertLessEqual(len(data), 1024)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o640)
+        for token in (b"private", b"demo.example", b"127.0.0.1", str(self.root).encode()):
+            self.assertNotIn(token, data)
+        return json.loads(data)
+
+    def call(self, path, data=None):
+        if path == "/me":
+            self.assertEqual(self.load()["status"], "checking")
+            return {"role": "admin"}
+        if path == "/config":
+            return self.api.original
+        if path == "/certificates":
+            return [{"id": "demo", "daysLeft": 5, "names": ["demo.example"],
+                     "revision": 7, "expiresAt": renew.utc_stamp(self.clock + 5 * 86400)}]
+        return self.api(path, data)
+
+    def test_verified_check_then_failure_preserves_only_success_and_verification(self):
+        self.assertEqual(renew.run(self.args), 2)
+        stamp = "2023-11-14T22:13:20Z"
+        self.assertEqual(self.load(), {"version": 1, "id": "demo", "status": "unchanged",
+                                      "attemptedAt": stamp, "lastSuccessAt": stamp,
+                                      "lastVerifiedAt": stamp, "warning": True, "revision": 7})
+        self.clock += 3600
+        self.args.watch = True
+        self.management.side_effect = OSError("private-token")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(renew.cycle(self.args), 1)
+            self.assertNotIn("private", err.getvalue())
+        current = self.load()
+        self.assertEqual(current, {"version": 1, "id": "demo", "status": "failed",
+                                   "attemptedAt": renew.utc_stamp(self.clock), "warning": False,
+                                   "lastSuccessAt": stamp, "lastVerifiedAt": stamp,
+                                   "errorCode": "access",
+                                   "nextCheckAt": renew.utc_stamp(self.clock + 12 * 3600)})
+        self.management.side_effect = None
+        self.args.renew_before_days = 2
+        self.assertEqual(renew.run(self.args), 2)
+        recovered = self.load()
+        self.assertEqual(recovered["status"], "not_due")
+        self.assertNotIn("errorCode", recovered)
+        self.assertEqual(recovered["lastVerifiedAt"], stamp)
+        self.assertEqual(recovered["lastSuccessAt"], renew.utc_stamp(self.clock))
+        self.assertTrue(recovered["warning"])
+        self.assertEqual(self.probe.call_count, 1)
+        self.assertEqual(self.inspect.call_count, 1)
+
+    def test_report_distinguishes_deployed_rolled_back_and_unconfirmed(self):
+        self.probe.side_effect = [b"old", b"new"]
+        self.assertEqual(renew.run(self.args), 2)
+        success = self.load()
+        self.assertEqual((success["status"], success["revision"]), ("deployed", 8))
+        for failure, code, revision in ((None, "tls_rollback", 9),
+                                        ("concurrent", "rollback_unconfirmed", None),
+                                        ("preview", "preview", None),
+                                        ("stale", "publish", None)):
+            self.api = API(failure)
+            self.clock += 3600
+            self.probe.side_effect = [b"old"] * 4
+            with self.subTest(failure=failure), self.assertRaises(renew.Problem):
+                renew.run(self.args)
+            report = self.load()
+            self.assertEqual((report["status"], report["errorCode"]), ("failed", code))
+            self.assertEqual(report.get("revision"), revision)
+            self.assertEqual(report["lastVerifiedAt"], success["lastVerifiedAt"])
+
+    def test_failed_issue_and_inspection_never_serialize_exception_details(self):
+        self.inspect.side_effect = ValueError("private-certificate")
+        with self.assertRaises(ValueError):
+            renew.run(self.args)
+        self.assertEqual(self.load()["errorCode"], "inspect")
+        a = cli("--source", "webroot", "--domain", "demo.example", "--email", "demo@example.com",
+                "--agree-tos", "--webroot", str(self.root), "--apply", "--token-file", str(self.token),
+                "--status-dir", str(self.reports))
+        with patch.object(renew, "issue", side_effect=renew.Problem("private-error")), \
+                self.assertRaises(renew.Problem):
+            renew.run(a)
+        self.assertEqual(self.load()["errorCode"], "issue")
+
+    def test_lock_independence_and_interrupted_atomic_write(self):
+        other = copy.copy(self.args)
+        other.id = "demo-2"
+        with renew.reporting(self.args) as attempt:
+            with self.assertRaisesRegex(renew.Problem, "正在进行"):
+                renew.run(self.args)
+            with renew.reporting(other) as second:
+                second.status = "not_due"
+            self.assertEqual(self.load()["status"], "checking")
+            attempt.status = "not_due"
+        self.assertEqual(json.loads((self.reports / "demo-2.json").read_bytes())["id"], "demo-2")
+        old = self.path.read_bytes()
+        with patch.object(os, "replace", side_effect=OSError("private")), \
+                self.assertRaisesRegex(renew.Problem, "无法初始化"):
+            renew.run(self.args)
+        self.management.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), old)
+        self.assertFalse(list(self.reports.glob("*.tmp")))
+
+    def test_invalid_destination_or_stale_file_never_reaches_management(self):
+        for change in ({"apply": False}, {"status_dir": Path("relative")}, {"id": "../demo"}):
+            a = copy.copy(self.args)
+            vars(a).update(change)
+            with self.subTest(change=change), self.assertRaises(renew.Problem):
+                renew.run(a)
+        self.reports.chmod(0o770)
+        with self.assertRaises(renew.Problem):
+            renew.run(self.args)
+        self.reports.chmod(0o750)
+        self.path.symlink_to(self.token)
+        with self.assertRaises(renew.Problem):
+            renew.run(self.args)
+        self.assertEqual(self.token.read_text(), "private-demo")
+        self.path.unlink()
+        for raw in (b"private", b"X" * 1025,
+                    b'{"version":1,"id":"other","status":"checking"}',
+                    b'{"version":1,"id":"demo","status":"not_due","lastSuccessAt":"private"}'):
+            self.path.write_bytes(raw)
+            self.path.chmod(0o640)
+            with self.assertRaises(renew.Problem):
+                renew.run(self.args)
+            self.assertEqual(self.path.read_bytes(), raw)
+        self.management.assert_not_called()
 
 
 @unittest.skipUnless(shutil.which("openssl"), "requires local openssl fixture generator")
@@ -393,12 +553,14 @@ extendedKeyUsage=serverAuth
             self.assertEqual(renew.probe(args), renew.inspect(self.dir, "demo.example", self.ca)[2])
 
     @unittest.skipUnless(os.environ.get("GATEPINE_TEST_BINARY"), "set GATEPINE_TEST_BINARY")
+    @unittest.skipUnless(os.name == "posix", "requires POSIX status reports")
     def test_live_watch_rotates_once_and_skips_next_cycle(self):
         from scripts import smoke
 
         ports = smoke.fixture_ports()
-        with tempfile.TemporaryDirectory() as td, smoke.gateway(
-                os.environ["GATEPINE_TEST_BINARY"], td, ports["admin"], False) as guest:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as reports, smoke.gateway(
+                os.environ["GATEPINE_TEST_BINARY"], td, ports["admin"], False,
+                extra_env={"GATEPINE_RENEWAL_DIR": reports}) as guest:
             admin = guest.session("timeradmin", smoke.random_password(), "admin", bootstrap=True)
             grant = {"name": "timer", "role": "admin", "ttlDays": 1,
                      "scopes": ["config:read", "config:write", "certificates:write"]}
@@ -415,7 +577,8 @@ extendedKeyUsage=serverAuth
             subprocess.run(["openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048",
                             "-config", str(self.dir / "fixture.conf"), "-days", "60", "-out", str(pem),
                             "-keyout", str(Path(td) / "privkey.pem")], check=True, capture_output=True)
-            args = cli(*common, "--watch", "--pem-dir", td, "--ca-file", str(pem))
+            self.assertEqual(admin.call("/certificates")[0]["renewal"], {"status": "unavailable"})
+            args = cli(*common, "--watch", "--pem-dir", td, "--ca-file", str(pem), "--status-dir", reports)
             stop = Mock()
             stop.is_set.return_value = False
             stop.wait.side_effect = [False, True]
@@ -424,6 +587,18 @@ extendedKeyUsage=serverAuth
                 inspection.assert_called_once()
             self.assertEqual(admin.call("/config")["revision"], 2)
             self.assertEqual(renew.probe(args), renew.inspect(Path(td), "demo.example", pem)[2])
+            info = admin.call("/certificates")[0]
+            report = info["renewal"]
+            self.assertEqual(info["revision"], 2)
+            self.assertEqual(report, json.loads(Path(reports, "demo.json").read_bytes()))
+            self.assertEqual(report["status"], "not_due")
+            self.assertEqual(report["revision"], 2)
+            self.assertIn("lastVerifiedAt", report)
+            self.assertIn("nextCheckAt", report)
+            Path(reports, "demo.json").write_text('{"id":"demo","key":"private"}')
+            broken = admin.call("/certificates")[0]
+            self.assertEqual(broken["renewal"], {"status": "unavailable"})
+            self.assertEqual(broken["status"], "valid")
 
     def test_real_loopback_probe_matches_candidate(self):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

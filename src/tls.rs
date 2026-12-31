@@ -1,6 +1,7 @@
 //! HTTPS listener snapshots. Handshakes never read files or parse certificates.
 mod files;
 mod material;
+mod renewal;
 #[cfg(test)]
 mod tests;
 
@@ -191,7 +192,7 @@ pub fn import(root: &Path, body: Value) -> Result<Certificate> {
 // file must not hide status information for the other configured certificates.
 pub fn info(root: &Path, config: &Config) -> Result<Value> {
     let now = Utc::now();
-    let rows = config
+    let mut rows: Vec<Value> = config
         .certificates
         .iter()
         .map(|cert| {
@@ -218,5 +219,6 @@ pub fn info(root: &Path, config: &Config) -> Result<Value> {
             }
         })
         .collect();
+    renewal::enrich(&mut rows);
     Ok(Value::Array(rows))
 }

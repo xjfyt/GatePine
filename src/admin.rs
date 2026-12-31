@@ -253,9 +253,18 @@ async fn prometheus(State(rt): Shared) -> impl IntoResponse {
     )
 }
 async fn certificates(State(rt): Shared) -> Output {
-    blocking(move || tls::info(&rt.certs, &rt.config()))
-        .await
-        .map(Json)
+    blocking(move || {
+        let snapshot = rt.snapshot();
+        let mut certs = tls::info(&rt.certs, &snapshot.config)?;
+        if let Some(rows) = certs.as_array_mut() {
+            for row in rows {
+                row["revision"] = json!(snapshot.revision);
+            }
+        }
+        Ok(certs)
+    })
+    .await
+    .map(Json)
 }
 async fn import(
     State(rt): Shared,

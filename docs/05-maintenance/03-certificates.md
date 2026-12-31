@@ -3,11 +3,12 @@
 > **对应代码**
 > - `scripts/renew.py` — 离线检查、外部 Certbot 编排和带版本条件的发布
 > - `src/tls.rs` — 证书导入、状态、域名与握手选择
+> - `src/tls/renewal.rs` — 按证书 ID 读取和校验任务报告
 > - `tests/test_renew.py` — 定时检查、模拟管理接口与本地 TLS 回归
 > - `deploy/systemd/gatepine-renew@.service` — Linux 单域名 HTTP-01 进程模板
 >
 > **维护提示** — 证书目录、管理权限、版本或 Certbot 参数变化时核对
-> **最后验证** — 2026-12-31（本机网关验证挑战路径、真实 TLS 绑定、跨周期轮换与回滚。未向公网申请证书或注册系统服务）
+> **最后验证** — 2027-01-01（本次静态核对续期报告契约。此前已在本机网关验证挑战路径、TLS 绑定、跨周期轮换与回滚。未向公网申请证书或注册系统服务）
 
 ## 一、确定使用方式
 
@@ -113,7 +114,46 @@ python3 -u scripts/renew.py --watch --apply --id portal \
 | 1 | 操作失败，检查管理 API、证书、入口、Certbot 日志与发布状态 |
 | 2 | 所检查证书链的最早到期时间剩余整日数少于 `--warn-days`，默认 14 天，或启动参数错误。以错误信息区分 |
 
-## 六、Linux 服务部署示例
+## 六、可选续期报告
+
+需要从控制台查进度时，给带 `--apply` 的单次命令或持续任务增加 `--status-dir`。报告只用于观测，网关不会读取它来签发、加载或回滚证书。默认不写报告。每个实例分别准备一个专用目录，避免同一证书 ID 在不同网关间串用。
+
+1. 在 POSIX 主机的本地文件系统预建绝对路径目录，例如 `/var/lib/gatepine-renew/status`。目录由续期账户持有，不允许组或其他人写入，最后一级不能是软链接。建议权限 0750，设置受控读组，必要时设置目录的组继承或让续期进程以该组运行。报告权限 0640，网关需具备目录遍历和文件读取权限。不要把令牌、Certbot 目录和证书私钥放进报告目录。
+2. 网关进程设置 `GATEPINE_RENEWAL_DIR` 指向该目录。容器使用整个目录的只读挂载，例如 `/var/lib/gatepine-renew/status:/run/renewal:ro` 并在容器内设置 `GATEPINE_RENEWAL_DIR=/run/renewal`。单独挂载某个文件会错过原子替换。若采用下一节的 systemd 模板，需要在服务副本里为命令追加 `--status-dir /var/lib/gatepine-renew/status`，并将同一目录加入服务的 `ReadWritePaths`。
+3. 按现有签发来源运行一个任务。下例只同步外部系统提供的 PEM，需事先完成该证书的首次绑定。
+
+```bash
+python3 -u scripts/renew.py --id portal --sni portal.example.com \
+  --pem-dir /srv/certs/portal --watch --apply \
+  --token-file /etc/gatepine-renew/portal.token --port 8443 \
+  --status-dir /var/lib/gatepine-renew/status
+```
+
+在管理端 `GET /admin/v1/certificates` 的同 ID 条目中核对 `renewal`。字段缺失代表未启用报告读取，`unavailable` 代表该证书尚无报告、读取失败或格式异常。证书文件、续期任务、实际握手应分别核对。[Certbot 续期指南](https://eff-certbot.readthedocs.io/en/stable/using.html#renewing-certificates)说明 `certbot renew` 在无需更新时也可以成功退出。即使脚本检查通过，也不能据此认定 CA 签发了新证书。
+
+| `status` | 本轮证据与操作 |
+|---|---|
+| `checking` | 已开始，未写入终态。若长时间无变化，请检查进程是否退出、存储是否可写以及发布历史 |
+| `not_due` | 管理 API 元数据仍在轮换窗口外。本轮没有请求签发或连接 TLS 入口 |
+| `unchanged` | 已绑定且入口真实握手的叶证书与本地候选相同，跳过发布 |
+| `deployed` | 候选配置已发布且指定入口的真实 TLS 握手核验成功 |
+| `failed` | 本轮失败，依据下表和本机日志排查。旧成功时间不代表当前已恢复 |
+
+报告使用 `<证书 ID>.json`，每份不超过 1 KiB。固定字段为 `version=1`、`id`、`status`、`attemptedAt` 和 `warning`。时间用 UTC 秒，格式为 `2027-01-01T00:00:00Z`。`warning=true` 仅表示检查完成后剩余整天数低于预警门槛。可选 `lastSuccessAt` 记录最后一次成功检查，含窗口外跳过和预警。`lastVerifiedAt` 仅在入口握手成功时更新。可选 `revision` 标识本轮确认的配置版本，已回滚时记录恢复后版本。对照当前版本判断期间是否又有变更。
+
+持续任务在本轮结束后写入预计 `nextCheckAt`，失败也按相同间隔重试。控制台对超过计划时间 30 分钟仍无更新或检查持续超过 30 分钟的任务提示逾期。检查外部调度、进程、挂载和时钟。停止任务不会删除已有记录。单次命令无法推断外部定时器的计划，不写下次检查时间。
+
+| 失败时的 `errorCode` | 处理 |
+|---|---|
+| `access`、`metadata` | 核对密钥文件及权限、API 连通性、绑定、域名、有效期与配置版本 |
+| `issue`、`inspect` | 检查 Certbot 本地日志、挑战、候选链、私钥匹配、有效期和域名 |
+| `import`、`preview`、`publish` | 核对证书导入、预览警告、发布冲突和当前版本。返回丢失时先查历史 |
+| `tls_rollback` | 新版本入口验证失败，已确认发布恢复配置，仍要复核实际握手 |
+| `rollback_unconfirmed` | 入口验证失败且回滚结果不确定，立即核对当前证书、版本和其他发布者的变动 |
+
+任务按证书 ID 获取非阻塞互斥锁，持有到本轮结束。不同 ID 可并行，网关发布仍受配置版本保护。使用同目录临时文件与 [Python 原子替换](https://docs.python.org/3/library/os.html#os.replace)。锁文件保持在目录中，运行中不要手动删除。报告不保存路径、访问密钥、私钥、邮箱、域名列表和远端错误。参数校验、锁冲突、目录或旧报告异常会在联网前停止本轮，已有记录不变。若终态写入失败，操作本身可能已生效，先核对历史和实际入口，再排查空间、权限与报告文件。停用时移除脚本参数与网关环境变量，保留现有证书。
+
+## 七、Linux 服务部署示例
 
 [systemd 模板](../../deploy/systemd/gatepine-renew@.service)适用于单域名 HTTP-01。实例名对应证书 ID。下例使用 `portal`，将管理入口和 TLS 实例部署在同一台宿主机。单元参考 [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html) 与 [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)。仓库不会安装、启用或注册服务。
 
@@ -131,7 +171,7 @@ journalctl -u gatepine-renew@portal.service -n 50
 
 查看日志里的首次检查结果。若要停用，执行 `systemctl disable --now gatepine-renew@portal.service`。停用保留既有证书与配置。其他平台可直接使用第五节的前台进程。
 
-## 七、版本保护与异常恢复
+## 八、版本保护与异常恢复
 
 脚本取当前配置和版本，已在线提供相同叶证书时跳过发布。其他情况导入到新的不可变文件，替换配置中的同 ID 引用，再按读取到的版本预览和发布。预览失败不变更线上配置，但可能留下未引用的证书文件。不要直接覆盖历史证书或批量删除旧文件。
 
