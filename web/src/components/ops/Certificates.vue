@@ -1,0 +1,198 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { FileKey2, Upload, Trash2, RefreshCw, FileCheck2, ShieldCheck } from 'lucide-vue-next'
+import Pager from './Pager.vue'
+import type { Certificate, Context, Listener, Revision } from '../../types'
+import Dialog from './Dialog.vue'
+import Search from './Search.vue'
+import { usePage, dateTime, matches, message, useList } from './shared'
+
+type Info = {
+  id: string; subject: string; names: string[]; daysLeft: number; expiresAt: string
+  status: 'valid'|'pending'|'expired'|'expiring'|'unavailable'
+}
+const labels = { valid: '有效', pending: '尚未生效', expired: '已过期', expiring: '即将到期', unavailable: '不可用' }
+const { ctx } = defineProps<{ ctx: Context }>()
+const { list, loading, failed, refresh } = useList<Info>(ctx, '/certificates')
+const query = ref('')
+const admin = computed(() => ctx.role === 'admin')
+// A rotated certificate keeps its logical ID. Compare file versions so a
+// different draft never inherits an earlier chain's valid badge.
+const activeFiles = ref<Map<string, string>>()
+const basisError = ref('')
+watch(() => ctx.revision, async revision => {
+  activeFiles.value = undefined
+  basisError.value = ''
+  try {
+    const active = !ctx.dirty ? ctx.config.certificates : !revision ? [] :
+      (await ctx.api<Revision>('/revisions/'+revision)).config.certificates
+    if (ctx.revision === revision) activeFiles.value = new Map(active.map(c => [c.id, c.certFile]))
+  } catch (err) {
+    if (ctx.revision === revision) basisError.value = message(err)
+  }
+}, { immediate: true, flush:'post' })
+const rows = computed(() => {
+  const bindings = new Map<string,Listener[]>()
+  const summary = new Map(list.value.map(row => [row.id,row]))
+  for (const listener of ctx.config.listeners) {
+    for (const id of listener.certificateIds) {
+      if (!bindings.has(id)) bindings.set(id,[])
+      bindings.get(id)!.push(listener)
+    }
+  }
+  return ctx.config.certificates.map(cert => {
+    const pending = activeFiles.value && activeFiles.value.get(cert.id) !== cert.certFile
+    return {
+      cert, pending, listeners: bindings.get(cert.id) ?? [],
+      info: !pending && activeFiles.value ? summary.get(cert.id) : undefined,
+    }
+  })
+})
+const filtered = computed(() => rows.value.filter(({ cert, info, listeners }) =>
+  matches(query.value, cert.id, info?.subject ?? '', ...info?.names ?? [], ...listeners.map(l => l.id))))
+const attention = computed(() => rows.value.filter(r => r.info && r.info.status !== 'valid').length)
+const mode = ref<'import'|'rotate'|'remove'|null>(null)
+const selected = ref('')
+const certPem = ref('')
+const keyPem = ref('')
+const error = ref('')
+const busy = ref(false)
+let fileRead = 0
+function open(next: typeof mode.value, id = '') {
+  fileRead++
+  mode.value = next
+  selected.value = id
+  certPem.value = ''
+  keyPem.value = ''
+  error.value = ''
+}
+async function readFile(event: Event, key: boolean) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  input.value = ''
+  const sequence = fileRead
+  try {
+    if (file.size > (key ? 65536 : 1048576)) throw new Error(key ? '私钥不能超过 64 KiB' : '证书不能超过 1 MiB')
+    const data = await file.text()
+    if (sequence !== fileRead) return
+    if (key) keyPem.value = data
+    else certPem.value = data
+    error.value = ''
+  } catch (err) {
+    if (sequence === fileRead) error.value = message(err)
+  }
+}
+async function save() {
+  const id = selected.value.trim()
+  if (!admin.value || busy.value) return
+  if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(id) || ['.', '..'].includes(id)) {
+    error.value = '请输入有效的标识，支持字母、数字、点、下划线和短横线。'
+    return
+  }
+  error.value = ''
+  const existing = ctx.config.certificates.find(c => c.id === id)
+  if (mode.value === 'remove') {
+    if (ctx.config.listeners.some(l => l.certificateIds.includes(id))) {
+      error.value = '请先在监听器中解除此证书的绑定。'
+      return
+    }
+    ctx.config.certificates = ctx.config.certificates.filter(c => c.id !== id)
+    open(null)
+    ctx.toast('已从草案移除证书引用')
+    return
+  }
+  if (mode.value === 'import' && existing) {
+    error.value = '标识已被使用。如需更新证书，请选择替换。'
+    return
+  }
+  if (!certPem.value.includes('-----BEGIN CERTIFICATE-----') || !/-----BEGIN (RSA |EC )?PRIVATE KEY-----/.test(keyPem.value)) {
+    error.value = '请提供完整 PEM 证书链与匹配的未加密私钥。'
+    return
+  }
+  busy.value = true
+  const revision = ctx.revision
+  try {
+    const cert = await ctx.api<Certificate>('/certificates/import', 'POST', { id, certPem: certPem.value, keyPem: keyPem.value })
+    if (revision !== ctx.revision) throw new Error('导入期间生效版本已改变，请重新确认草案。')
+    if (existing) Object.assign(existing, cert)
+    else ctx.config.certificates.push(cert)
+    open(null)
+    ctx.toast('证书已校验并写入草案，发布后生效。', 'success')
+  } catch (err) {
+    error.value = message(err)
+  } finally {
+    busy.value = false
+  }
+}
+const { page, visible } = usePage(query)
+</script>
+<template>
+  <div class="ops-card">
+    <Search v-model="query" placeholder="搜索证书、域名或监听器" :loading="loading" @refresh="refresh">
+      <button v-if="admin" class="op-btn primary" @click="open('import')"><Upload :size="15"/>导入证书</button>
+    </Search>
+    <div class="ops-line">
+      <ShieldCheck :size="15"/> {{ rows.length }} 张证书
+      <span>·</span> {{ rows.filter(row => row.listeners.length).length }} 张已关联监听器
+      <span v-if="attention" class="op-tag warn">{{ attention }} 张需关注</span>
+    </div>
+    <p v-if="failed || basisError" role="alert" class="ops-failure">{{ failed || basisError }}</p>
+    <div v-if="filtered.length" class="ops-scroll">
+      <table>
+        <thead><tr><th>证书 / 域名</th><th>有效状态</th><th>到期时间</th><th>关联监听器</th><th v-if="admin">管理</th></tr></thead>
+        <tbody>
+          <tr v-for="{cert,info,listeners,pending} in visible(filtered)" :key="cert.id">
+            <td>
+              <strong class="op-title"><FileCheck2 :size="15"/>{{ cert.id }}</strong>
+              <div v-if="info" class="ops-tip op-wrap" :title="info.subject">{{ info.names?.join('、') || info.subject }}</div>
+            </td>
+            <td><span v-if="info" class="op-tag" :class="info.status==='valid'?'good':'warn'">{{ labels[info.status] }}</span>
+              <span v-else class="op-tag">{{ loading ? '查询中' : pending ? '待发布' : '未获取' }}</span></td>
+            <td class="op-mono">{{ dateTime(info?.expiresAt, true) }}
+              <div v-if="info?.expiresAt && ['valid','expiring'].includes(info.status)" class="ops-tip">剩余 {{ info.daysLeft }} 天</div>
+            </td>
+            <td><div class="op-chips"><span class="op-tag" v-for="l in listeners" :key="l.id">{{ l.id }}</span>
+              <span v-if="!listeners.length" class="ops-tip">未关联</span></div></td>
+            <td v-if="admin"><div class="op-actions">
+              <button class="op-btn compact" @click="open('rotate',cert.id)"><RefreshCw :size="13"/>替换</button>
+              <button class="op-icon danger" title="移除证书引用" :aria-label="'移除 '+cert.id" @click="open('remove',cert.id)"><Trash2 :size="15"/></button>
+            </div></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div v-else-if="!failed" class="ops-empty">
+      <FileKey2/><strong>{{ query ? '没有匹配的证书' : loading ? '正在加载证书' : '尚未导入证书' }}</strong>
+      <span>{{ query ? '检查域名或清空搜索条件。' : '导入 PEM 证书后，可在 HTTPS 监听器中绑定域名。' }}</span>
+      <button v-if="query" class="op-btn" @click="query=''">清空搜索</button>
+    </div>
+    <Pager v-model="page" :count="filtered.length" />
+  </div>
+  <p class="ops-tip">关联关系按当前草案展示。证书状态来自已发布版本，替换后请重新发布并验证客户端握手。</p>
+  <Dialog v-if="mode === 'remove'" title="移除证书引用" submit="移除引用" danger :error="error" @close="open(null)" @submit="save">
+    <p>确认从草案中移除 <strong>{{ selected }}</strong>？服务器中的文件会保留，供历史版本恢复使用。</p>
+  </Dialog>
+  <Dialog v-else-if="mode" :title="mode==='rotate' ? '替换证书' : '导入证书'" subtitle="证书与私钥存放在网关主机，草案只记录文件引用。"
+    :submit="mode==='rotate' ? '校验并替换' : '校验并导入'" :busy="busy" :error="error" @close="open(null)" @submit="save">
+    <label>证书标识<input v-model.trim="selected" required maxlength="64" pattern="[a-zA-Z0-9_.\-]+" :disabled="mode==='rotate' || busy" placeholder="例如 portal-tls"/></label>
+    <div v-for="kind in ['cert','key']" :key="kind" class="pem-section">
+      <div class="op-actions">
+        <label :for="'pem-'+kind">{{ kind==='cert' ? '证书链 PEM' : '私钥 PEM' }}</label>
+        <label class="op-btn compact"><Upload :size="13"/>选择文件
+          <input type="file" accept=".pem,.key,.crt,.cer,.txt" :disabled="busy" @change="readFile($event,kind==='key')"/>
+        </label>
+      </div>
+      <textarea v-if="kind==='cert'" id="pem-cert" v-model="certPem" required spellcheck="false" rows="4" :disabled="busy" placeholder="-----BEGIN CERTIFICATE-----"/>
+      <textarea v-else id="pem-key" v-model="keyPem" required autocomplete="off" spellcheck="false" rows="4" :disabled="busy" placeholder="-----BEGIN PRIVATE KEY-----"/>
+      <span class="ops-tip">{{ kind==='cert' ? '服务器证书在前，中间证书在后，最多 1 MiB。' : '提供未加密的匹配私钥，最多 64 KiB。' }}</span>
+    </div>
+  </Dialog>
+</template>
+<style scoped>
+.pem-section .op-actions {justify-content:space-between;margin-bottom:6px}
+.pem-section .op-btn {position:relative;overflow:hidden}
+.pem-section input[type=file] {position:absolute;inset:0;opacity:0;cursor:pointer}
+.pem-section .op-btn:focus-within {outline:2px solid currentColor}
+.pem-section textarea {font:12px/1.55 ui-monospace,monospace}
+</style>
