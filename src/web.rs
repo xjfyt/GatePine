@@ -438,11 +438,7 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
                     .await;
                     if let Some(lease) = lease {
                         log.ai = Some(Box::new(lease));
-                        let mut tracker = observation.start(&service, res.headers());
-                        if let Some(usage) = res.extensions().get::<crate::llm::ReportedUsage>() {
-                            tracker.reported(*usage);
-                        }
-                        log.llm = Some(Box::new(tracker));
+                        log.llm = Some(Box::new(observation.translated(&service, &res)));
                     }
                     log.service = service;
                     log.upstream = endpoint;

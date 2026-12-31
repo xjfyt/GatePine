@@ -75,7 +75,18 @@ impl Totals {
 #[derive(Clone, Copy)]
 pub struct ReportedUsage(pub u64, pub u64);
 
+/// The AI decoder already sees each parsed event. Only the last complete
+/// numeric pair crosses into accounting, never the model output or tool data.
+#[derive(Clone, Default)]
+pub struct StreamUsage(Arc<std::sync::OnceLock<ReportedUsage>>);
+impl StreamUsage {
+    pub fn finish(&self, usage: ReportedUsage) {
+        let _ = self.0.set(usage);
+    }
+}
+
 pub struct Tracker {
+    translated: Option<StreamUsage>,
     reported: Option<ReportedUsage>,
     registry: Arc<Registry>,
     service: String,
@@ -86,6 +97,23 @@ pub struct Tracker {
 
 impl Registry {
     pub fn start(self: &Arc<Self>, service: &str, headers: &HeaderMap) -> Tracker {
+        self.start_inner(service, headers, true)
+    }
+
+    pub fn translated(
+        self: &Arc<Self>,
+        service: &str,
+        response: &axum::response::Response,
+    ) -> Tracker {
+        let mut tracker = self.start_inner(service, response.headers(), false);
+        if let Some(usage) = response.extensions().get::<ReportedUsage>() {
+            tracker.reported(*usage);
+        }
+        tracker.translated = response.extensions().get::<StreamUsage>().cloned();
+        tracker
+    }
+
+    fn start_inner(self: &Arc<Self>, service: &str, headers: &HeaderMap, observe: bool) -> Tracker {
         let media = headers
             .get(header::CONTENT_TYPE)
             .and_then(|h| h.to_str().ok())
@@ -104,7 +132,7 @@ impl Registry {
             .get_all(header::CONTENT_ENCODING)
             .iter()
             .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"));
-        let observer = if (stream || json) && plain {
+        let observer = if observe && (stream || json) && plain {
             self.slots
                 .0
                 .clone()
@@ -115,6 +143,7 @@ impl Registry {
             None
         };
         Tracker {
+            translated: None,
             reported: None,
             registry: self.clone(),
             service: service.to_owned(),
@@ -178,10 +207,14 @@ impl Tracker {
             ..Default::default()
         };
         if (200..300).contains(&status)
-            && let Some((input, output)) = self.reported.map(|v| (v.0, v.1)).or_else(|| {
-                self.observer
-                    .and_then(|(observer, _)| observer.finish(self.stream))
-            })
+            && let Some((input, output)) = self
+                .reported
+                .or_else(|| self.translated?.0.get().copied())
+                .map(|v| (v.0, v.1))
+                .or_else(|| {
+                    self.observer
+                        .and_then(|(observer, _)| observer.finish(self.stream))
+                })
         {
             counts.input_tokens = input;
             counts.output_tokens = output;

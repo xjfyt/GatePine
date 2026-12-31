@@ -14,16 +14,16 @@ const DONE: &[u8] = b"data: [DONE]\n\n";
 /// Advance one byte at a time. This handles split UTF-8, a split CRLF pair,
 /// comments, a leading BOM, and multi-line data without rescanning any text.
 #[derive(Default)]
-struct Parser {
+pub(in crate::ai) struct Parser {
     first_line_read: bool,
     after_cr: bool,
     count: usize,
     line: Vec<u8>,
-    data: Vec<u8>,
+    pub(in crate::ai) data: Vec<u8>,
 }
 
 impl Parser {
-    fn push(&mut self, byte: u8) -> Result<bool> {
+    pub(in crate::ai) fn push(&mut self, byte: u8) -> Result<bool> {
         let cr = self.after_cr;
         self.after_cr = byte == b'\r';
         if cr && byte == b'\n' {
@@ -98,6 +98,8 @@ struct Decoder {
     id: String,
     created: i64,
     sent: bool,
+    usage: Option<crate::llm::ReportedUsage>,
+    slot: crate::llm::StreamUsage,
 }
 
 impl Decoder {
@@ -131,6 +133,13 @@ impl Decoder {
                         return Ok(None);
                     }
                     Event::Chunk(mut value) => {
+                        let usage = &value["usage"];
+                        if let (Some(input), Some(output)) = (
+                            usage["prompt_tokens"].as_u64(),
+                            usage["completion_tokens"].as_u64(),
+                        ) {
+                            self.usage = Some(crate::llm::ReportedUsage(input, output));
+                        }
                         value["id"] = self.id.as_str().into();
                         value["created"] = self.created.into();
                         value["model"] = self.alias.as_str().into();
@@ -150,7 +159,11 @@ impl Decoder {
     }
 }
 
-pub(super) fn translate(body: Body, target: &AiTarget) -> Result<Body> {
+pub(super) fn translate(
+    body: Body,
+    target: &AiTarget,
+    slot: crate::llm::StreamUsage,
+) -> Result<Body> {
     let wire = match target.provider.as_str() {
         "openai" => Wire::OpenAi,
         "anthropic" => Wire::Anthropic(Default::default()),
@@ -166,6 +179,8 @@ pub(super) fn translate(body: Body, target: &AiTarget) -> Result<Body> {
         id: completion_id(),
         created: chrono::Utc::now().timestamp(),
         sent: false,
+        slot,
+        usage: None,
     };
     let events = stream::try_unfold(Some(decoder), |state| async move {
         let Some(mut decoder) = state else {
@@ -173,7 +188,12 @@ pub(super) fn translate(body: Body, target: &AiTarget) -> Result<Body> {
         };
         match timeout(TIMEOUT, decoder.next()).await {
             Ok(Ok(Some(bytes))) => Ok(Some((bytes, Some(decoder)))),
-            Ok(Ok(None)) => Ok(Some((Bytes::from_static(DONE), None))),
+            Ok(Ok(None)) => {
+                if let Some(usage) = decoder.usage {
+                    decoder.slot.finish(usage);
+                }
+                Ok(Some((Bytes::from_static(DONE), None)))
+            }
             // Neither protocol failures nor error bodies may reveal prompts,
             // credentials, or provider details. Never synthesize a clean EOF.
             _ => Err(std::io::Error::other("AI stream interrupted")),

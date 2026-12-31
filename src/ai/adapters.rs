@@ -4,7 +4,7 @@
 mod anthropic;
 mod gemini;
 mod openai;
-mod sse;
+pub(super) mod sse;
 #[cfg(test)]
 mod tests;
 
@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::timeout;
 
-const JSON_LIMIT: usize = 8 * 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const JSON_LIMIT: usize = 8 * 1024 * 1024;
+pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
 const JSON: &str = "application/json";
 const SSE: &str = "text/event-stream";
 
@@ -70,12 +70,7 @@ pub(super) fn encode(
     Ok((uri, serde_json::to_vec(&body)?))
 }
 
-pub(super) async fn decode(
-    target: &AiTarget,
-    response: Response,
-    embeddings: bool,
-    stream: bool,
-) -> Result<Response> {
+pub(super) fn response_media(response: &Response, stream: bool) -> Result<&'static str> {
     let media = if stream { SSE } else { JSON };
     let headers = response.headers();
     let mut types = headers.get_all(CONTENT_TYPE).iter();
@@ -93,10 +88,23 @@ pub(super) async fn decode(
                 .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity")),
         "unexpected provider response"
     );
+    Ok(media)
+}
+
+pub(super) async fn decode(
+    target: &AiTarget,
+    response: Response,
+    embeddings: bool,
+    stream: bool,
+) -> Result<Response> {
+    let media = response_media(&response, stream)?;
     let body = response.into_body();
     let mut reported = None;
+    let mut translated = None;
     let out = if stream {
-        sse::translate(body, target)?
+        let slot = crate::llm::StreamUsage::default();
+        translated = Some(slot.clone());
+        sse::translate(body, target, slot)?
     } else {
         let bytes = timeout(TIMEOUT, to_bytes(body, JSON_LIMIT)).await??;
         ensure!(super::json_within_budget(&bytes, 262_144));
@@ -137,6 +145,9 @@ pub(super) async fn decode(
         .header(CONTENT_TYPE, media)
         .header(CACHE_CONTROL, "no-store")
         .body(out)?;
+    if let Some(slot) = translated {
+        reply.extensions_mut().insert(slot);
+    }
     if let Some(pair) = reported {
         reply.extensions_mut().insert(pair);
     }

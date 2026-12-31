@@ -136,7 +136,7 @@ async fn fragmented_stream_joins_data_lines_and_maps_chunks_without_reordering()
             .bytes()
             .map(|b| Ok::<_, Infallible>(Bytes::from(vec![b]))),
     ));
-    let mut out = sse::translate(upstream, &target("openai"))
+    let mut out = sse::translate(upstream, &target("openai"), Default::default())
         .unwrap()
         .into_data_stream();
     let read = |bytes: Bytes| -> Value {
@@ -163,7 +163,7 @@ async fn stream_failures_are_opaque_and_never_emit_success_marker() {
         "data: {broken}\n\n".to_owned(),
         format!(": {}\n\n", "x".repeat(256 * 1024)),
     ] {
-        let body = sse::translate(Body::from(data), &target("openai")).unwrap();
+        let body = sse::translate(Body::from(data), &target("openai"), Default::default()).unwrap();
         let err = to_bytes(body, JSON_LIMIT).await.unwrap_err();
         assert_eq!(err.to_string(), "AI stream interrupted");
     }
@@ -179,10 +179,37 @@ async fn sse_is_lazy_and_dropping_early_releases_upstream() {
             b"data: {\"choices\":[{\"delta\":{\"content\":\"next\"}}]}\n\n",
         ))))
     });
-    let body = sse::translate(Body::from_stream(upstream), &target("openai")).unwrap();
+    let body = sse::translate(
+        Body::from_stream(upstream),
+        &target("openai"),
+        Default::default(),
+    )
+    .unwrap();
     let mut output = body.into_data_stream();
     assert_eq!(Arc::strong_count(&guard), 2);
     assert!(output.next().await.unwrap().is_ok());
     drop(output);
     assert_eq!(Arc::strong_count(&guard), 1);
+}
+
+#[tokio::test]
+async fn translated_usage_survives_large_events_and_ignores_interrupted_streams() {
+    let registry = Arc::new(crate::llm::Registry::default());
+    let first = json!({"choices":[{"delta":{"content":"a".repeat(96*1024)},"index":0}],"usage":{"prompt_tokens":9,"completion_tokens":2}});
+    let last = json!({"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":4}});
+    for (suffix, expected) in [("data: [DONE]\n\n", Some((9, 4))), ("", None)] {
+        let wire = format!("data: {first}\n\ndata: {last}\n\n{suffix}");
+        let res = decode(
+            &target("openai"),
+            supply(SSE, Body::from(wire)),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        let tracker = registry.translated("origin", &res);
+        let complete = to_bytes(res.into_body(), 256 * 1024).await.is_ok();
+        assert_eq!(complete, expected.is_some());
+        assert_eq!(tracker.finish(200, 0, 0), expected);
+    }
 }
