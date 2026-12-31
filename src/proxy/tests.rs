@@ -24,7 +24,7 @@ fn hop_fields_and_forwarded_identity_are_replaced() {
     }
     headers::prepare(
         &mut headers,
-        Some("app.example.org:443"),
+        Some(HeaderValue::from_static("app.example.org:443")),
         "[::1]:512".parse().unwrap(),
         true,
         false,
@@ -116,7 +116,7 @@ async fn real_http1_preserves_path_query_status_and_separates_virtual_host() {
             .insert("host", HeaderValue::from_static("example.invalid:8443"));
         let reply = exchange(
             &client,
-            CancellationToken::new(),
+            &CancellationToken::new(),
             &service,
             &endpoint,
             req,
@@ -170,7 +170,7 @@ async fn body_limit_error_survives_client_error_chain() {
     *req.method_mut() = Method::POST;
     let err = exchange(
         &Client::new().unwrap(),
-        CancellationToken::new(),
+        &CancellationToken::new(),
         &service,
         &endpoint,
         req,

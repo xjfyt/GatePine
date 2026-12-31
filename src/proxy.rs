@@ -1,6 +1,7 @@
 //! Streaming HTTP upstreams. Only unstarted, bodyless read requests are replayable.
 mod client;
 mod headers;
+mod http1;
 #[cfg(test)]
 mod network_tests;
 #[cfg(test)]
@@ -14,7 +15,7 @@ use anyhow::ensure;
 use axum::{
     body::Body,
     extract::Request,
-    http::{Method, StatusCode, Version, header::HOST},
+    http::{HeaderValue, Method, StatusCode, Version, header::HOST},
     response::{IntoResponse, Response},
 };
 pub use client::Client;
@@ -23,6 +24,11 @@ use hyper_util::rt::TokioIo;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
+
+/// Set only on freshly constructed provider POSTs with a header allowlist.
+/// No client-supplied HTTP header can set a Rust request extension.
+#[derive(Clone, Copy)]
+pub(crate) struct OriginOnly;
 
 /// Return a fresh, bodyless attempt only if there can be no body or trailing data to replay.
 fn replay(req: &Request) -> Option<Request> {
@@ -45,7 +51,7 @@ fn replay(req: &Request) -> Option<Request> {
 /// Issue one attempt. The request and response bodies are never collected into memory.
 async fn exchange(
     client: &Client,
-    cancel: CancellationToken,
+    cancel: &CancellationToken,
     service: &Service,
     endpoint: &Endpoint,
     mut req: Request,
@@ -57,20 +63,22 @@ async fn exchange(
     let ws = version == Version::HTTP_11
         && req.method() == Method::GET
         && headers::is_websocket(req.headers());
-    let host = req
-        .headers()
-        .get(HOST)
-        .map(|v| v.to_str())
-        .transpose()?
-        .or_else(|| req.uri().authority().map(|v| v.as_str()))
-        .map(str::to_owned);
-    let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
-    let (upstream, uri) = client.upstream(service, endpoint, host.as_deref(), ws, path)?;
-    headers::prepare(req.headers_mut(), host.as_deref(), peer, secure, ws)?;
+    let host = match req.headers().get(HOST) {
+        Some(value) => {
+            value.to_str()?;
+            Some(value.clone())
+        }
+        None => req
+            .uri()
+            .authority()
+            .map(|v| HeaderValue::from_str(v.as_str()))
+            .transpose()?,
+    };
+    let upstream = client.upstream(service, endpoint, host.as_ref(), ws)?;
+    if req.method() != Method::POST || req.extensions().get::<OriginOnly>().is_none() {
+        headers::prepare(req.headers_mut(), host, peer, secure, ws)?;
+    }
     let downstream = ws.then(|| hyper::upgrade::on(&mut req));
-    // Hyper generates Host for H1 or :authority for H2 from this URI. Dial uses
-    // only the configured endpoint, including when the original host is preserved.
-    *req.uri_mut() = uri;
     *req.version_mut() = if service.protocol == "h2c" {
         Version::HTTP_2
     } else {
@@ -86,6 +94,7 @@ async fn exchange(
         );
         if let Some(downstream) = downstream {
             let upstream = hyper::upgrade::on(&mut reply);
+            let cancel = cancel.clone();
             tokio::spawn(async move {
                 let bridge = async move {
                     let (a, b) = tokio::try_join!(downstream, upstream)?;
@@ -103,8 +112,7 @@ async fn exchange(
     headers::strip_hop(reply.headers_mut(), switched);
     *reply.version_mut() = version;
     reply.extensions_mut().clear();
-    // Body::new preserves H2 trailers (a byte-only stream would lose gRPC status).
-    Ok(reply.map(Body::new))
+    Ok(reply)
 }
 
 fn failure(code: StatusCode, endpoint: String) -> (Response, String) {
@@ -132,32 +140,24 @@ pub async fn forward(
     let mut retries = service.retries.min(5);
     let mut target = String::new();
     loop {
-        let Some(endpoint) = rt.pool.pick(service) else {
+        let Some(selection) = rt.pool.select(service) else {
             return failure(StatusCode::SERVICE_UNAVAILABLE, target);
         };
+        let endpoint = selection.endpoint();
         target = client::address(&endpoint.host, endpoint.port);
         let next = if retries > 0 { replay(&req) } else { None };
-        let request = exchange(
-            &rt.client,
-            rt.cancel.clone(),
-            service,
-            &endpoint,
-            req,
-            peer,
-            secure,
-        );
+        let request = exchange(&rt.client, &rt.cancel, service, endpoint, req, peer, secure);
         let result = tokio::select! {
             ()=rt.cancel.cancelled()=>return failure(StatusCode::SERVICE_UNAVAILABLE,target),
             result=timeout_at(deadline,request)=>result,
         };
         match result {
             Ok(Ok(response)) => {
-                rt.pool
-                    .report(service, &endpoint, !response.status().is_server_error());
+                selection.report(!response.status().is_server_error());
                 return (response, target);
             }
             Err(_) => {
-                rt.pool.report(service, &endpoint, false);
+                selection.report(false);
                 return failure(StatusCode::GATEWAY_TIMEOUT, target);
             }
             Ok(Err(err)) => {
@@ -173,7 +173,7 @@ pub async fn forward(
                 }) {
                     return failure(StatusCode::BAD_REQUEST, target);
                 }
-                rt.pool.report(service, &endpoint, false);
+                selection.report(false);
                 let Some(retry) = next else {
                     return failure(StatusCode::BAD_GATEWAY, target);
                 };

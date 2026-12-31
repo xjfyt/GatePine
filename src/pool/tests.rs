@@ -164,3 +164,30 @@ fn editing_service_metadata_preserves_health_and_weight_state() {
     assert!(Arc::ptr_eq(&state, &pool.existing(current).unwrap()));
     assert_eq!(pool.pick(current).unwrap().port, 2);
 }
+
+#[test]
+fn delayed_http_reports_remain_with_the_selected_generation() {
+    let pool = Pool::new();
+    let mut service = spec();
+    service.endpoints.truncate(1);
+    let publish = |s: &Service| {
+        pool.reconcile(&Config {
+            services: vec![s.clone()],
+            ..Default::default()
+        })
+    };
+    publish(&service);
+    let pending: Vec<_> = (0..3).map(|_| pool.select(&service).unwrap()).collect();
+    service.endpoints[0].port = 4;
+    publish(&service);
+    service.endpoints[0].port = 1;
+    publish(&service);
+    for old in pending {
+        old.report(false);
+    }
+    assert_eq!(pool.select(&service).unwrap().endpoint().port, 1);
+    for _ in 0..3 {
+        pool.select(&service).unwrap().report(false);
+    }
+    assert!(pool.select(&service).is_none());
+}

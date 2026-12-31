@@ -29,6 +29,21 @@ pub struct Pool {
     changed: tokio::sync::Notify,
 }
 
+/// Keep the chosen generation and node together until the response head.
+/// An in-flight report never updates a replacement group with the same ID.
+pub struct Selection {
+    group: Arc<Group>,
+    node: usize,
+}
+impl Selection {
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.group.spec.endpoints[self.node]
+    }
+    pub fn report(self, success: bool) {
+        self.group.record_node(self.node, false, success);
+    }
+}
+
 struct Group {
     spec: Service,
     nodes: Mutex<Vec<State>>,
@@ -95,6 +110,11 @@ impl Group {
     }
 
     fn choose(&self, now: Instant) -> Option<Endpoint> {
+        self.choose_index(now)
+            .map(|i| self.spec.endpoints[i].clone())
+    }
+
+    fn choose_index(&self, now: Instant) -> Option<usize> {
         let mut nodes = self.states();
         let active = !self.spec.health_path.is_empty();
         for standby in [false, true] {
@@ -121,7 +141,7 @@ impl Group {
                 if state.down_since.is_some() {
                     state.down_since = Some(now);
                 }
-                return Some(self.spec.endpoints[index].clone());
+                return Some(index);
             }
         }
         None
@@ -129,13 +149,17 @@ impl Group {
 
     fn record(&self, endpoint: &Endpoint, probe: bool, success: bool) {
         if let Some(i) = self.spec.endpoints.iter().position(|ep| ep == endpoint) {
-            let mut states = self.states();
-            // Late replies from in-flight traffic must not bypass probe recovery.
-            if !probe && !self.spec.health_path.is_empty() && states[i].down_since.is_some() {
-                return;
-            }
-            states[i].record(Instant::now(), probe, success);
+            self.record_node(i, probe, success);
         }
+    }
+
+    fn record_node(&self, i: usize, probe: bool, success: bool) {
+        let mut states = self.states();
+        // Late replies from in-flight traffic must not bypass probe recovery.
+        if !probe && !self.spec.health_path.is_empty() && states[i].down_since.is_some() {
+            return;
+        }
+        states[i].record(Instant::now(), probe, success);
     }
 }
 
@@ -182,6 +206,14 @@ impl Pool {
             drop(old);
             self.changed.notify_one();
         }
+    }
+
+    pub fn select(&self, service: &Service) -> Option<Selection> {
+        let group = self
+            .existing(service)
+            .unwrap_or_else(|| Arc::new(Group::new(service)));
+        let node = group.choose_index(Instant::now())?;
+        Some(Selection { group, node })
     }
 
     pub fn pick(&self, service: &Service) -> Option<Endpoint> {

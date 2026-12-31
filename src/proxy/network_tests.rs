@@ -83,7 +83,7 @@ async fn websocket_upgrade_bridges_both_directions() {
             let proxy = service_fn(|request: Request<Incoming>| async {
                 let response = exchange(
                     &client,
-                    CancellationToken::new(),
+                    &CancellationToken::new(),
                     &http,
                     &endpoint,
                     request.map(Body::new),
@@ -146,28 +146,13 @@ async fn events_arrive_before_eof_and_cancellation_releases_origin() {
                 "data: 4\n\n\r\n",
             );
             stream.write_all(message.as_bytes()).await.unwrap();
-            // A periodic heartbeat also wakes an HTTP dispatcher parked on socket IO.
-            loop {
-                tokio::select! {
-                    closed = stream.read_u8() => {
-                        let err = closed.unwrap_err();
-                        assert!(matches!(
-                            err.kind(),
-                            ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
-                        ));
-                        break;
-                    }
-                    () = tokio::time::sleep(Duration::from_millis(50)) => {
-                        if let Err(err) = stream.write_all(b"3\r\n:\n\n\r\n").await {
-                            assert!(matches!(
-                                err.kind(),
-                                ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
-                            ));
-                            break;
-                        }
-                    }
-                }
-            }
+            // No heartbeat. The client dropping a quiet stream must still
+            // close its upstream without waiting for another server write.
+            let err = stream.read_u8().await.unwrap_err();
+            assert!(matches!(
+                err.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+            ));
         });
         let client = Client::new().unwrap();
         let request = http::Request::get("/events?after=3")
@@ -177,7 +162,7 @@ async fn events_arrive_before_eof_and_cancellation_releases_origin() {
             .unwrap();
         let mut response = exchange(
             &client,
-            CancellationToken::new(),
+            &CancellationToken::new(),
             &service("http"),
             &endpoint,
             request,
@@ -236,7 +221,7 @@ async fn assert_grpc(client: &Client, service: Service, endpoint: Endpoint) {
         .unwrap();
     let response = exchange(
         client,
-        CancellationToken::new(),
+        &CancellationToken::new(),
         &service,
         &endpoint,
         request,
@@ -303,4 +288,192 @@ async fn tls_dials_endpoint_with_configured_sni_and_negotiates_h2() {
     })
     .await
     .expect("TLS + H2 exchange stalled");
+}
+
+#[tokio::test]
+async fn http1_reuses_one_origin_connection_and_obeys_close() {
+    timeout(BUDGET, async {
+        let (listener, endpoint) = listen().await;
+        let origin = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                for j in 0..3 {
+                    let request = read_head(&mut stream).await;
+                    assert!(request.starts_with("get /path?x=1 http/1.1\r\n"));
+                    assert!(request.contains("host: app.example\r\n"));
+                    assert!(request.contains("x-forwarded-host: app.example:80\r\n"));
+                    let connection = if j == 2 { "close" } else { "keep-alive" };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: {connection}\r\nContent-Length: 2\r\n\r\n{i}{j}"
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let client = Client::new().unwrap();
+        let mut upstream = service("http");
+        upstream.preserve_host = true;
+        for i in 0..2 {
+            for j in 0..3 {
+                let request = http::Request::get("http://app.example:80/path?x=1")
+                    .body(Body::empty())
+                    .unwrap();
+                let response = exchange(
+                    &client,
+                    &CancellationToken::new(),
+                    &upstream,
+                    &endpoint,
+                    request,
+                    "127.0.0.1:5500".parse().unwrap(),
+                    false,
+                )
+                .await.unwrap();
+                assert!(!response.headers().contains_key("connection"));
+                assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), format!("{i}{j}"));
+            }
+        }
+        origin.await.unwrap();
+    }).await.expect("HTTP/1 keepalive did not reuse the expected origin");
+}
+
+#[tokio::test]
+async fn http1_does_not_share_origin_connections_across_virtual_hosts() {
+    timeout(BUDGET, async {
+        let (listener, endpoint) = listen().await;
+        let origin = tokio::spawn(async move {
+            let mut open = Vec::new();
+            for host in ["one.example", "two.example"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_head(&mut stream).await;
+                assert!(request.contains(&format!("\r\nhost: {host}\r\n")));
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .await
+                    .unwrap();
+                open.push(stream);
+            }
+            // Both idle channels remain available independently.
+            for mut stream in open {
+                assert!(read_head(&mut stream).await.starts_with("get /again "));
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = Client::new().unwrap();
+        let mut upstream = service("http");
+        upstream.preserve_host = true;
+        for uri in ["/", "/again"] {
+            for host in ["one.example", "two.example"] {
+                let request = http::Request::get(uri)
+                    .header(HOST, host)
+                    .body(Body::empty())
+                    .unwrap();
+                let response = exchange(
+                    &client,
+                    &CancellationToken::new(),
+                    &upstream,
+                    &endpoint,
+                    request,
+                    "127.0.0.1:5500".parse().unwrap(),
+                    false,
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            }
+        }
+        origin.await.unwrap();
+    })
+    .await
+    .expect("virtual host changed the connection identity");
+}
+
+#[tokio::test]
+async fn stale_idle_origin_is_discarded_before_a_write() {
+    timeout(BUDGET, async {
+        let (listener, endpoint) = listen().await;
+        let (close, closed) = tokio::sync::oneshot::channel();
+        let (done, complete) = tokio::sync::oneshot::channel();
+        let origin = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            assert!(read_head(&mut first).await.starts_with("get /first "));
+            first
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            closed.await.unwrap();
+            first.shutdown().await.unwrap();
+            done.send(()).unwrap();
+            let (mut second, _) = listener.accept().await.unwrap();
+            assert!(read_head(&mut second).await.starts_with("post /second "));
+            second
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+            assert_eq!(
+                first.read_u8().await.unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            );
+        });
+        let client = Client::new().unwrap();
+        let upstream = client
+            .upstream(&service("http"), &endpoint, None, false)
+            .unwrap();
+        let first = Request::get("/first").body(Body::empty()).unwrap();
+        let reply = upstream.request(first).await.unwrap();
+        assert_eq!(reply.into_body().collect().await.unwrap().to_bytes(), "ok");
+        close.send(()).unwrap();
+        complete.await.unwrap();
+        // Allow the runtime to deliver the FIN to the registered TCP resource.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = Request::post("/second").body(Body::empty()).unwrap();
+        assert_eq!(
+            upstream.request(second).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        origin.await.unwrap();
+    })
+    .await
+    .expect("closed idle socket was retained");
+}
+
+#[tokio::test]
+async fn provider_posts_do_not_export_client_identity() {
+    timeout(BUDGET, async {
+        let (origin, endpoint) = listen().await;
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let head = read_head(&mut stream).await;
+            assert!(head.starts_with("post /v1/messages http/1.1"));
+            assert!(head.contains("content-type: application/json\r\n"));
+            assert!(!head.contains("x-forwarded-"));
+            assert!(!head.contains("x-real-ip"));
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let req = Request::post("/v1/messages")
+            .extension(OriginOnly)
+            .header("content-type", "application/json")
+            .body(Body::empty())
+            .unwrap();
+        let response = exchange(
+            &Client::new().unwrap(),
+            &CancellationToken::new(),
+            &service("http"),
+            &endpoint,
+            req,
+            "192.0.2.10:5000".parse().unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        upstream.await.unwrap();
+    })
+    .await
+    .unwrap();
 }
