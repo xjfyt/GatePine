@@ -1,4 +1,6 @@
 //! Administrative HTTP surface. Authentication precedes request body extraction.
+mod audit_page;
+
 use crate::{
     auth::{self, Auth, Identity},
     history::{DuplicateOperation, OperationId, Receipt},
@@ -212,7 +214,7 @@ async fn revision(State(rt): Shared, Path(number): Path<u64>) -> Output {
 }
 async fn audit(State(rt): Shared, Extension(auth): Extension<Arc<Auth>>) -> Output {
     let mut events = blocking(move || {
-        let mut entries = rt.history.audit()?;
+        let mut entries = rt.history.recent_audit()?;
         entries.extend(auth.recent_audit()?);
         Ok(entries)
     })
@@ -318,7 +320,10 @@ pub fn router(rt: Arc<Runtime>, auth: Arc<Auth>) -> Router {
     ))
     .merge(scoped(
         "audit:read",
-        Router::new().route("/audit", get(audit)),
+        Router::new()
+            .route("/audit", get(audit))
+            .route("/audit/page", get(audit_page::page))
+            .layer(Extension(Arc::new(audit_page::Pages::new()))),
     ))
     .merge(scoped(
         "certificates:write",

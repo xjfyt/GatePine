@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod audit;
 mod operations;
 pub use operations::{DuplicateOperation, OperationId, Receipt};
 
@@ -92,6 +93,7 @@ impl History {
             1 => {}
             _ => anyhow::bail!("不支持的配置数据库版本 {version}"),
         }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS audit_by_time ON audit(created_at, id)")?;
         operations::initialize(&tx)?;
         tx.commit()?;
         Ok(Self(Mutex::new(db)))
@@ -205,10 +207,31 @@ impl History {
         Ok(())
     }
 
-    pub fn audit(&self) -> Result<Vec<Value>> {
+    pub(crate) fn audit_page(
+        &self,
+        filter: &audit::Filter,
+        pos: &mut audit::Position,
+    ) -> Result<Vec<audit::Event>> {
+        audit::read(self.db()?, |db| db, audit::Source::Config, filter, pos)
+    }
+
+    /// No configuration event outside the first 300 can reach the legacy
+    /// merged slice. Keep descending ID order for equal timestamps.
+    pub(crate) fn recent_audit(&self) -> Result<Vec<Value>> {
+        self.audit_rows(
+            "SELECT actor, action, detail, created_at FROM audit
+                         ORDER BY created_at DESC, id DESC LIMIT 300",
+        )
+    }
+
+    #[cfg(test)]
+    fn audit(&self) -> Result<Vec<Value>> {
+        self.audit_rows("SELECT actor, action, detail, created_at FROM audit ORDER BY id DESC")
+    }
+
+    fn audit_rows(&self, sql: &str) -> Result<Vec<Value>> {
         let db = self.db()?;
-        let mut stmt =
-            db.prepare("SELECT actor, action, detail, created_at FROM audit ORDER BY id DESC")?;
+        let mut stmt = db.prepare(sql)?;
         let rows = stmt.query_map([], |row| {
             Ok(json!({
                 "actor": row.get::<_,String>(0)?,

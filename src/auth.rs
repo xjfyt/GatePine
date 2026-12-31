@@ -8,6 +8,7 @@ mod login;
 mod tests;
 mod usage;
 
+use crate::history::audit as audit_query;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequest, Request, State},
@@ -42,6 +43,21 @@ pub struct Identity {
     pub username: String,
     pub role: String,
     scopes: Option<u8>,
+    credential_id: String,
+}
+
+impl Identity {
+    /// Bind positions to this login or key, independent of display names.
+    /// Credential IDs and search text stay out of the public cursor.
+    pub(crate) fn audit_binding(&self, filter: &audit_query::Filter) -> anyhow::Result<[u8; 32]> {
+        Ok(Sha256::digest(serde_json::to_vec(&(
+            &self.credential_id,
+            &self.role,
+            self.scopes,
+            filter,
+        ))?)
+        .into())
+    }
 }
 
 type AuthResult<T> = Result<T, Failure>;
@@ -168,6 +184,7 @@ impl Auth {
                 seq INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL,
                 detail TEXT NOT NULL, created TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS auth_audit_by_time ON auth_audit(created, seq);
         ",
         )?;
         keys::migrate(&mut db)?;
@@ -222,6 +239,24 @@ impl Auth {
         })
         .await
         .map_err(IntoResponse::into_response)
+    }
+
+    pub(crate) fn audit_page(
+        &self,
+        filter: &audit_query::Filter,
+        pos: &mut audit_query::Position,
+    ) -> anyhow::Result<Vec<audit_query::Event>> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("identity database unavailable"))?;
+        audit_query::read(
+            db,
+            |store| store,
+            audit_query::Source::Identity,
+            filter,
+            pos,
+        )
     }
 
     /// Synchronous for use in a blocking database task.
@@ -290,9 +325,9 @@ fn bearer(headers: &HeaderMap) -> AuthResult<DigestKey> {
 }
 
 fn identify(db: &Connection, key: &DigestKey, admin_session: bool) -> AuthResult<Identity> {
-    let (name, role, id, mask) = db
+    let (name, role, credential_id, is_key, mask) = db
         .query_row(
-            "SELECT u.name,c.role,CASE WHEN c.label IS NULL THEN NULL ELSE c.id END,t.mask
+            "SELECT u.name,c.role,c.id,c.label IS NOT NULL,t.mask
          FROM credentials c JOIN users u ON u.name=c.owner
          LEFT JOIN token_meta t ON t.credential=c.id
          WHERE c.digest=?1 AND c.expires>?2 AND NOT u.disabled",
@@ -301,24 +336,31 @@ fn identify(db: &Connection, key: &DigestKey, admin_session: bool) -> AuthResult
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<u8>>(3)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, bool>(3)?,
+                    r.get::<_, Option<u8>>(4)?,
                 ))
             },
         )
         .optional()?
         .ok_or_else(unauthorized)?;
-    if admin_session && (role != "admin" || id.is_some()) {
+    if admin_session && (role != "admin" || is_key) {
         return Err(Failure(StatusCode::FORBIDDEN, "需要管理员会话"));
     }
-    let scopes = id
-        .as_ref()
-        .map(|_| mask.ok_or_else(unauthorized))
-        .transpose()?;
+    let scopes = if is_key {
+        Some(mask.ok_or_else(unauthorized)?)
+    } else {
+        None
+    };
     Ok(Identity {
         scopes,
-        username: id.map_or(name, |id| format!("token:{id}")),
+        username: if is_key {
+            format!("token:{credential_id}")
+        } else {
+            name
+        },
         role,
+        credential_id,
     })
 }
 
