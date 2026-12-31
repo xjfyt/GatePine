@@ -46,13 +46,14 @@ def arguments(argv=None):
 
 
 @contextlib.contextmanager
-def instance(binary, data, ports, hours, password, initialized, monitor):
+def instance(binary, data, ports, hours, password, initialized, monitor, *, keep_ignored_signals=False):
     # smoke.gateway does not expose the child PID required for process samples.
     port = ports["admin"]
     command = [str(binary), "--data-dir", str(data), "--admin", f"{smoke.LOCAL}:{port}",
                "--metrics-history-hours", str(hours)]
     env = {k: v for k, v in os.environ.items() if not k.startswith("GATEPINE_")}
     proc = subprocess.Popen(command, cwd=data, env=env, start_new_session=True,
+                            restore_signals=not keep_ignored_signals,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         guest = smoke.Admin(port)
@@ -270,6 +271,17 @@ def reconcile(row, crossing):
         check(sum(value > 0 for value in persisted.values()) == 2, "missing traffic on either side of hour")
 
 
+def install(admin, port, origin):
+    config = {
+        "listeners": [dict(id="web", protocol="http", bind=smoke.LOCAL, port=port)],
+        "services": [dict(id="local", protocol="http",
+                          endpoints=[dict(host=smoke.LOCAL, port=origin, weight=1)])],
+        "routes": [dict(id="probe", host=smoke.HOST, listenerId="web", pathPrefix="/",
+                        action="proxy", serviceId="local")],
+    }
+    admin.call("/publish", {"baseRevision": 0, "config": config, "reason": "Local hourly probe"})
+
+
 def exercise(binary, args, row, monitor):
     hours, target = row["hours"], None
     if args.cross_hour:
@@ -283,14 +295,7 @@ def exercise(binary, args, row, monitor):
         launch = binary, data, ports, hours, password
         with instance(*launch, False, monitor) as (proc, admin, version):
             row.update(version=version, initial=archive(admin, hours, monitor))
-            config = {
-                "listeners": [dict(id="web", protocol="http", bind=smoke.LOCAL, port=ports["web"])],
-                "services": [dict(id="local", protocol="http",
-                                  endpoints=[dict(host=smoke.LOCAL, port=server.server_port, weight=1)])],
-                "routes": [dict(id="probe", host=smoke.HOST, listenerId="web", pathPrefix="/",
-                                action="proxy", serviceId="local")],
-            }
-            admin.call("/publish", {"baseRevision": 0, "config": config, "reason": "Local hourly probe"})
+            install(admin, ports["web"], server.server_port)
             row.update(measure(proc, data, ports["web"], hours, args, monitor, target))
             row["live"] = live(admin, hours, row["success"], monitor)
             row["beforeStop"] = archive(admin, hours, monitor)
