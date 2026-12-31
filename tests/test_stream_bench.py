@@ -36,6 +36,42 @@ class Limits(unittest.TestCase):
                     self.assertRaises(SystemExit):
                 bench.parse(invalid)
 
+    def test_scale_requires_an_explicit_mode_with_complete_accounting(self):
+        for mode in ("chat", "responses", "raw"):
+            for count in (129, 512):
+                args = bench.parse(["--mode", mode, "--streams", str(count)])
+                self.assertEqual((bench.modes(args.mode), args.streams, args.stop_rss_mib),
+                                 ((mode,), count, 256))
+                config = bench.config(8123, 8124, mode, count)
+                self.assertFalse(config["services"][0]["llm"])
+                if mode != "raw":
+                    self.assertEqual(config["aiTargets"][0]["maxConcurrency"], count)
+        for mode in ("all", *bench.MODES, "tools", *bench.TOOLS, "raw"):
+            self.assertEqual(bench.parse(["--mode", mode, "--streams", "128"]).streams, 128)
+            first_invalid = 513 if mode in ("chat", "responses", "raw") else 129
+            with self.subTest(mode=mode), contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                bench.parse(["--mode", mode, "--streams", str(first_invalid)])
+
+    def test_scaled_fd_budget_is_checked_before_starting_a_gateway(self):
+        resource = Mock(RLIMIT_NOFILE=7, RLIM_INFINITY=-1)
+        with patch.dict(sys.modules, resource=resource):
+            resource.getrlimit.return_value = (1152, 8192)
+            plan = bench.scale_plan(512)
+            self.assertEqual((plan["fdBudgetPerProcess"], plan["requestedBacklog"]), (1152, 512))
+            self.assertEqual(bench.scale_plan(129)["requestedBacklog"], 256)
+            resource.getrlimit.return_value = (-1, -1)
+            self.assertIsNone(bench.scale_plan(512)["openFilesSoftLimit"])
+            resource.getrlimit.return_value = (1151, 8192)
+            output = io.StringIO()
+            argv = ["stream_bench.py", "--mode", "raw", "--streams", "512"]
+            with patch.object(sys, "argv", argv), patch.object(bench.signal, "signal"), \
+                    patch.object(bench, "gateway") as gateway, contextlib.redirect_stdout(output):
+                self.assertEqual(bench.cli(), 1)
+                gateway.assert_not_called()
+            self.assertIn("RLIMIT_NOFILE", json.loads(output.getvalue())["error"])
+            resource.setrlimit.assert_not_called()
+
     def test_descriptor_threshold_requires_linux(self):
         options = ["--stop-open-fds", "300"]
         with patch.object(sys, "platform", "linux"):
@@ -215,6 +251,101 @@ class Tools(unittest.TestCase):
                 read(**changes)
 
 
+class Scale(unittest.IsolatedAsyncioTestCase):
+    def work(self, size=129):
+        args = bench.parse(["--mode", "raw", "--streams", str(size), "--cycles", "20"])
+        proc = Mock(pid=42)
+        proc.poll.return_value = None
+        work = bench.Round(args, args.mode, None, proc, None, Mock())
+        work.begin(1)
+        return work
+
+    async def test_multi_round_ids_never_change_width_or_repeat(self):
+        work = self.work(512)
+        labels = set()
+        for cycle in range(1, 21):
+            work.begin(cycle)
+            labels.update(work.labels)
+        self.assertEqual(labels, {f"{i:05d}" for i in range(10240)})
+        self.assertEqual((len(work.slow), len(work.cancel), work.ticks), (64, 64, 900))
+        self.assertTrue(work.slow.isdisjoint(work.cancel))
+
+    async def test_waves_still_hold_all_clients_and_fan_out_each_piece(self):
+        work = self.work()
+        samples, writes = [], []
+        draining = peak = 0
+
+        class Writer:
+            def __init__(self, i):
+                self.i = i
+
+            def write(self, data):
+                writes.append((self.i, data))
+
+            async def drain(self):
+                nonlocal draining, peak
+                draining += 1
+                peak = max(peak, draining)
+                await asyncio.sleep(0)
+                draining -= 1
+
+        async def client(i):
+            work.peers[i] = (None, Writer(i))
+            await work.head_ready.wait()
+
+        async def sample(phase, active):
+            self.assertEqual(active, len(work.peers))
+            self.assertFalse(any(t.done() for t in work.tasks))
+            samples.append((phase, active))
+
+        work.client, work.sample = client, sample
+        try:
+            clients = await work.admit()
+            self.assertEqual(samples, [("admitting", 64), ("admitting", 128), ("admitted", 129)])
+            self.assertEqual(len(clients), 129)
+            await work.send(b"split", set(range(129)))
+            self.assertCountEqual(writes, [(i, b"split") for i in range(129)])
+            self.assertTrue(1 <= peak <= 64)
+        finally:
+            work.head_ready.set()
+            await asyncio.gather(*work.tasks)
+
+    async def test_scaled_fixture_keeps_driver_and_gateway_stops_separate(self):
+        for gateway, driver, fds, error in [(257, 30, 12, "RSS 257"), (20, 513, 12, "driver RSS"),
+                                            (20, 30, 387, "driver open FDs")]:
+            work = self.work()
+            work.admin = Mock()
+            work.admin.call.return_value = dict(active=0, connections={"active": 0}, bytesIn=0, bytesOut=0)
+            with patch.object(sys, "platform", "linux"), patch.object(bench, "process_cost", return_value={}), \
+                    patch.object(bench.bench, "memory", return_value=gateway), \
+                    patch.object(bench.bench, "open_fds", side_effect=[24, fds]), \
+                    patch.object(bench, "driver_memory", return_value={"driverRssMiB": driver}), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(AssertionError, error):
+                await work.sample("baseline", 0)
+            point = work.phases["baseline"]
+            self.assertEqual((point["rssMiB"], point["driverRssMiB"]), (gateway, driver))
+            self.assertEqual((point["openFds"], point["driverOpenFds"]), (24, fds))
+
+    async def test_scaled_linux_stops_on_high_water_between_samples(self):
+        for gateway, driver, error in [(257, 32, "gateway VmHWM"), (40, 513, "driver VmHWM"),
+                                       (40, 0, "missing VmHWM"), (0, 32, "missing VmHWM"),
+                                       (256, 512, None)]:
+            work = self.work()
+            work.admin = Mock()
+            work.admin.call.return_value = dict(active=0, connections={"active": 0}, bytesIn=0, bytesOut=0)
+            costs = [{"processHighWaterMiB": v} if v else {} for v in (gateway, driver)]
+            expect = self.assertRaisesRegex(AssertionError, error) if error else contextlib.nullcontext()
+            with self.subTest(gateway=gateway, driver=driver), patch.object(sys, "platform", "linux"), \
+                    patch.object(bench, "process_cost", side_effect=costs), \
+                    patch.object(bench.bench, "memory", return_value=20), \
+                    patch.object(bench.bench, "open_fds", return_value=24), \
+                    patch.object(bench, "driver_memory", return_value={"driverRssMiB": 16}), \
+                    contextlib.redirect_stderr(io.StringIO()), expect:
+                await work.sample("baseline", 0)
+            if error is None:
+                self.assertEqual((work.max_gateway_hwm, work.max_driver_hwm), (256, 512))
+
+
 class Framing(unittest.IsolatedAsyncioTestCase):
     async def decode(self, parts):
         reader = asyncio.StreamReader()
@@ -322,6 +453,22 @@ class Totals(unittest.TestCase):
         self.metrics["llm"]["cancelledStreams"] = 0
         with self.assertRaisesRegex(AssertionError, "cancelledStreams"):
             bench.accounting(self.metrics, "responses", 8, 1, True)
+
+    def test_scaled_ai_requires_peak_coverage_and_all_per_stream_outcomes(self):
+        row = dict(requests=512, errors=64, usageSamples=448, inputTokens=4928, outputTokens=3136)
+        llm = dict(row, streams=512, activeStreams=0, peakStreams=512, usageCoverage=448 / 512,
+                   completedStreams=448, cancelledStreams=64, failedStreams=0, usageUnknown=64,
+                   firstContentSamples=512)
+        totals = dict(requests=513, errors=64, active=0, connections={"active": 0},
+                      ai={"targets": [dict(row, limited=0, active=0)]})
+        for mode in ("chat", "responses"):
+            result = bench.accounting(dict(totals, llm=llm), mode, 512, 64, True)
+            self.assertEqual(result["usageCoverage"], 448 / 512)
+            for field in ("peakStreams", "firstContentSamples", "cancelledStreams", "usageCoverage"):
+                missing = llm.copy()
+                del missing[field]
+                with self.assertRaises(AssertionError):
+                    bench.accounting(dict(totals, llm=missing), mode, 512, 64, True)
 
     def test_overcounted_usage_or_abandoned_lease_fails(self):
         row = self.metrics["ai"]["targets"][0]
@@ -438,6 +585,38 @@ class LocalGateway(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("stop threshold", result["error"])
         self.assertEqual(samples[-1]["phase"], "baseline")
+
+    @unittest.skipUnless(os.environ.get("GATEPINE_TEST_SSE_SCALE") == "1",
+                         "opt in to 512 concurrent streams with GATEPINE_TEST_SSE_SCALE=1")
+    def test_scaled_single_modes_keep_the_peak_across_two_complete_cycles(self):
+        for mode in ("chat", "responses", "raw"):
+            with self.subTest(mode=mode):
+                rc, result, _ = self.run_fixture("--mode", mode, "--streams", "512",
+                                                 "--head-kib", "1", "--cycles", "2")
+                self.assertEqual(rc, 0, result.get("error"))
+                self.assertEqual(result["scale"]["fdBudgetPerProcess"], 1152)
+                self.assertEqual(len(result["runs"]), 2)
+                for cycle, row in enumerate(result["runs"], 1):
+                    self.assertEqual(row["revision"], cycle + 1)
+                    self.assertEqual((row["slowReaders"], row["cancelled"], row["completed"]), (64, 64, 448))
+                    self.assertGreater(row["peakSampledDriverRssMiB"], 0)
+                    for phase, count in (("admitted", 512), ("head", 512), ("midpoint", 512),
+                                         ("afterCancel", 448), ("drained", 0), ("idle", 0)):
+                        self.assertEqual(row["phases"][phase]["active"], count)
+                    if sys.platform.startswith("linux"):
+                        self.assertGreaterEqual(row["peakDriverOpenFds"], 1024)
+                        for key in ("maxProcessHighWaterMiB", "maxDriverHighWaterMiB"):
+                            self.assertGreater(row[key], 0)
+                        self.assertLessEqual(row["maxProcessHighWaterMiB"], result["parameters"]["stop_rss_mib"])
+                        self.assertLessEqual(row["maxDriverHighWaterMiB"], result["scale"]["driverRssLimitMiB"])
+                        self.assertGreaterEqual(row["peakOpenFds"], 1024)
+                    if mode == "raw":
+                        self.assertIsNone(row["llm"])
+                        self.assertEqual(row["proxyTiming"]["terminalByteMs"]["count"], 448)
+                    else:
+                        self.assertEqual(row["llm"]["peakStreams"], 512)
+                        self.assertEqual(row["llm"]["usageSamples"], cycle * 448)
+                        self.assertEqual(row["llm"]["firstContentSamples"], cycle * 512)
 
     def test_function_controls_use_one_stream_per_request_and_one_usage_per_completion(self):
         rc, result, _ = self.run_fixture("--mode", "tools")

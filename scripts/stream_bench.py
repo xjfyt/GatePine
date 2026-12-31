@@ -36,6 +36,12 @@ PROXY_HEADS = {
 }
 # Keep historical "all" campaigns comparable. Extra controls are opt-in.
 MODES = ("chat", "responses", OBSERVED)
+# Only the translated AI routes and the unobserved control can prove every
+# stream's outcome above the passive observer pool's 128-slot limit.
+SCALE_MODES = ("chat", "responses", RAW)
+STANDARD_LIMIT = 128
+WAVE = 64
+DRIVER_LIMIT_MIB = 512
 CALLS = ("tools-args", "tools-snapshot")
 TOOLS = ("tools-text", *CALLS)
 RESPONSES = ("responses", *TOOLS)
@@ -62,7 +68,8 @@ def parse(argv=None):
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--quick", action="store_true", help="2 s, default 8 streams")
     timing.add_argument("--duration", type=int, help="short-delta phase in seconds (default 180)")
-    parser.add_argument("--streams", type=int, help="concurrent streams per mode (default 32)")
+    parser.add_argument("--streams", type=int,
+                        help="1..128 per mode (default 32). Explicit chat, responses or raw: 1..512.")
     parser.add_argument("--cycles", type=int, default=1, help="successive rounds per process (1..20)")
     parser.add_argument("--head-kib", type=int, help="first delta in KiB (default text 248, proxy 60, arguments 1)")
     parser.add_argument("--proxy-head", choices=PROXY_HEADS, default=argparse.SUPPRESS,
@@ -70,7 +77,8 @@ def parse(argv=None):
                              "unicode uses ASCII escapes for Chinese text and emoji surrogate pairs.")
     parser.add_argument("--steady", action="store_true", help="no slow readers, swap or cancellations")
     parser.add_argument("--idle", type=int, default=2, help="seconds after drain")
-    parser.add_argument("--stop-rss-mib", type=int, default=256)
+    parser.add_argument("--stop-rss-mib", type=int, default=256,
+                        help="Gateway sample ceiling, also VmHWM on Linux above 128 streams (default 256).")
     parser.add_argument("--stop-open-fds", type=int, help="optional Linux descriptor ceiling")
     args = parser.parse_args(argv)
     if hasattr(args, "proxy_head") and args.mode not in PROXIES:
@@ -82,7 +90,8 @@ def parse(argv=None):
     max_head = 63 if args.mode in ("all", *PROXIES) else 255
     if args.mode in ("tools", *CALLS):
         max_head = (ARG_BYTES - 3 * HZ * args.duration - 2) // 1024
-    for name, low, high in (("streams", 1, 128), ("duration", 2, 3600), ("idle", 0, 120),
+    maximum = 512 if args.mode in SCALE_MODES else STANDARD_LIMIT
+    for name, low, high in (("streams", 1, maximum), ("duration", 2, 3600), ("idle", 0, 120),
                             ("cycles", 1, 20), ("stop_rss_mib", 1, 1_048_576),
                             ("stop_open_fds", 1, 1_048_576),
                             ("head_kib", 1, max_head)):
@@ -96,6 +105,24 @@ def parse(argv=None):
 
 def modes(mode):
     return {"all": MODES, "tools": RESPONSES}.get(mode, (mode,))
+
+
+def descriptor_budget(streams):
+    # The driver is both the client and the origin. The gateway also needs
+    # two sockets per live stream. Leave room for the runtime and controls.
+    return streams * 2 + 128
+
+
+def scale_plan(streams):
+    import resource
+
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    needed = descriptor_budget(streams)
+    check(soft == resource.RLIM_INFINITY or soft >= needed,
+          f"RLIMIT_NOFILE {soft} too low for {streams} streams, need at least {needed} per process")
+    return {"admissionBatchSize": WAVE, "requestedBacklog": max(256, streams),
+            "fdBudgetPerProcess": needed, "driverRssLimitMiB": DRIVER_LIMIT_MIB,
+            "openFilesSoftLimit": None if soft == resource.RLIM_INFINITY else soft}
 
 
 def config(port, upstream, mode, streams, swapped=False):
@@ -222,13 +249,14 @@ async def events(reader, separator, traffic=None, first_byte=None):
             left -= len(piece)
             search = max(0, len(buf) - len(separator) + 1)
             buf.extend(piece)
+            del piece
             while True:
                 pos = buf.find(separator, search)
                 if pos < 0:
                     break
                 end = pos + len(separator)
                 check(end <= MAX_EVENT, "oversized downstream SSE event")
-                frame = bytes(buf[:end])
+                frame = bytes(buf) if end == len(buf) else bytes(buf[:end])
                 del buf[:end]
                 if traffic is not None:
                     traffic["bytesOut"] += end
@@ -339,17 +367,19 @@ def accounting(metrics, mode, count, cancelled, swapped, cycle=1, traffic=None, 
         for key in ("bytesIn", "bytesOut"):
             expected = traffic[key]
             check(llm[key] == expected, f"LLM {key}: expected {expected}, got {llm[key]}")
+    strict = mode in TOOLS or concurrency > STANDARD_LIMIT
     for key, expected in (("activeStreams", 0), ("peakStreams", concurrency), ("completedStreams", done),
                           ("cancelledStreams", cancelled), ("failedStreams", 0),
                           ("usageUnknown", cancelled), ("firstContentSamples", 0 if mode == OBSERVED else count)):
-        if key in llm or mode in TOOLS:  # Earlier binaries do not report the split stream metrics.
-            check(llm[key] == expected, f"{key}: expected {expected}, got {llm[key]}")
-    if mode in TOOLS:
-        check(abs(llm["usageCoverage"] - done / count) < 1e-9, "incorrect usage coverage")
+        if key in llm or strict:  # Earlier binaries do not report the split stream metrics.
+            check(llm.get(key) == expected, f"{key}: expected {expected}, got {llm.get(key)}")
+    if strict:
+        coverage = llm.get("usageCoverage")
+        check(coverage is not None and abs(coverage - done / count) < 1e-9, "incorrect usage coverage")
     keys = ("requests", "errors", "usageSamples", "inputTokens", "outputTokens", "usageUnknown",
             "completedStreams", "cancelledStreams", "failedStreams", "peakStreams", "firstContentSamples",
             "bytesIn", "bytesOut")
-    if mode in RESPONSES:
+    if mode in RESPONSES or concurrency > STANDARD_LIMIT:
         keys += ("firstContentMs", "firstContentP50Ms", "firstContentP95Ms", "usageCoverage")
     return {k: llm[k] for k in keys if k in llm}
 
@@ -375,7 +405,7 @@ def summary(rows):
 
 
 def process_cost(pid):
-    """Optional cumulative counters, scoped to this one Linux gateway process."""
+    """Cumulative counters for one Linux process, shared across its cycles."""
     metrics = {}
     directory = Path("/proc") / str(pid)
     try:
@@ -423,7 +453,7 @@ def gateway(binary, folder, port, streams, key, monitor):
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         guest = Admin(port)
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + (45 if streams > STANDARD_LIMIT else 20)
         while True:
             monitor.check()
             check(proc.poll() is None, "gateway exited during startup")
@@ -466,6 +496,8 @@ class Round:
         self.proc, self.session, self.monitor = proc, session, monitor
         self.path = "/v1/responses" if mode in RESPONSES else "/v1/chat/completions"
         self.n, self.ticks = args.streams, args.duration * HZ
+        self.scaled = self.n > STANDARD_LIMIT
+        self.label_width = max(4, len(str(self.n * args.cycles - 1))) if args.cycles > 1 else 0
         self.proxy = mode in PROXIES
         self.call = mode in CALLS
         self.nonces = set()
@@ -496,6 +528,10 @@ class Round:
     def begin(self, cycle):
         self.cycle = self.monitor.cycle = cycle
         self.offset = (cycle - 1) * self.n
+        # Disjoint, fixed-width multi-round IDs catch retries from previous
+        # cycles without increasing payload size at the 10,000th stream.
+        self.labels = [str(self.offset + i).zfill(self.label_width) for i in range(self.n)]
+        self.head_ready = asyncio.Event() if self.scaled else None
         self.traffic = {"bytesIn": 0, "bytesOut": 0}
         self.first_bytes, self.terminal_bytes = [], []
         self.snapshots = 0
@@ -503,14 +539,12 @@ class Round:
         self.seen = [-1] * self.n
         self.samples = self.peak_rss = 0
         self.peak_fds = None
+        self.peak_driver_rss = 0
+        self.max_gateway_hwm = self.max_driver_hwm = 0
+        self.peak_driver_fds = None
         self.phases = {}
         self.start = time.monotonic()
         self.sample_at = self.start
-
-    def label(self, i):
-        # Disjoint IDs catch late retries from a previous cycle. Equal width
-        # keeps both the request size and every short delta comparable.
-        return f"{self.offset + i:04d}" if self.args.cycles > 1 else str(i)
 
     async def origin(self, reader, writer):
         line, fields = await headers(reader)
@@ -524,7 +558,7 @@ class Round:
         check(body["model"] == model and body["stream"] is True, "unexpected upstream body")
         label = body["input"] if self.mode in RESPONSES else body["messages"][0]["content"]
         i = int(label) - self.offset
-        check(0 <= i < self.n and label == self.label(i) and i not in self.peers,
+        check(0 <= i < self.n and label == self.labels[i] and i not in self.peers,
               "unknown or retried stream")
         if self.proxy:
             check(request == request_body(self.mode, label), "changed proxy request bytes")
@@ -551,7 +585,7 @@ class Round:
         try:
             if i in self.slow:
                 writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
-            label = self.label(i)
+            label = self.labels[i]
             body = request_body(self.mode, label)
             self.traffic["bytesIn"] += len(body)
             auth = "" if self.proxy else f"X-API-Key: {self.key}\r\n"
@@ -564,6 +598,8 @@ class Round:
             check(fields[b"content-type"].startswith(b"text/event-stream")
                   and fields[b"transfer-encoding"] == b"chunked", "wrong downstream response type")
             if i in self.slow:
+                if self.head_ready is not None:
+                    await self.head_ready.wait()
                 await asyncio.sleep(.4)
             frames = events(reader, b"\r\n\r\n" if self.proxy else b"\n\n", self.traffic,
                             self.first_byte if self.proxy else None)
@@ -626,8 +662,9 @@ class Round:
             if task.done():
                 task.result()
 
-    async def wait(self, predicate, phase):
-        end = time.monotonic() + 20
+    async def wait(self, predicate, phase, end=None):
+        if end is None:
+            end = time.monotonic() + 20
         while True:
             self.check()
             if predicate():
@@ -661,8 +698,11 @@ class Round:
                 no_observation(stats)
             streams = stats.get("llm", {}).get("activeStreams")
             slots = active if self.proxy else stats["ai"]["targets"][0]["active"]
+            admitting = phase in ("admitted", "admitting")
+            if self.scaled and not self.proxy and not admitting and phase != "baseline":
+                check(streams is not None, "missing activeStreams in scaled AI run")
             if (stats["active"] == stats["connections"]["active"] == active == slots
-                    and (streams is None or phase == "admitted" or streams == active)):
+                    and (streams is None or admitting or streams == active)):
                 break
             self.check()
             check(time.monotonic() < end, f"wrong active counts at {phase}, expected {active}")
@@ -676,14 +716,21 @@ class Round:
                  "bytesIn": stats["bytesIn"], "bytesOut": stats["bytesOut"]}
         if streams is not None:
             point["activeStreams"] = streams
-        if self.args.mode in ("tools", *TOOLS):
+        if self.scaled or self.args.mode in ("tools", *TOOLS):
             point.update(driver_memory())
+            self.peak_driver_rss = max(self.peak_driver_rss, point["driverRssMiB"])
         if sys.platform.startswith("linux"):
             point.update(process_cost(self.proc.pid))
             point["openFds"] = bench.open_fds(self.proc.pid)
             self.peak_fds = max(self.peak_fds or 0, point["openFds"])
+            if self.scaled:
+                point["driverOpenFds"] = bench.open_fds(os.getpid())
+                self.peak_driver_fds = max(self.peak_driver_fds or 0, point["driverOpenFds"])
+                high = process_cost(os.getpid()).get("processHighWaterMiB")
+                if high is not None:
+                    point["driverHighWaterMiB"] = high
         print(json.dumps(point), file=sys.stderr, flush=True)
-        if phase not in ("load", "cooldown"):
+        if phase not in ("admitting", "load", "cooldown"):
             self.phases[phase] = point
         self.samples += 1
         self.sample_at = time.monotonic() + (0.25 if self.args.quick else 2)
@@ -691,9 +738,58 @@ class Round:
         if self.args.stop_open_fds is not None:
             check(point["openFds"] <= self.args.stop_open_fds,
                   f"open FDs {point['openFds']} exceed stop threshold")
+        if self.scaled:
+            check(self.peak_driver_rss <= DRIVER_LIMIT_MIB,
+                  f"driver RSS {self.peak_driver_rss} MiB exceeds stop threshold")
+            if self.peak_driver_fds is not None:
+                check(self.peak_driver_fds <= descriptor_budget(self.n),
+                      f"driver open FDs {self.peak_driver_fds} exceed stop threshold")
+                # Sampling after a large delta can miss allocations that have
+                # already been returned. Compare the kernel's high water as
+                # well. Both counters include earlier cycles in this process.
+                gateway = point.get("processHighWaterMiB", 0)
+                driver = point.get("driverHighWaterMiB", 0)
+                check(gateway > 0 and driver > 0, "missing VmHWM in scaled Linux run")
+                self.max_gateway_hwm = max(self.max_gateway_hwm, gateway)
+                self.max_driver_hwm = max(self.max_driver_hwm, driver)
+                check(gateway <= self.args.stop_rss_mib,
+                      f"gateway VmHWM {gateway} MiB exceeds stop threshold")
+                check(driver <= DRIVER_LIMIT_MIB,
+                      f"driver VmHWM {driver} MiB exceeds stop threshold")
         return stats
 
+    async def admit(self):
+        # Stagger only the connects. Keep every origin open until all N requests
+        # are live and the simultaneous admission sample has been collected.
+        clients = []
+        size = WAVE if self.scaled else self.n
+        deadline = time.monotonic() + (45 if self.scaled else 20)
+        for start in range(0, self.n, size):
+            end = min(start + size, self.n)
+            group = [asyncio.create_task(self.client(i)) for i in range(start, end)]
+            clients.extend(group)
+            self.tasks.extend(group)
+            await self.wait(lambda: len(self.peers) == end, "simultaneous upstream requests", deadline)
+            if end < self.n:
+                await self.sample("admitting", end)
+        await self.sample("admitted", self.n)
+        return clients
+
+    async def send_waves(self, packet, indexes):
+        # Each writer receives each piece before we advance to the next piece.
+        # Bound the driver's pending drain tasks even for the 512-way split.
+        ids = tuple(indexes)
+        for start in range(0, len(ids), WAVE):
+            group = ids[start:start + WAVE]
+            for i in group:
+                self.peers[i][1].write(packet)
+            await asyncio.gather(*(self.peers[i][1].drain() for i in group))
+            self.check()
+
     async def send(self, packet, indexes):
+        if self.scaled:
+            await asyncio.wait_for(self.send_waves(packet, indexes), 10)
+            return
         for i in indexes:
             self.peers[i][1].write(packet)
         pending = asyncio.gather(*(self.peers[i][1].drain() for i in indexes))
@@ -709,7 +805,7 @@ class Round:
         close = chunk(delta(self.mode, self.close_args))
         rest = None
         for i in live:
-            item = call_item(self.arguments(self.label(i)))
+            item = call_item(self.arguments(self.labels[i]))
             args = named(ARGS + "done", output_index=0, item_id=item["id"],
                          name=item["name"], arguments=item["arguments"])
             done = named(ITEM + "done", output_index=0, item=item)
@@ -730,10 +826,7 @@ class Round:
             await self.publish()
         await self.sample("baseline", 0)
         all_ids = set(range(self.n))
-        clients = [asyncio.create_task(self.client(i)) for i in range(self.n)]
-        self.tasks.extend(clients)
-        await self.wait(lambda: len(self.peers) == self.n, "simultaneous upstream requests")
-        await self.sample("admitted", self.n)
+        clients = await self.admit()
         if self.call:
             await self.send(chunk(named(ITEM + "added", output_index=0, item=call_item())), all_ids)
             await self.wait(lambda: len(self.nonces) == self.offset + self.n, "initial function items")
@@ -741,6 +834,8 @@ class Round:
         # Force character and CRLF splits independently of TCP coalescing.
         split = self.head_split
         self.head_start = time.monotonic()
+        if self.head_ready is not None:
+            self.head_ready.set()
         await self.send(chunk(self.head[:split]), all_ids)
         end = len(self.head) - 8
         for start in range(split, end, 16384):
@@ -756,11 +851,13 @@ class Round:
             deadline = max(time.monotonic(), deadline + 1 / HZ)
             await asyncio.sleep(max(0, deadline - time.monotonic()))
             self.check()
-            for i in live:
+            heartbeat = chunk(HEARTBEAT) if tick % HZ == 0 else b""
+            for posted, i in enumerate(live, 1):
                 check(tick - self.seen[i] <= 10 * HZ, f"stream {i} stalled at {self.seen[i]}")
-                packet = chunk(HEARTBEAT) if tick % HZ == 0 else b""
-                packet += chunk(delta(self.mode, short_delta(self.mode, self.label(i), tick)))
+                packet = heartbeat + chunk(delta(self.mode, short_delta(self.mode, self.labels[i], tick)))
                 self.peers[i][1].write(packet)
+                if self.scaled and posted % WAVE == 0:
+                    await asyncio.sleep(0)
             if tick in (self.ticks // 2, self.cancel_tick - 1, self.cancel_tick, self.ticks):
                 await self.wait(lambda: all(self.seen[i] == tick for i in live), f"delta {tick}")
                 if tick == self.ticks // 2:
@@ -810,6 +907,10 @@ class Round:
                "shortDeltasPerCompletedStream": self.ticks, "shortDeltaSeconds": round(elapsed, 3),
                "samples": self.samples, "peakSampledRssMiB": self.peak_rss, "peakOpenFds": self.peak_fds,
                "phases": self.phases, "llm": totals, "revision": self.revision}
+        if self.scaled:
+            row.update(peakSampledDriverRssMiB=self.peak_driver_rss, peakDriverOpenFds=self.peak_driver_fds)
+            if sys.platform.startswith("linux"):
+                row.update(maxProcessHighWaterMiB=self.max_gateway_hwm, maxDriverHighWaterMiB=self.max_driver_hwm)
         if self.proxy or self.mode in RESPONSES:
             def timing(samples, expected):
                 check(len(samples) == expected, "wrong timing sample count")
@@ -826,8 +927,8 @@ class Round:
         return row
 
     async def serve(self, rows, version):
-        timeout = self.args.duration * 2 + self.args.idle + 90
-        async with await asyncio.start_server(self.accept, LOCAL, 0, backlog=256) as server:
+        timeout = self.args.duration * 2 + self.args.idle + (120 if self.scaled else 90)
+        async with await asyncio.start_server(self.accept, LOCAL, 0, backlog=max(256, self.n)) as server:
             self.upstream = server.sockets[0].getsockname()[1]
             self.port = unused_port()
             for cycle in range(1, self.args.cycles + 1):
@@ -871,6 +972,8 @@ def cli():
               "runs": [], "summaries": []}
     mode = args.mode
     try:
+        if args.streams > STANDARD_LIMIT:
+            result["scale"] = scale_plan(args.streams)
         binary = args.binary.resolve(strict=True)
         result["binarySha256"] = digest(binary)
         for mode in modes(args.mode):

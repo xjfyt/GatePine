@@ -45,6 +45,7 @@
 | 05 | [函数参数长流对照](./05-maintenance/17-stream-tools.md) | 大定义、持续参数、完成快照、慢读和内存 |
 | 05 | [聚合容量与隔离验证](./05-maintenance/18-aggregate.md) | 取消、慢读、高峰、排空与普通代理对照 |
 | 05 | [分片用量观察对照](./05-maintenance/19-observation.md) | 普通文本、中文、短转义和 Unicode 转义的内存、CPU 与计量 |
+| 05 | [多路模型长流](./05-maintenance/20-stream-scale.md) | 逐批建流、网关与驱动高水位、512 路大首段的失败样本 |
 | 06 | [容器部署](./06-build/01-docker.md) | 构建镜像、容器网络与数据卷 |
 | 06 | [容器插件示例](./06-build/02-plugins.md) | 独立构建、套接字权限、切换与回退 |
 | 06 | [精简容器镜像](./06-build/03-compact.md) | 可选构建、同架构核对、DNS 和同卷回切 |
