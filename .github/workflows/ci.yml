@@ -69,6 +69,7 @@ jobs:
           "$fixtures" -B scripts/check-aggregate.py --binary target/debug/gatepine
           GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" "$fixtures" -B -m unittest discover -s tests
           python3 -B -m unittest discover -s scripts/clients
+          python3 -I -B scripts/clients/watch_rotation.py --binary target/debug/gatepine
           python3 -B -m unittest discover -s deploy/plugins
       - name: Exercise streaming protocols during configuration changes
         run: |
