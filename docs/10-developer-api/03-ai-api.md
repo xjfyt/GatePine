@@ -8,12 +8,13 @@
 > - `src/plugins.rs` — 内置业务鉴权后的可选准入检查
 > - `src/ai/adapters.rs`、`src/ai/adapters/openai.rs` — 协议转换、响应格式和用量
 > - `src/ai/adapters/sse.rs` — 事件边界、结束标记和中断
-> - `src/ai/responses.rs`、`src/ai/responses/events.rs` — 无状态文本请求、响应字段和具名事件
+> - `src/ai/responses.rs`、`src/ai/responses/events.rs` — 无状态请求、输出格式、响应字段和具名事件
 > - `src/ai/stats.rs` — 并发、请求额度与冷却
+> - `tests/test_responses_format.py` — Responses 的格式校验、流式输出与候选切换
 > - `tests/test_ai_gateway.py`、`tests/test_ai_governance.py`、`tests/test_ai_capabilities.py`、`tests/test_consumers.py`、`tests/test_upstream_limits.py` — 回环供应商、部署调度、调用方授权和服务容量验证
 >
 > **维护提示** — 修改客户端凭据、端点、流式协议、参数支持和错误码时同步更新业务 OpenAPI
-> **最后验证** — 2027-01-01，macOS arm64 通过 OpenAPI 与示例校验。回环核对四个端点、能力不匹配错误、Chat 与 Responses 的 SSE 事件。其余验证见[工程进度](../../PROGRESS.md)，商业供应商支持情况需按端点和模型另行验证
+> **最后验证** — 2027-01-01，macOS arm64 通过 OpenAPI 与示例校验。回环核对四个端点、能力不匹配错误、Chat 与 Responses 的 SSE 事件。新增 Responses 输出格式按代码和契约静态核对。其余验证见[工程进度](../../PROGRESS.md)，商业供应商支持情况需按端点和模型另行验证
 
 ## 一、确定业务地址与凭据
 
@@ -90,9 +91,9 @@
 {"model":"embedding","input":["反向代理","静态网站"]}
 ```
 
-### 5、通过 Responses 提交无状态文本请求
+### 5、通过 Responses 提交无状态请求
 
-`POST /v1/responses` 支持文本子集。先将一个支持该接口的模型用 `task=responses` 部署，示例别名为 `text`。每次请求携带本次回答所需的上下文。
+`POST /v1/responses` 接受文本输入，支持普通文本和按格式生成的文本。先将一个支持该接口的模型用 `task=responses` 部署，示例别名为 `text`。每次请求携带本次回答所需的上下文。
 
 ```json
 {
@@ -106,7 +107,7 @@
 ```
 
 - `model` 和 `input` 必填。`input` 可以是非空文本或非空消息数组。消息可带 `type=message`，`role` 取 `system`、`developer`、`user`、`assistant`。每项的 `content` 是非空文本，或由 `{"type":"input_text","text":"文本"}` 构成的非空数组。
-- 可选参数有字符串 `instructions`、整数 `max_output_tokens`（1 至 4,294,967,295）、`temperature`（0 至 2）、`top_p`（0 至 1）及布尔值 `stream`。上游模型可施加更严格的限制。
+- 可选参数有字符串 `instructions`、整数 `max_output_tokens`（1 至 4,294,967,295）、`temperature`（0 至 2）、`top_p`（0 至 1）、布尔值 `stream` 和指定输出格式的 `text` 对象。上游模型可施加更严格的限制。
 - `store` 和 `background` 仅接受 `false`。网关固定向上游发送 `store=false`。其他字段均拒绝，包括 `previous_response_id`、`conversation` 和 `tools`。文件、图像、后台执行与按 ID 读取历史响应不在此接口范围。
 
 默认返回 JSON。检查 `status` 是否为 `completed`，遇到 `incomplete` 时可读取 `incomplete_details.reason`。遍历 `output` 中的 `message` 项，从 `content` 里分别取 `output_text` 的 `text` 或 `refusal` 的 `refusal`。返回的 `model` 是公开别名，响应和输出项 ID 由网关生成，只供本次调用关联。若 `usage` 非空，可从 `input_tokens` 和 `output_tokens` 读取用量。
@@ -114,6 +115,51 @@
 设为 `stream=true` 后按 SSE 边界读取具名事件。`event` 对应 `data` 内的 `type`。按 `output_index` 与 `content_index` 分组拼接 `response.output_text.delta` 或 `response.refusal.delta` 的 `delta`，避免重复追加 `.done` 事件中的完整文本。以 `response.completed` 或 `response.incomplete` 中的 `response` 取得终态与用量。该接口不发送 `[DONE]`。
 
 非流式上游 JSON 的读取上限为 8 MiB，流式单个上游事件上限为 256 KiB。终态事件即使再次携带整篇正文也受单事件限制。读取 JSON 和等待下一个事件的时限分别为 120 秒。上游失败、未知事件、超限或提前断流时，客户端可能已经收到 `200`，缺少终止事件应按中断处理。
+
+### 6、指定 Responses 的输出格式
+
+省略 `text` 时请求普通文本。传入时只能包含 `format` 对象，采用 [Responses 的扁平格式](https://developers.openai.com/api/docs/guides/structured-outputs)。不要使用 Chat 的顶层 `response_format`，也不要将 `name` 和 `schema` 放入额外的 `json_schema` 对象。
+
+| `text.format.type` | `format` 中的其他字段 | [部署能力](../03-config/04-ai-capabilities.md) |
+|---|---|---|
+| `text` | 无 | 普通文本 |
+| `json_object` | 无。请在输入或指令中明确要求 JSON | 显式 `jsonObject` |
+| `json_schema` | 必填 `name`、`schema`，可选字符串 `description` 和布尔值 `strict` | 显式 `jsonSchema` |
+
+`name` 为 1 至 64 个 ASCII 字母、数字、下划线或短横线。`schema` 必须是非空对象。整个 `format` 对象由网关重新紧凑序列化后最多 65,536 个 UTF-8 字节，外层 `text` 不计入此项。整份输入仍受请求体和 JSON 复杂度限制。网关只校验外层格式，转发显式设置的 `strict`，不补默认值、不读取外部引用、不执行完整的 JSON Schema 验证。
+
+下例需要一个同时显式启用 `jsonSchema` 和 `stream` 的部署。示例用于说明请求格式，未验证任何商业模型是否支持该组合。
+
+```json
+{
+  "model": "text",
+  "input": "请用一句话解释灰度路由。",
+  "instructions": "以 JSON 对象返回，summary 为简短中文说明。",
+  "text": {
+    "format": {
+      "type": "json_schema",
+      "name": "route_summary",
+      "strict": true,
+      "schema": {
+        "type": "object",
+        "properties": {"summary": {"type": "string"}},
+        "required": ["summary"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "stream": true,
+  "store": false
+}
+```
+
+结构化回答仍放在 `output_text` 的字符串中。客户端应当保留本次请求的 Schema，网关不会在响应中转发上游的格式定义。
+
+1. 流式读取时先解析事件的 JSON 外层。单段 `delta` 可能只含半个字段名或一段转义序列，不要逐段将其当作完整业务对象。
+2. 收到 `response.completed` 后读取终态 `response.output`，或使用按序收齐的增量。两份内容不要重复拼接。非流式请求检查 `status=completed`。
+3. 遇到拒答、截断、缺失终态或传输错误时停止处理业务结果。正常完成后仍应按本地字节预算解析完整文本，再校验字段、类型与业务规则。
+
+通过入口准入、模型授权、任务和来源检查后，格式额外字段、错误类型或格式对象过大返回 `400 unsupported_request`。格式有效但没有同一部署具备本次全部能力时，返回 `400 capability_unavailable`。两者都不占部署额度，已发生的调用方准入仍计数。若整个请求超出正文或结构预算，可能先收到 `413`。
 
 ## 三、区分错误与重试边界
 

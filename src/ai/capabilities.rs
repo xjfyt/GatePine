@@ -29,7 +29,7 @@ pub(super) fn validate(target: &AiTarget) -> Result<()> {
         ensure!(
             match target.task.as_str() {
                 "embeddings" => false,
-                "responses" => name == "stream",
+                "responses" => matches!(name, "stream" | "jsonObject" | "jsonSchema"),
                 _ => target.provider != "anthropic" || name != "jsonObject",
             },
             "AI 目标 {id} 当前任务和协议不支持 {name}"
@@ -60,6 +60,12 @@ impl Required {
             stream,
             ..Default::default()
         };
+        if task == Task::Responses {
+            let format = &input["text"]["format"]["type"];
+            required.json_object = format == "json_object";
+            required.json_schema = format == "json_schema";
+            return required;
+        }
         if task != Task::Chat {
             return required;
         }
@@ -100,7 +106,9 @@ impl Required {
 
     pub(super) fn compatible(&self, target: &AiTarget) -> bool {
         let Some(features) = target.capabilities.as_deref() else {
-            return true;
+            // Existing Responses deployments opt into structured output
+            // explicitly. Their legacy text and streamed text remain enabled.
+            return target.task != "responses" || !(self.json_object || self.json_schema);
         };
         let has = |name: &str| features.iter().any(|f| f == name);
         (!self.stream || has("stream"))

@@ -9,7 +9,7 @@
 > - `examples/ai-loopback.json`、`scripts/smoke.py` — 单路由、单部署回环示例和演示进程管理
 >
 > **维护提示** — 调整供应商适配、密钥约束、调度规则、资源上限或用量统计时同步核对
-> **最后验证** — 2026-12-31（macOS ARM64 调试构建验证回环示例和协议测试，未连接商业模型供应商）
+> **最后验证** — 2027-01-01，macOS ARM64 既有回环示例和协议测试通过。Responses 结构化输出按代码和契约静态核对，未连接商业模型供应商
 
 ## 一、选择接入方式
 
@@ -24,7 +24,7 @@
 | `GET /ai/v1/models` | 列出当前路由对该来源和调用方都开放的模型别名。网关在本地生成列表，上游可用性需另行验证 |
 | `POST /ai/v1/chat/completions` | 按 JSON 正文的 `model` 选择部署。普通请求返回 JSON，`stream: true` 使用 SSE |
 | `POST /ai/v1/embeddings` | 仅使用允许向量任务的 `openai` 部署，返回 JSON。需确认后端模型支持向量化 |
-| `POST /ai/v1/responses` | 仅使用明确设置 `task: "responses"` 的 `openai` 部署，接受无状态文本请求，支持 JSON 和 SSE |
+| `POST /ai/v1/responses` | 仅使用明确设置 `task: "responses"` 的 `openai` 部署，无状态文本输入，按已声明的能力生成结构化文本，支持 JSON 和 SSE |
 
 如果 `pathPrefix` 为 `/`，客户端直接使用 `/v1/...`。客户端库自动补全接口名时，示例的基础地址填 `http://127.0.0.1:18081/ai/v1`。不要追加查询参数。POST 使用未压缩的 `application/json`。
 
@@ -45,6 +45,7 @@
 | `alias`、`model` | 对外别名和上游真实模型名，各 1 至 128 个 ASCII 字母、数字或 `._:/-`。禁用 `..`、空路径段和单独的点段。Gemini 上游模型名不含 `/` 或 `:` |
 | `provider` | 填写所用的协议适配器 `openai`、`anthropic` 或 `gemini` |
 | `task` | 选择 `chat`、`embeddings` 或 `responses`。省略或空串保留原有任务范围，详见下表 |
+| `capabilities` | 按部署设置[可选能力](./04-ai-capabilities.md)。省略或填 `null` 时沿用该任务默认值。空数组关闭所有可选能力 |
 | `basePath` | 省略或空串使用协议默认前缀。自定义时填写规范绝对路径，最长 1024 字节。除 `/` 外不能以斜杠结尾。填 `/` 表示不加前缀 |
 | `keyEnv` | 供应商密钥的环境变量名。只有全部节点都直接填写回环 IP 时才可省略，主机名 `localhost` 不符合此条件 |
 | `priority` | 0 至 1000，默认 0，数值较小的部署先选。此处与 HTTP 路由匹配优先级的方向不同 |
@@ -55,7 +56,7 @@
 
 ### 1、给别名分配任务
 
-任务由客户端调用的路径决定。网关先筛选允许该任务的部署，再在其中按优先级和权重调度。
+任务由客户端调用的路径决定。网关先筛选允许该任务且满足请求能力组合的部署，再在其中按优先级和权重调度。
 
 | 部署的 `task` | `openai` | `anthropic`、`gemini` |
 |---|---|---|
@@ -134,6 +135,10 @@
 - 请求只接受明确支持的字段。工具、文件、图片、`conversation` 和 `previous_response_id` 等参数会导致请求被拒绝。若提供 `store` 或 `background`，只能填 `false`。网关发往上游时强制设置 `store: false`，上游的数据保留政策仍需单独确认。
 - 响应中的模型名是别名，响应和消息标识由网关生成，不能用于读取历史记录或续接会话。请检查 `status` 是否为 `completed`，并区分输出文本与拒答。遇到 `incomplete` 时检查 `incomplete_details`。
 - 开启 `stream: true` 后按 SSE 事件类型读取。以 `response.completed` 或 `response.incomplete` 确认结束，无需等待对话接口的 `[DONE]`。未收到结束事件即断开时，应按中断处理，避免重复计费。
+
+需要模型按 JSON 格式回答时，在已验证支持的部署上显式启用 `jsonObject` 或 `jsonSchema`。例如要保留普通文本流，同时支持流式 JSON Schema，设置 `capabilities: ["stream","jsonSchema"]`。只给另一个部署启用 `stream` 无法满足组合请求。调用方通过 [`text.format` 指定格式](../10-developer-api/03-ai-api.md)，业务程序在收到完整回答后校验结果。
+
+旧版仅接受 Responses 的 `stream` 声明。回退到旧版前，先停发结构化请求，移除该任务的两项新增能力并重新发布。需要恢复默认文本和文本流时省略 `capabilities`。保留一份旧版可读取的配置备份。
 
 ## 五、在独立进程验证示例
 

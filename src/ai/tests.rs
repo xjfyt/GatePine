@@ -383,6 +383,21 @@ fn deployment_capabilities_preserve_legacy_and_enforce_adapter_boundaries() {
         ("openai", "responses", vec!["tools"], false),
         ("openai", "responses", vec!["stream", "streamUsage"], false),
         ("openai", "responses", vec!["stream"], true),
+        ("openai", "responses", vec!["jsonObject"], true),
+        ("openai", "responses", vec!["jsonSchema"], true),
+        (
+            "openai",
+            "responses",
+            vec!["stream", "jsonSchema", "jsonObject"],
+            true,
+        ),
+        ("openai", "responses", vec!["vision"], false),
+        (
+            "openai",
+            "responses",
+            vec!["jsonObject", "jsonObject"],
+            false,
+        ),
         ("openai", "", vec!["streamUsage"], false),
         ("openai", "", vec!["tools", "tools"], false),
         ("openai", "", vec!["unknown"], false),
@@ -397,6 +412,46 @@ fn deployment_capabilities_preserve_legacy_and_enforce_adapter_boundaries() {
             valid,
             "{protocol} {task} {declarations:?}"
         );
+    }
+}
+
+#[test]
+fn responses_require_explicit_format_support_on_the_same_deployment_as_stream() {
+    for (kind, feature, other) in [
+        ("json_object", "jsonObject", "jsonSchema"),
+        ("json_schema", "jsonSchema", "jsonObject"),
+    ] {
+        let request = json!({"input":"question","text":{"format":{"type":kind}}});
+        for stream in [false, true] {
+            let needs = capabilities::Required::from_input(Task::Responses, stream, &request);
+            let text = capabilities::Required::from_input(
+                Task::Responses,
+                stream,
+                &json!({
+                    "input":"question", "text":{"format":{"type":"text"}}
+                }),
+            );
+            let mut target = AiTarget {
+                task: "responses".into(),
+                provider: "openai".into(),
+                ..Default::default()
+            };
+            assert!(!needs.compatible(&target));
+            assert!(text.compatible(&target));
+            target.capabilities = Some(vec![]);
+            assert_eq!(text.compatible(&target), !stream);
+            assert!(!needs.compatible(&target));
+            target.capabilities = Some(vec!["stream".into(), other.into()]);
+            assert!(!needs.compatible(&target));
+            target.capabilities = Some(vec![feature.into()]);
+            assert_eq!(needs.compatible(&target), !stream);
+            target.capabilities = Some(vec![feature.into(), "stream".into()]);
+            assert!(needs.compatible(&target));
+            let chat = capabilities::Required::from_input(Task::Chat, false, &request);
+            target.task = "chat".into();
+            target.capabilities = Some(vec![]);
+            assert!(chat.compatible(&target));
+        }
     }
 }
 

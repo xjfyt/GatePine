@@ -30,7 +30,7 @@ fn reply(content: &str, body: Body) -> Response {
 }
 
 #[test]
-fn request_is_explicit_text_only_and_stateless() {
+fn request_is_explicit_and_stateless() {
     let input = json!({"model":"writer","input":[{"role":"system","content":"guide"},
         {"role":"user","type":"message","content":[{"type":"input_text","text":"ok"}]}],
         "instructions":"short","max_output_tokens":24,"stream":true,"top_p":1,"temperature":0.5});
@@ -39,14 +39,13 @@ fn request_is_explicit_text_only_and_stateless() {
         ("/", "/responses"),
         ("/deploy/v1", "/deploy/v1/responses"),
     ] {
-        let (uri, body) = encode(
-            &AiTarget {
+        let (uri, body) = Input::parse(&input)
+            .unwrap()
+            .encode(&AiTarget {
                 base_path: base.into(),
                 ..target()
-            },
-            &input,
-        )
-        .unwrap();
+            })
+            .unwrap();
         let wire: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(uri, path);
         assert_eq!(wire["store"], false);
@@ -76,7 +75,7 @@ fn request_is_explicit_text_only_and_stateless() {
             .as_object_mut()
             .unwrap()
             .extend(change.as_object().unwrap().clone());
-        assert!(encode(&target(), &altered).is_err());
+        assert!(Input::parse(&altered).is_err());
     }
     for t in [
         AiTarget {
@@ -87,8 +86,104 @@ fn request_is_explicit_text_only_and_stateless() {
             task: String::new(),
             ..target()
         },
+        AiTarget {
+            alias: "different".into(),
+            ..target()
+        },
     ] {
-        assert!(encode(&t, &input).is_err());
+        assert!(Input::parse(&input).unwrap().encode(&t).is_err());
+    }
+}
+
+#[test]
+fn allowed_formats_survive_reencoding_without_provider_or_storage_overrides() {
+    for format in [
+        json!({"type":"text"}),
+        json!({"type":"json_object"}),
+        json!({"type":"json_schema","name":"A_-9","schema":{"type":"object"}}),
+        json!({"type":"json_schema","name":"x".repeat(64),"description":"🌲","strict":false,
+            "schema":{"type":"object","properties":{"unknown":{"type":"number"}}}}),
+        json!({"type":"json_schema","name":"answer","strict":true,
+            "schema":{"$ref":"#/$defs/a","$defs":{"a":{"type":"object"}}}}),
+    ] {
+        let input = json!({"model":"writer","input":"JSON","stream":true,"store":false,
+            "text":{"format":format}});
+        let request = Input::parse(&input).unwrap();
+        for model in ["private", "备用"] {
+            let (_, bytes) = request
+                .encode(&AiTarget {
+                    model: model.into(),
+                    ..target()
+                })
+                .unwrap();
+            let mut wire: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(wire["model"], model);
+            wire["model"] = "writer".into();
+            assert_eq!(wire, input);
+            let output = std::str::from_utf8(&bytes).unwrap();
+            assert_eq!(output.matches("\"store\":").count(), 1);
+            assert_eq!(output.matches("\"model\":").count(), 1);
+        }
+    }
+}
+
+#[test]
+fn structured_format_rejects_unknown_fields_wrong_types_and_empty_schema() {
+    for text in [
+        json!(null),
+        json!("text"),
+        json!({}),
+        json!({"format":null}),
+        json!({"format":{"type":"text"},"verbosity":"low"}),
+        json!({"format":{"type":"text","unknown":null}}),
+        json!({"format":{"type":"json_object","strict":false}}),
+        json!({"format":{"type":"json"}}),
+        json!({"format":{"type":"json_schema","json_schema":{"name":"nested"}}}),
+    ] {
+        assert!(Input::parse(&json!({"model":"writer","input":"ok","text":text})).is_err());
+    }
+    for change in [
+        json!({"name":""}),
+        json!({"name":"a".repeat(65)}),
+        json!({"name":"名"}),
+        json!({"name":"with.space"}),
+        json!({"name":false}),
+        json!({"schema":null}),
+        json!({"schema":{}}),
+        json!({"schema":[]}),
+        json!({"strict":"true"}),
+        json!({"strict":null}),
+        json!({"description":42}),
+        json!({"extra":false}),
+    ] {
+        let mut format = json!({"type":"json_schema","name":"n","schema":{"type":"object"}});
+        format
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        assert!(!output_format(&json!({"format":format})), "{change}");
+    }
+    for field in ["tools", "response_format", "stream_options", "tool_choice"] {
+        let mut request =
+            json!({"model":"writer","input":"ok","text":{"format":{"type":"json_object"}}});
+        request[field] = Value::Null;
+        assert!(Input::parse(&request).is_err(), "{field}");
+    }
+}
+
+#[test]
+fn format_limit_counts_only_compact_format_bytes_and_escaped_values() {
+    let mut format = json!({"type":"json_schema","name":"n","schema":{"type":"object"},
+        "description":"松🌲\n\t\"\\"});
+    let remaining = FORMAT_LIMIT - serde_json::to_vec(&format).unwrap().len();
+    let description = format["description"].as_str().unwrap().to_owned() + &"a".repeat(remaining);
+    for extra in ["", "x"] {
+        format["description"] = format!("{description}{extra}").into();
+        let req = json!({"model":"writer","input":"long".repeat(32),"text":{"format":format}});
+        let bytes = serde_json::to_vec_pretty(&req).unwrap();
+        let reparsed = serde_json::from_slice(&bytes).unwrap();
+        assert!(bytes.len() > FORMAT_LIMIT);
+        assert_eq!(Input::parse(&reparsed).is_ok(), extra.is_empty());
     }
 }
 
@@ -97,6 +192,9 @@ async fn json_redacts_and_accounts_for_both_terminal_states() {
     for status in ["completed", "incomplete"] {
         let mut doc = answer();
         doc["status"] = status.into();
+        doc["text"] = json!({"format":{"type":"json_schema","name":"private-format"}});
+        let text = "{ \"answer\": \"你好\" }";
+        doc["output"][0]["content"][0]["text"] = text.into();
         let response = reply(
             "application/json; charset=utf-8",
             Body::from(doc.to_string()),
@@ -109,7 +207,8 @@ async fn json_redacts_and_accounts_for_both_terminal_states() {
         let bytes = to_bytes(res.into_body(), 2048).await.unwrap();
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["model"], "writer");
-        assert_eq!(value["output"][0]["content"][0]["text"], "你好");
+        assert_eq!(value["output"][0]["content"][0]["text"], text);
+        assert!(value.get("text").is_none());
         assert_eq!(value["usage"]["total_tokens"], 12);
         assert_eq!(value["status"], status);
         assert!(!value.to_string().contains("private"));

@@ -178,18 +178,6 @@ impl Task {
         }
     }
 
-    fn encode(
-        self,
-        target: &AiTarget,
-        input: &Value,
-        stream: bool,
-    ) -> anyhow::Result<(String, Vec<u8>)> {
-        match self {
-            Self::Responses => responses::encode(target, input),
-            _ => adapters::encode(target, input, self == Self::Embeddings, stream),
-        }
-    }
-
     async fn decode(
         self,
         target: &AiTarget,
@@ -300,10 +288,25 @@ pub async fn forward(
         Err(status) => return reject(status, "model_unavailable"),
     };
     let mut trace = rt.ai.trace(request_id, &route.id, snap.revision);
+    // Responses has a single wire protocol. Check its allowlist once, before
+    // looking at provider capacity, credentials or per-deployment capabilities.
+    let response_input = if task == Task::Responses {
+        match responses::Input::parse(&input) {
+            Ok(request) => Some(request),
+            Err(_) => {
+                for t in &choices {
+                    trace.note(t, "unsupported", None, None);
+                }
+                return reject(StatusCode::BAD_REQUEST, "unsupported_request");
+            }
+        }
+    } else {
+        None
+    };
     // Ordinary legacy deployments pay no second pass over the request body.
     // Filter before the draw so an incompatible primary neither consumes
     // quota nor prevents a capable lower-priority deployment from serving.
-    if choices.iter().any(|t| t.capabilities.is_some()) {
+    if response_input.is_some() || choices.iter().any(|t| t.capabilities.is_some()) {
         let needed = capabilities::Required::from_input(task, stream, &input);
         choices.retain(|t| {
             if needed.compatible(t) {
@@ -338,7 +341,11 @@ pub async fn forward(
             trace.note(t, block.reason, None, block.cooldown_seconds);
             continue;
         }
-        let Ok((path, bytes)) = task.encode(t, &input, stream) else {
+        let encoded = match &response_input {
+            Some(request) => request.encode(t),
+            None => adapters::encode(t, &input, task == Task::Embeddings, stream),
+        };
+        let Ok((path, bytes)) = encoded else {
             // Shape checks depend on protocol, not on deployment credentials
             // or model names. Bound rejection work to one encode per protocol.
             trace.note(t, "unsupported", None, None);

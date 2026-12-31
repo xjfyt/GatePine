@@ -1,4 +1,4 @@
-//! Stateless text-only Responses surface. Its allowlist is intentionally
+//! Stateless Responses text and structured output. Its allowlist is intentionally
 //! narrower than Chat: a deployment credential must not give unrelated callers
 //! access to each other's conversations, stored responses, files or tools.
 mod events;
@@ -13,7 +13,9 @@ use axum::{
     response::Response,
 };
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use serde_json::{Value, json};
+use serde::{Serializer, ser::SerializeMap};
+use serde_json::{Map, Value, json};
+use std::io;
 use tokio::time::timeout;
 
 fn only(v: &Value, keys: &[&str]) -> bool {
@@ -43,42 +45,107 @@ fn message(v: &Value) -> bool {
             }))
 }
 
-pub(super) fn encode(target: &AiTarget, input: &Value) -> Result<(String, Vec<u8>)> {
-    ensure!(target.provider == "openai" && target.task == "responses");
-    let fields = input
-        .as_object()
-        .ok_or_else(|| anyhow::anyhow!("expected response input"))?;
-    for (key, value) in fields {
-        let valid = match key.as_str() {
-            "model" => value == &target.alias,
-            "input" => {
-                text(value)
-                    || value
-                        .as_array()
-                        .is_some_and(|items| !items.is_empty() && items.iter().all(message))
-            }
-            "instructions" => value.is_string(),
-            "temperature" => value.as_f64().is_some_and(|t| (0.0..=2.0).contains(&t)),
-            "top_p" => value.as_f64().is_some_and(|p| (0.0..=1.0).contains(&p)),
-            "max_output_tokens" => value
-                .as_u64()
-                .is_some_and(|n| (1..=u32::MAX as u64).contains(&n)),
-            "stream" => value.is_boolean(),
-            "store" | "background" => value == false,
-            _ => false,
-        };
-        ensure!(valid, "unsupported response parameter");
+const FORMAT_LIMIT: usize = 64 * 1024;
+
+// Count actual compact, escaped UTF-8 bytes without allocating a second copy
+// of an untrusted, possibly oversized schema.
+struct Budget(usize);
+
+impl io::Write for Budget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or(io::ErrorKind::WriteZero)?;
+        Ok(bytes.len())
     }
-    ensure!(fields.contains_key("model") && fields.contains_key("input"));
-    let mut body = input.clone();
-    body["model"] = target.model.as_str().into();
-    body["store"] = false.into();
-    let base = match target.base_path.as_str() {
-        "" => "/v1",
-        "/" => "",
-        p => p,
-    };
-    Ok((format!("{base}/responses"), serde_json::to_vec(&body)?))
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn output_format(text: &Value) -> bool {
+    if !only(text, &["format"]) {
+        return false;
+    }
+    let format = &text["format"];
+    match format["type"].as_str() {
+        Some("text" | "json_object") => only(format, &["type"]),
+        Some("json_schema") => {
+            only(format, &["type", "name", "description", "schema", "strict"])
+                && format["name"].as_str().is_some_and(valid_name)
+                && format["schema"].as_object().is_some_and(|s| !s.is_empty())
+                && format.get("description").is_none_or(Value::is_string)
+                && format.get("strict").is_none_or(Value::is_boolean)
+                && serde_json::to_writer(Budget(FORMAT_LIMIT), format).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// Validated once per request. Only borrowed until the last provider attempt.
+pub(super) struct Input<'a>(&'a Map<String, Value>);
+
+impl<'a> Input<'a> {
+    pub(super) fn parse(input: &'a Value) -> Result<Self> {
+        let fields = input
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("expected response input"))?;
+        for (key, value) in fields {
+            let valid = match key.as_str() {
+                "model" => text(value),
+                "input" => {
+                    text(value)
+                        || value
+                            .as_array()
+                            .is_some_and(|items| !items.is_empty() && items.iter().all(message))
+                }
+                "text" => output_format(value),
+                "instructions" => value.is_string(),
+                "temperature" => value.as_f64().is_some_and(|t| (0.0..=2.0).contains(&t)),
+                "top_p" => value.as_f64().is_some_and(|p| (0.0..=1.0).contains(&p)),
+                "max_output_tokens" => value
+                    .as_u64()
+                    .is_some_and(|n| (1..=u32::MAX as u64).contains(&n)),
+                "stream" => value.is_boolean(),
+                "store" | "background" => value == false,
+                _ => false,
+            };
+            ensure!(valid, "unsupported response parameter");
+        }
+        ensure!(fields.contains_key("model") && fields.contains_key("input"));
+        Ok(Self(fields))
+    }
+
+    pub(super) fn encode(&self, target: &AiTarget) -> Result<(String, Vec<u8>)> {
+        ensure!(target.provider == "openai" && target.task == "responses");
+        ensure!(self.0["model"] == target.alias);
+        let mut bytes = Vec::new();
+        let mut serializer = serde_json::Serializer::new(&mut bytes);
+        let mut body = serializer.serialize_map(None)?;
+        for (key, value) in self.0 {
+            if !matches!(key.as_str(), "model" | "store") {
+                body.serialize_entry(key, value)?;
+            }
+        }
+        body.serialize_entry("model", &target.model)?;
+        body.serialize_entry("store", &false)?;
+        body.end()?;
+        let base = match target.base_path.as_str() {
+            "" => "/v1",
+            "/" => "",
+            p => p,
+        };
+        Ok((format!("{base}/responses"), bytes))
+    }
 }
 
 // Preserve a stable local identity across snapshot and delta events. No

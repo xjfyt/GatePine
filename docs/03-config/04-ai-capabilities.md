@@ -2,15 +2,17 @@
 
 > **对应代码**
 > - `src/ai.rs` — 路由、任务、候选与重试顺序
-> - `src/ai/validation.rs` — 部署能力声明
+> - `src/ai/validation.rs`、`src/ai/capabilities.rs` — 部署能力声明与组合匹配
+> - `src/ai/responses.rs` — 无状态请求和输出格式校验
 > - `src/ai/stats.rs` — 冷却、配额、终态用量和调度记录
+> - `tests/test_responses_format.py` — 结构化请求、能力组合、用量与长流换版
 >
 > **维护提示** — 改动模型协议、请求字段、调度次序、配额窗口或错误码时同步校验与回环用例
-> **最后验证** — 2027-01-01，按代码核对，真实模型与地区差异需按部署验证
+> **最后验证** — 2027-01-01，按代码和 OpenAPI 静态核对，真实模型与地区差异需按部署验证
 
 ## 一、让一个别名下的部署按能力分工
 
-在[模型部署](./03-ai-gateway.md)的 `aiTargets[]` 中逐个声明 `capabilities`。省略或填 `null` 沿用原有调度，由协议适配器决定哪些参数可以转换。填 `[]` 则关闭下表六种可选能力，仍可接受基础非流式请求。两者含义不同。业务需要严格分流时，给同一别名下的**每个**部署显式声明能力。
+在[模型部署](./03-ai-gateway.md)的 `aiTargets[]` 中逐个声明 `capabilities`。省略或填 `null` 时使用各任务的默认能力。Chat 由协议适配器判断参数能否转换，Responses 默认仅处理普通文本和文本流。填 `[]` 则关闭下表六种可选能力，仍可接受基础非流式请求。业务需要严格分流时，给同一别名下的**每个**部署显式声明能力。
 
 假设已有一个对话别名 `assistant`。把两个部署都设为 `task=chat`，按下表修改草案，再预览并发布。
 
@@ -25,8 +27,8 @@
 |---|---|
 | `tools` | Chat 中的工具或函数定义、选择参数、调用记录，以及工具或函数结果消息 |
 | `vision` | Chat 消息的图像内容块，例如 `type=image_url` |
-| `jsonObject` | Chat 的 `response_format.type=json_object` |
-| `jsonSchema` | Chat 的 `response_format.type=json_schema` |
+| `jsonObject` | Chat 的 `response_format.type=json_object` 或 Responses 的 `text.format.type=json_object` |
+| `jsonSchema` | Chat 的 `response_format.type=json_schema` 或 Responses 的 `text.format.type=json_schema` |
 | `stream` | `stream=true` |
 | `streamUsage` | Chat 显式要求 `stream_options.include_usage=true`，部署必须同时声明 `stream` |
 
@@ -36,10 +38,21 @@
 |---|---|
 | `chat` 或省略任务，OpenAI 兼容、Gemini | 六项均可。省略任务的 OpenAI 兼容部署仍可接受非流式向量任务 |
 | `chat` 或省略任务，Anthropic | 除 `jsonObject` 外均可。需要指定结构时使用 `jsonSchema` |
-| `responses` | 仅 OpenAI 兼容协议，只可额外声明 `stream`，沿用[无状态文本子集](../10-developer-api/03-ai-api.md) |
+| `responses` | 仅 OpenAI 兼容协议，允许 `stream`、`jsonObject`、`jsonSchema`。用量来自终态，不能声明 `streamUsage` |
 | `embeddings` | 仅 OpenAI 兼容协议，可省略或填 `[]` |
 
-先校验调用方模型授权、路由、服务来源与任务。候选必须同时具备所有所需能力，然后才按优先级和权重抽取。未匹配能力的部署不读取供应商凭据、不计入限额或实际尝试次数。已选部署仍须能完成协议转换。例如 Anthropic 和 Gemini 的图片格式及 JSON Schema 细节受适配器限制。转换失败且无其他兼容部署时可能返回 `400 unsupported_request`。
+对于 [Responses](../10-developer-api/03-ai-api.md)，下表按**单个部署**判断。启用 `jsonSchema` 不会自动启用 `jsonObject`。
+
+| `capabilities` | 普通文本 | 普通文本流 | JSON 对象 | JSON Schema | 流式 JSON Schema |
+|---|---|---|---|---|---|
+| 省略、`null` 或 `["stream"]` | 是 | 是 | 否 | 否 | 否 |
+| `[]` | 是 | 否 | 否 | 否 | 否 |
+| `["jsonObject","jsonSchema"]` | 是 | 否 | 是 | 是 | 否 |
+| `["stream","jsonSchema"]` | 是 | 是 | 否 | 是 | 是 |
+
+流式 JSON 对象同理，需在同一部署启用 `jsonObject` 和 `stream`。例如只有上表后两行的部署时，JSON 对象非流式请求可用，流式请求返回 `400 capability_unavailable`。网关不会把流式要求删掉后再尝试。发布前可在[别名调度](../11-hosts/07-ai-dashboard.md)选择任务和能力组合，核对符合要求的部署。
+
+先校验调用方模型授权、路由、服务来源与任务。Responses 的格式参数先做本地校验，再按能力筛选。候选必须同时具备所有所需能力，然后才按优先级和权重抽取。未匹配能力的部署不读取供应商凭据、不计入限额或实际尝试次数。已选部署仍须能完成协议转换。例如 Anthropic 和 Gemini 的图片格式及 JSON Schema 细节受适配器限制。转换失败且无其他兼容部署时可能返回 `400 unsupported_request`。
 
 上游模型和 API 版本也会影响参数支持。核对 [OpenAI Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)、[Claude 结构化输出](https://platform.claude.com/docs/en/build-with-claude/structured-outputs)或 [Gemini 结构化输出](https://ai.google.dev/gemini-api/docs/structured-output)后，仍需在自己的端点验证。建议记录供应商、区域、模型版本、日期和测试结果。回环替身只能验证本地筛选和转换。
 
@@ -68,7 +81,7 @@
 
 | 原因 | 排查方向 |
 |---|---|
-| `capability`、`unsupported` | 部署能力不匹配，或协议参数无法转换 |
+| `capability`、`unsupported` | 前者表示部署缺少必需能力。后者表示接口参数不受支持，例如 Responses 的 `text.format` 有未知字段，或参数无法转换为该上游协议 |
 | `credentials`、`changed` | 供应商凭据或绑定地址不可用，或部署已换版 |
 | `rpm`、`tpm`、`concurrency`、`cooldown` | 查看部署额度、活动请求和冷却剩余时间 |
 | `service_busy`、`no_healthy` | 核对上游服务并发限制、节点健康和维护状态 |
@@ -83,4 +96,7 @@ Rust 单元用例覆盖能力组合、并发额度、跨窗、丢弃与有界历
 ```bash
 cargo test --locked ai::
 GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" python3 -m unittest discover -s tests -p 'test_ai*.py'
+GATEPINE_TEST_BINARY="$PWD/target/debug/gatepine" python3 -B tests/test_responses_format.py -v
 ```
+
+最后一条命令单独检查 Responses 的输出格式和流式响应。重点核对未声明能力的旧部署不会收到结构化请求、向下一候选切换后保留格式、发布新配置不打断旧流，以及取消后归还名额。用例不连接商业供应商。

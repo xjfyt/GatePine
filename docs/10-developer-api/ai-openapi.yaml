@@ -83,10 +83,12 @@ paths:
   /v1/responses:
     post:
       operationId: createResponse
-      summary: 提交无状态文本请求，支持 JSON 和具名 SSE 事件
+      summary: 提交无状态文本请求，可指定回答格式，支持 JSON 和具名 SSE 事件
       description: |
         仅匹配显式设置 task=responses 的 openai 部署。每次请求携带所需文本，网关固定向上游发送 store=false。
-        若部署显式限制能力，流式请求还须匹配 stream。终止事件的完整 response 同样受上游单事件大小上限约束。
+        省略部署能力时只支持普通文本和文本流。text.format.type 为 json_object 或 json_schema 时，部署须显式声明 jsonObject 或 jsonSchema。
+        流式结构化请求还须由同一部署声明 stream。格式参数无效返回 400 unsupported_request，能力不匹配返回 400 capability_unavailable。
+        回答仍位于 output_text 字符串内。应在终态排除拒答、截断和中断后再解析、校验完整 JSON。完整终态同样受上游单事件大小上限约束。
         不支持对话引用、工具、文件、图片或后台任务。返回的本次响应 ID 不可用于后续检索或续写。
       requestBody:
         required: true
@@ -216,6 +218,42 @@ components:
       maxLength: 128
       not: {pattern: '\.\.|(?:^|/)\.(?:/|$)'}
       description: 当前 AI 路由公开的模型别名
+    ResponseTextFormat:
+      type: object
+      description: |
+        省略整个 text 字段时沿用普通文本。format 经网关紧凑序列化后，整个对象的 UTF-8 表示最多 65536 字节。
+        网关只检查外层格式，不展开引用，不补写 strict，不执行完整的 JSON Schema 验证。回答须由应用自行解析和复核。
+      x-max-serialized-utf8-bytes: 65536
+      examples:
+        - {type: text}
+        - {type: json_object}
+        - type: json_schema
+          name: route_summary
+          strict: true
+          schema:
+            type: object
+            properties: {summary: {type: string}}
+            required: [summary]
+            additionalProperties: false
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type]
+          properties:
+            type: {type: string, enum: [text, json_object], description: 使用 json_object 时请在输入或指令中明确要求 JSON}
+        - type: object
+          additionalProperties: false
+          required: [type, name, schema]
+          properties:
+            type: {type: string, const: json_schema}
+            name:
+              type: string
+              minLength: 1
+              maxLength: 64
+              not: {pattern: '[^A-Za-z0-9_-]'}
+            description: {type: string}
+            strict: {type: boolean}
+            schema: {type: object, minProperties: 1, description: 原样传递的非空 Schema 对象，需核对实际模型的支持范围}
     ResponseRequest:
       type: object
       additionalProperties: false
@@ -247,6 +285,12 @@ components:
                             type: {const: input_text}
                             text: {type: string, minLength: 1}
         instructions: {type: string}
+        text:
+          type: object
+          additionalProperties: false
+          required: [format]
+          properties:
+            format: {$ref: '#/components/schemas/ResponseTextFormat'}
         temperature: {type: number, minimum: 0, maximum: 2}
         top_p: {type: number, minimum: 0, maximum: 1}
         max_output_tokens: {type: integer, minimum: 1, maximum: 4294967295}
