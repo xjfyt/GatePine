@@ -9,14 +9,15 @@
 > - `src/acl.rs`、`src/policy/validate.rs`、`src/policy/compiled.rs`、`src/policy/cors.rs`、`src/web.rs` — 服务访问限制、请求头与响应头、CORS 和灰度选路
 > - `src/acl/trusted.rs`、`src/policy/consumer.rs` — 来源解析、调用方身份与共享额度
 > - `src/pool/limits.rs`、`src/proxy/guarded.rs` — 服务回源并发和响应正文空闲限制
-> - `src/runtime.rs`、`src/history.rs` — 预览、发布、版本与审计
+> - `src/proxy/client.rs`、`src/proxy/http1.rs` — 回源池注册表和空闲连接余量
+> - `src/runtime.rs`、`src/history.rs`、`src/history/operations.rs` — 预览、发布、版本、操作记录与审计
 > - `src/tls.rs`、`src/metrics.rs`、`src/metrics/dashboard.rs`、`src/metrics/targets.rs` — 证书和统计
 > - `src/llm.rs`、`src/llm/usage.rs` — 推理服务的响应与用量统计
 > - `src/ai.rs`、`src/ai/validation.rs`、`src/ai/stats.rs` — AI 部署校验、选择与计数
 > - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
 >
 > **维护提示** — 调整路径、权限、字段、默认值或错误处理时，连同同目录的 OpenAPI 定义和控制台调用方一起核对
-> **最后验证** — 2026-12-31（macOS 下核对两份 OpenAPI 及示例，用隔离调试实例核对可信代理预览、调用方鉴权、灰度、关联标识与服务统计。未接入生产身份提供方或商业模型供应商）
+> **最后验证** — 2026-12-31（macOS 下核对两份 OpenAPI 及示例。隔离调试实例覆盖草案归属、发布与回滚结果、访问密钥轮换、回源池统计、可信代理预览、调用方鉴权、灰度和请求关联。未接入生产身份提供方或商业模型供应商）
 
 ## 一、确认管理入口
 
@@ -41,11 +42,13 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9080/healthz
 
 已设置本地密码的账号用 `POST /login` 提交账号和密码。初始化和登录都返回 `token`、`username`、`role`。每次鉴权仅发送一个 `Authorization` 请求头，使用 `Bearer` 方案。会话有效期 12 小时，每个账号最多保留 16 个会话。访问密钥使用同一 Bearer 方案，并按单独授予的权限访问管理 API。业务侧的 `X-API-Key` 由路由策略独立校验。
 
+登录后调用 `GET /me` 获取当前的 `username` 和 `role`。登录会话还可获得 `draftOwnerId`，即 32 位小写十六进制的草案归属标识。凭访问密钥调用时没有该字段。标识只能用于比对草案归属，不能用于登录或授权。同名账号重建、修改角色或密码、停用状态或 OIDC 绑定变化时，标识会更新。恢复未发布的草案前应核对实例、账号、标识和当前编辑权限。标识缺失或变化时不得按用户名自动恢复。
+
 | 登录会话身份 | 允许的操作 |
 |---|---|
 | 无管理凭据 | `GET /healthz`、`GET /status`、`POST /bootstrap`、`POST /login` 和三个 `/oidc/` 接口。初始化和单点登录另有来源或凭据要求 |
 | 所有登录角色，包括 `viewer` | `GET /me`、`POST /logout`、读取配置和历史、预览、试算、查看证书、审计及统计 |
-| `operator` 和 `admin` | 额外允许 `POST /publish`、`POST /rollback` |
+| `operator` 和 `admin` | 额外允许 `POST /publish`、`POST /rollback`、`GET /operations/{operationId}` |
 | `admin` 登录会话 | 额外允许 `POST /certificates/import` |
 | 仅 `admin` 登录会话 | `GET /users`、`PUT /users/{username}`、`DELETE /users/{username}`、`GET /tokens`、`POST /tokens`、`POST /tokens/{id}/rotate`、`DELETE /tokens/{id}` |
 
@@ -85,7 +88,7 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 | `metrics:read` | `viewer` | `GET /metrics`、`GET /metrics/prometheus` |
 | `config:read` | `viewer` | `GET /config`、`GET /revisions`、`GET /revisions/{revision}`、`POST /preview`、`POST /simulate`、`GET /certificates` |
 | `audit:read` | `viewer` | `GET /audit` |
-| `config:write` | `operator` | `POST /publish`、`POST /rollback`。可单独授予，成功响应包含生效的完整配置 |
+| `config:write` | `operator` | `POST /publish`、`POST /rollback`、`GET /operations/{operationId}`。可单独授予。发布和回滚成功时返回完整配置，操作查询仅返回状态与版本信息 |
 | `certificates:write` | `admin` | `POST /certificates/import`。启用证书仍须发布配置 |
 
 `operator` 可选 `viewer` 的全部权限，`admin` 可选全部五项。提供 `scopes` 时至少选一项，不得重复或超出角色上限。`kind`、`ttlDays`、`scopes` 均不接受显式 `null`。有效密钥无需额外授权即可调用 `GET /me` 和 `POST /logout`，前者返回的用户名是 `token:<id>`，后者会撤销当前密钥。
@@ -105,8 +108,8 @@ OIDC 默认只允许已绑定且已启用的账号登录。显式设置 `GATEPIN
 
 1. 将读取到的 `revision` 写入 `baseRevision`，连同候选 `config` 交给 `POST /preview`。响应包含 `changes`、`warnings`、`trustedProxyChanges` 和按模型补全默认字段的 `config`。预览会检查文件、证书和引用，临时预绑定新增或变化的监听端口。预览结束后释放临时端口，Docker 宿主机映射及外部可达性仍需单独验证。
 2. 调用 `POST /simulate` 时提交候选 `config` 与 `listenerId`。HTTP(S) 需要 `host`，默认方法为 `GET`，默认路径为 `/`，可附加 `headers` 和 `query`。TLS 透传用 `host` 表示 SNI。试算仅判断路由，无法证明策略放行或上游连通。未命中也返回 `200`，此时 `action` 为 `noMatch`，`routeId` 为空。
-3. 核对差异后向 `POST /publish` 提交相同基线、完整候选配置及 `reason`。原因须含非空白字符，最多 300 个字符。服务端再次校验并创建新版本，成功返回 `revision`、`config` 和 `ready`。
-4. 收到 `409` 时重新读取当前配置，合并并重新预览。连接中断时发布任务可能仍在执行，先核对 `GET /config` 和 `GET /revisions`，确认结果后再决定是否重试。
+3. 核对差异后向 `POST /publish` 提交相同基线、完整候选配置及 `reason`。原因去除首尾空白后须为 1 至 300 个 Unicode 码点。建议在正式提交时额外传入一次性的 `operationId`，便于中断后核对。成功返回 `revision`、`config` 和 `ready`。
+4. 收到 `409` 时先区分操作标识重复和基线过期。前者按第四节查询原操作，后者重新读取配置、合并并预览。连接中断时发布任务可能仍在执行，保留草案和操作标识，避免直接重发。
 
 [接口定义](./openapi.yaml)中的预览和发布示例假定隔离实例处于版本 0。试算示例将 `app.example.org` 的 `/api/items` 匹配到路由 `api`，目标服务为 `app`，去掉前缀后的路径为 `/items`。可以先单独试算，无需启动示例上游或发布任何配置。
 
@@ -199,13 +202,33 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 
 ## 四、查询历史和恢复配置
 
+### 1、恢复指定版本
+
 `GET /revisions` 按版本降序返回最近 100 个发布记录。`GET /revisions/{revision}` 只返回版本号和配置。版本 0 始终表示初始空配置，历史列表中没有该项。请求已超出保留范围的版本返回 `422`。
 
-恢复前可取回目标配置，以当前版本为基线预览。假设目前版本为 8，下面的 `POST /rollback` 请求会把版本 7 的配置重新发布为版本 9。服务端会给原因加上恢复版本前缀，合计长度不得超过 300 个字符。历史版本只保存文件引用，恢复时所需目录和证书仍须可用。
+恢复前可取回目标配置，以当前版本为基线预览。假设目前版本为 8，下面的 `POST /rollback` 请求会把版本 7 的配置重新发布为版本 9。`reason` 与发布时规则相同，去除首尾空白后须为 1 至 300 个 Unicode 码点。服务端添加的恢复版本前缀不占用字数。历史版本只保存文件引用，恢复时所需目录和证书仍须可用。
 
 ```json
-{"baseRevision":8,"revision":7,"reason":"恢复上一版入口"}
+{"baseRevision":8,"revision":7,"reason":"恢复上一版入口","operationId":"c413bc2a77260d141288cc6f509a3b51"}
 ```
+
+### 2、核对断线前的提交结果
+
+`POST /publish` 和 `POST /rollback` 均可在 JSON 中附加 `operationId`。每次新操作生成 16 个随机字节，编码为 32 位小写十六进制字符串，例如在 Python 中调用 `secrets.token_hex(16)`。不要复用示例值或填入凭据。显式传 `null`、格式不符或在 `POST /preview` 附加该字段均返回 `422`。同一操作者在记录保留期内重复使用同一标识会收到 `409`，即使后来更换了基线或从发布改为回滚。
+
+若上述请求丢失响应，用原账号的可写会话或发起请求的同一把可写访问密钥调用 `GET /operations/c413bc2a77260d141288cc6f509a3b51`。例如 `{"status":"superseded","revision":9,"currentRevision":10}` 表示恢复已提交，但生效版本已前进到 10。查询成功返回 `200`，包含 `status` 和 `currentRevision`，不返回配置和原因。只有已提交的两种状态带操作产生的 `revision`。
+
+| `status` | 判断与下一步 |
+|---|---|
+| `pending` | 正在处理。稍后用同一标识再次查询 |
+| `applied` | 已提交，仍是当前版本。读取配置和就绪状态，核实实际业务入口 |
+| `superseded` | 已提交，其后还有其他发布。保留草案，比较当前配置与该操作的版本 |
+| `failed` | 已确认操作失败。查明原因，重新预览，新的提交使用新标识 |
+| `unknown` | 暂时无法确认。保留草案，核对就绪状态、配置、历史和审计，不能据此认定失败或自动重发 |
+
+实例按登记顺序保留最近 5000 条已结束的操作记录。版本与成功记录在同一事务中保存。重启时，已登记但未提交的操作记为 `failed`。请求未到达、登记前已被拒绝、记录已清理、使用其他操作者查询，或目标版本为当前版本但运行快照尚未就绪时，结果均可能为 `unknown`。
+
+未携带操作标识的提交仍可通过 `GET /config` 和 `GET /revisions` 核对。操作标识与响应头 `X-Request-Id` 各自独立，后者只关联单次 HTTP 请求。
 
 ## 五、证书、统计与审计
 
@@ -271,7 +294,21 @@ HTTP 记录可读取 `logs[].reason`。四层事件可以省略该字段。排�
 - 每行带有上述两个阈值、当前占用 `inFlight`、累计并发拒绝数 `rejected` 和累计正文超时数 `idleTimeouts`。同 ID 调额或变更地址保留状态。两项均关闭时不追溯这段时间内新接入的流。移除服务后再添加会重新计数。
 - `consumers[]` 以 `policy` 和 `consumer` 标识调用方，包含当前 `rpm`、本窗口准入数 `windowRequests`、累计准入数 `requests` 和累计因该调用方超额而拒绝的次数 `rejected`。这组计数不含凭据明文，也不统计鉴权未通过的请求。部署的限额和尝试次数另见 `ai.targets`。
 
-### 3、读取推理服务统计
+### 3、判断回源池是否频繁淘汰
+
+`GET /metrics` 的 `upstreamPools` 汇总 HTTP 类回源连接池。池键包含 I/O 运行时、目的地址和协议等信息。同一目的地可对应多个池，多个服务也可能复用同一池。以下八个字段均为非负整数。
+
+| 字段 | 统计口径 |
+|---|---|
+| `capacity`、`registered` | 注册表默认容量为 256 个池键，`GATEPINE_POOL_KEYS` 可设置 1 至 1024。后者为当前登记的键数。每个池可容纳多条连接 |
+| `reactors` | 当前登记的键涉及的独立 I/O 运行时数。仅统计当前有池的运行时 |
+| `created`、`evicted` | 进程启动以来创建的池数，以及因注册表容量限制而淘汰的池数。重建同一个键时重新计入创建数 |
+| `idleLimit` | 每池基础空闲上限，默认 32。显式设置 `GATEPINE_POOL_IDLE` 时，按指定的 1 至 256 执行固定上限 |
+| `reserveCapacity`、`reserveInUse` | 明文 HTTP/1.1 各池共享的空闲连接余量上限和当前借用数。默认全实例共享 256 个名额，显式设置 `GATEPINE_POOL_IDLE` 后两项均为 0 |
+
+在相同负载下对比两次采样。若 `registered` 接近容量且 `created` 和 `evicted` 持续增加，结合目的地址、运行时分布、上游新建连接数和 P99 排查。单看池数不能判断活动套接字或文件描述符数量。
+
+### 4、读取推理服务统计
 
 普通代理仅在上游服务设置 `llm=true` 时采集推理统计，支持 `http`、`https`、`h2c`，默认关闭。AI 路由自动观察实际选中服务返回的推理响应。模型列表由网关本地生成，不计入推理统计。首条记录前 `GET /metrics` 省略 `llm`。有记录时 `llm` 返回进程累计值，`llm.services` 按服务 `id` 拆分，最多保留 256 个服务 ID，其余汇入 `<other>`。
 
@@ -287,7 +324,7 @@ HTTP 记录可读取 `logs[].reason`。四层事件可以省略该字段。排�
 
 AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出用量，大向量响应也能纳入样本。AI 路由的流式适配器在成功结束时提交最后一对完整数字，不需要再次解析或占用被动观察名额。中断、错误或缺少用量时不补算。
 
-### 4、核对 AI 部署统计
+### 5、核对 AI 部署统计
 
 已配置部署时，具备 `metrics:read` 的访问密钥或登录会话可从 `GET /metrics` 读取 `ai.targets`。按 `id` 与当前快照中的 `aiTargets` 关联，查询别名、路由和服务。未配置部署时省略 `ai`。读取部署配置另需 `config:read`。
 
@@ -313,7 +350,7 @@ AI 路由的非流式适配器已解析 JSON 时可直接提交输入和输出�
 | `400`、`413`、`415` | 检查路径参数、JSON 语法、体积和内容类型，框架可能返回纯文本 |
 | `401`、`403` | 分别检查凭据是否有效、角色或初始化条件是否满足。账号和访问密钥管理要求管理员登录会话。用密钥调用其他接口时检查授权范围。SSO 兑换失败时还需检查一次性凭据、来源及本地账号授权 |
 | `404` | 核对接口路径、待删除账号、访问密钥 ID 和 OIDC 是否已启用 |
-| `409` | 核对版本、初始化状态、账号是否重复、本地管理员保护、OIDC 绑定冲突、解绑条件或访问密钥数量 |
+| `409` | 核对版本、操作标识是否重复、初始化状态、账号是否重复、本地管理员保护、OIDC 绑定冲突、解绑条件或访问密钥数量 |
 | `422` | 检查字段、未知属性、资源引用、端口占用、文件或历史版本。本地登录、账号及访问密钥管理接口的 JSON 提取失败统一返回此状态，其他接口的字段解码失败可能返回文本 |
 | `429` | 降低登录或密码操作频率，再退避重试 |
 | `500`、`503` | 检查身份服务、数据库与后台任务。`/healthz` 的 `503` 使用空响应体，恢复失败时仍可通过管理端修正配置 |

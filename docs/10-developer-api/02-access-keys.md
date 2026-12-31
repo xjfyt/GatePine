@@ -27,14 +27,14 @@
 | 观察负载、请求延迟 | 观察者 | `metrics:read` | 包括近期访问日志和 Prometheus 数据 |
 | 检查路由、导出配置、预览变更 | 观察者 | `config:read` | 可以读取整个实例的后端地址和历史配置 |
 | 核对审计记录 | 观察者 | `audit:read` | 包括管理员操作记录 |
-| 发布和回滚 | 运维人员 | `config:read`、`config:write` | 可更改全实例路由。写权限本身允许接收发布后的配置 |
+| 发布、回滚及查询结果 | 运维人员 | `config:read`、`config:write` | 可更改全实例路由。写权限允许接收发布后的配置及核对这把密钥发起的操作 |
 | 运行证书轮换脚本 | 管理员 | `config:read`、`config:write`、`certificates:write` | 导入权限单独授予，不会自动发布 |
 
 直接调用 API 签发时，显式传入 `scopes` 和 `ttlDays`。兼容旧客户端的接口默认值为角色全部可选权限和 90 天。完整字段见[管理 API](./01-management-api.md)。
 
 ## 三、验证与轮换
 
-调用方可通过环境注入 `GATEPINE_ACCESS_KEY`。以下示例只访问本机，打印身份标识和角色，远程管理时应使用受信任的 HTTPS 地址。预期用户名为 `token:<密钥 ID>`。认证成功不表示具体操作被授权。
+调用方可通过环境注入 `GATEPINE_ACCESS_KEY`。以下示例只访问本机，打印身份标识和角色，远程管理时应使用受信任的 HTTPS 地址。预期用户名为 `token:<密钥 ID>`，响应中没有登录会话的 `draftOwnerId`。认证成功不表示具体操作被授权。
 
 ```python
 import json
@@ -47,6 +47,8 @@ with urlopen(req, timeout=5) as response:
     identity = json.load(response)
     print(identity["username"], identity["role"])
 ```
+
+发布或回滚时，建议保存本次请求的 `operationId`。若连接中断，用具备 `config:write` 的原密钥调用 `GET /admin/v1/operations/{operationId}`。轮换后密钥 ID 不变，可使用新值核对旧操作。另行签发的密钥即使由同一账号创建，也查不到原密钥的操作。结果为 `unknown` 时请先核对历史，避免自动重发。各状态的处理见[管理 API](./01-management-api.md)第四节。
 
 - 例行更新需要不中断服务时，先创建一把独立密钥并更新客户端。核对新密钥的认证计数后，撤销旧密钥。
 - 点击“轮换”并确认后旧值立即失效。新值沿用原 ID、所有者、权限和到期时间，计数清零。需要延长有效期或改变权限时，新建密钥并撤销旧密钥。

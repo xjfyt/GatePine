@@ -53,6 +53,8 @@ Compose 可以透传单点登录所需的 `GATEPINE_OIDC_*` 环境变量。初�
 
 ## 三、持久化与静态站点
 
+Compose 透传可选的 `GATEPINE_POOL_KEYS` 与 `GATEPINE_POOL_IDLE`，分别控制回源池键总量与每池空闲连接数。默认留空时由程序使用内置值，具体选择见[容量对照](../05-maintenance/04-performance.md)。
+
 镜像以 UID 和 GID 10001 运行，Compose 启用只读根文件系统，应用数据写入名为 `gatepine-data` 的项目数据卷。首次创建空卷时会继承镜像预置的目录，参见 [Docker 卷说明](https://docs.docker.com/engine/storage/volumes/)。改用已有宿主目录时，先为运行用户授予数据目录写权限，保护证书私钥并保持最小读取范围。
 
 | 路径 | 用途 |

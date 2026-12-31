@@ -13,7 +13,7 @@
 
 ## 一、运行短测
 
-从仓库根目录执行命令。需要 macOS 或 Linux、Python 3.9 及以上版本和本机构建的可执行文件。脚本只使用 Python 标准库，独立创建临时目录、临时凭据、两个回环上游和一个网关子进程。所有连接都指向 `127.0.0.1` 的临时端口。测试不会连接已有管理台或加载正式配置。
+从仓库根目录执行命令。需要 macOS 或 Linux、Python 3.9 及以上版本和本机构建的可执行文件。脚本只使用 Python 标准库，独立创建临时目录、临时凭据、默认两个回环上游和一个网关子进程。所有连接都指向 `127.0.0.1` 的临时端口。测试不会连接已有管理台或加载正式配置。
 
 ```bash
 mkdir -p work
@@ -27,7 +27,7 @@ python3 -B scripts/bench.py --binary target/release/gatepine \
 
 网关使用一个 HTTP 监听、100 个模拟域名和 100 个服务。每个域名有 10 条分段前缀路由。初次发布后，脚本先请求全部 1,000 条路由，再采样空闲基线。计时阶段用 HTTP/1.1 长连接连续发送 GET，每个工作线程同一时间只保留一条在途请求。
 
-周期发布会对调两台上游，要求版本号递增。客户端检查状态码、实际返回的上游端口、去前缀后的路径和查询参数。跨越版本切换的请求允许由任一版本完成。发布返回后另发两条探测请求，确认两组服务均已切换。整个过程保留普通流量。
+默认模式下周期发布会对调两台上游，要求版本号递增。客户端检查状态码、实际返回的上游端口、去前缀后的路径和查询参数。跨越版本切换的请求允许由任一版本完成。发布返回后另发两条探测请求，确认两组服务均已切换。整个过程保留普通流量。
 
 | 字段 | 口径 |
 |---|---|
@@ -40,7 +40,28 @@ python3 -B scripts/bench.py --binary target/release/gatepine \
 | `gatewayRequests` | 网关累计请求，含预热及版本核验探测。计时请求数仅统计在各轮 `requests` 中 |
 | `rssDeltaMiB` | 最后一轮空闲 RSS 与初始基线之差，便于定位持续增长趋势 |
 
-Linux 读取目标进程的 `VmRSS`，macOS 读取 `ps` 的 RSS。客户端和两台上游运行在 Python 进程中，未计入网关 RSS，但会争用同机 CPU。此工具适合同机同构建参数的纵向回归。比较 Nginx 或判断极限吞吐时还需独立压测机、相同上游及 TLS、日志、CPU 与内存设置。
+Linux 读取目标进程的 `VmRSS`，macOS 读取 `ps` 的 RSS。客户端和回环上游运行在 Python 进程中，未计入网关 RSS，但会争用同机 CPU。此工具适合同机同构建参数的纵向回归。比较 Nginx 或判断极限吞吐时还需独立压测机、相同上游及 TLS、日志、CPU 与内存设置。
+
+### 1、独立目的地与连接池
+
+100 个服务可以复用同一对回源地址。显式设置 `--origins` 为 2 至 100 时，脚本使用异步回环上游和不同端口，客户端轮转访问，发版后逐个探测目的地。与默认测试相比，客户端和上游的运行方式有变化，比较时两边都显式指定目标数量。以下命令在 Linux 上依次运行三种组合。
+
+```bash
+mkdir -p work
+for pair in "2 8" "64 2" "64 8"; do
+  set -- $pair
+  TOKIO_WORKER_THREADS="$2" python3 -B scripts/bench.py \
+    --origins "$1" --concurrency 8 --rate 600 --duration 6 --cycles 2 \
+    --baseline-idle 0.5 --publish-every 0 --drain 1 --idle 1 \
+    --sample-every 0.5 --sample-fds > "work/pools-$1-$2.json" || exit 1
+done
+```
+
+- `origins` 与 `configuredWorkers` 分别记录目的地数和显式工作线程配置。看每轮 `originsHit` 和 `minOriginsPerClient` 确认实际覆盖。客户端数与线程数的对应关系要结合实测判断。
+- `baselineUpstreamPools`、每轮的 `upstreamPools` 与 `idleUpstreamPools` 来自[管理指标](../10-developer-api/01-management-api.md)，分别对应基线、负载结束和空闲结束。旧二进制未提供该字段时为 `null`。注册数是采样时同时留存的键数，`reactors` 只统计这些键对应的运行时。累计创建减累计淘汰应等于注册数。
+- 对照每轮新增回源连接数 `originConnectionsAdded`、淘汰增量、P99 与文件描述符。开启周期发布时新增连接包含版本检查流量。可用 `--pool-idle 1` 至 `--pool-idle 256` 观察显式池上限，此时明文 HTTP 的共享余量关闭。容量对照先使用默认值。
+
+如果 64 个目标、8 个工作线程在空闲超时前持续重建连接，先核对 `registered` 是否到顶、`evicted` 是否持续上升。保持相同条件，额外传入 `--pool-keys 512 --pool-idle 1` 再跑一组。前者允许最多 512 个池键，后者把每池空闲额度固定为 1。此组合适合验证大量低并发目标，单个热点可能因空闲额度不足频繁重连。比较每轮新增连接、吞吐、P99、RSS 和描述符峰值后，再决定是否采用。实际部署通过 `GATEPINE_POOL_KEYS` 和 `GATEPINE_POOL_IDLE` 设置。容量按键计算，不能直接换算成打开的套接字数。
 
 ## 三、预演与长期内存观测
 

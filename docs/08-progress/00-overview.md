@@ -24,6 +24,9 @@
 | 服务保护 | `tests/test_upstream_limits.py`、`scripts/limiter-protocols.py` | 背压与无进度的差异、流取消释放、WebSocket 升级占用、gRPC 过载拒绝 |
 | 管理台联调 | `scripts/governance-console-smoke.mjs` | 双凭据和预览发布、区分两类 503、按 ID 查找、移动布局 |
 | 灰度与访问记录 | `tests/test_route_rollout.py`、`scripts/rollout-console-smoke.mjs` | 精确路由与前缀共存、灰度和切回、实际服务与配置版本、双向头删除 |
+| 草案恢复 | `scripts/draft-console-smoke.mjs` | 轮询过期、原用户登录、版本变化导出、换人和降权隔离 |
+| 发布与回滚 | `tests/test_operations.py`、`scripts/operation-console-smoke.mjs` | 丢响应后确认版本、重启再查、并发去重、冲突与字数校验 |
+| 重试与静态目录 | `tests/test_retry_selection.py`、`tests/test_directory_index.py` | 高权重故障、同服务重试、禁止重放、目录斜杠与相对路径 |
 | AI 网关 | `tests/test_ai_gateway.py`、`tests/test_ai_governance.py`、`scripts/ai-console-smoke.mjs` | 本地供应商协议、流式传输、部署切换、凭据和用量、真实浏览器发布 |
 
 ## 二、复现验证
@@ -53,6 +56,8 @@ node scripts/console-smoke.mjs target/debug/gatepine
 node scripts/ai-console-smoke.mjs target/debug/gatepine
 node scripts/rollout-console-smoke.mjs target/debug/gatepine
 node scripts/governance-console-smoke.mjs target/debug/gatepine
+node scripts/draft-console-smoke.mjs target/debug/gatepine
+node scripts/operation-console-smoke.mjs target/debug/gatepine
 node scripts/oidc-smoke.mjs target/debug/gatepine
 ```
 
