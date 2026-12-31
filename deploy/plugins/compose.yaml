@@ -1,0 +1,90 @@
+# Standalone loopback lab. Do not merge with the normal deployment.
+x-process: &process
+  pull_policy: never
+  image: ${GP_PLUGIN_IMAGE:-gatepine-plugins:local}
+  user: "10001:10001"
+  network_mode: none
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  read_only: true
+  mem_limit: 64m
+  pids_limit: 64
+  stop_grace_period: 8s
+  logging:
+    options:
+      max-size: "1m"
+      max-file: "2"
+
+x-ready: &ready
+  interval: 2s
+  timeout: 1s
+  retries: 10
+
+services:
+  auth:
+    <<: *process
+    entrypoint: ["/usr/local/bin/gatepine-auth"]
+    command: ["/run/gatepine/sockets/auth-v1.sock"]
+    environment:
+      - GATEPINE_DEMO_BEARER
+    healthcheck:
+      <<: *ready
+      test: ["CMD", "test", "-S", "/run/gatepine/sockets/auth-v1.sock"]
+    volumes:
+      - sockets:/run/gatepine
+
+  meter-v1:
+    <<: *process
+    entrypoint: ["/usr/local/bin/gatepine-meter"]
+    command: ["/run/gatepine/sockets/meter-v1.sock", "/state/meter/usage.sqlite"]
+    healthcheck:
+      <<: *ready
+      test: ["CMD", "test", "-S", "/run/gatepine/sockets/meter-v1.sock"]
+    volumes:
+      - sockets:/run/gatepine
+      - ledger_v1:/state
+
+  meter-v2:
+    <<: *process
+    profiles: ["upgrade"]
+    image: ${GP_PLUGIN_NEXT_IMAGE:-gatepine-plugins:local}
+    entrypoint: ["/usr/local/bin/gatepine-meter"]
+    command: ["/run/gatepine/sockets/meter-v2.sock", "/state/meter/usage.sqlite"]
+    healthcheck:
+      <<: *ready
+      test: ["CMD", "test", "-S", "/run/gatepine/sockets/meter-v2.sock"]
+    volumes:
+      - sockets:/run/gatepine
+      - ledger_v2:/state
+
+  gateway:
+    <<: *process
+    image: ${GP_GATEWAY_IMAGE:-gatepine:local}
+    mem_limit: 256m
+    stop_grace_period: 30s
+    depends_on:
+      auth:
+        condition: service_healthy
+      meter-v1:
+        condition: service_healthy
+    environment:
+      GATEPINE_ADMIN: 127.0.0.1:9080
+      GATEPINE_DATA_DIR: /data
+      GATEPINE_PLUGIN_DIR: /run/gatepine/sockets
+      GATEPINE_KEY_TEAM:
+      TOKIO_WORKER_THREADS: "2"
+    volumes:
+      - gateway_data:/data
+      - type: volume
+        source: sockets
+        target: /run/gatepine
+        read_only: true
+        volume:
+          nocopy: true
+
+volumes:
+  gateway_data:
+  sockets:
+  ledger_v1:
+  ledger_v2:
