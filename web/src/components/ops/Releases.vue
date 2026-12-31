@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef } from 'vue'
-import { History, RotateCcw, ArrowRight, FileClock, Info } from 'lucide-vue-next'
+import { History, RotateCcw, ArrowRight, FileClock, Info, GitCommitHorizontal, UserRound } from 'lucide-vue-next'
 import Pager from './Pager.vue'
 import type { Config, Context } from '../../types'
 import Dialog from './Dialog.vue'
 import Search from './Search.vue'
+import ReleaseSummary from './ReleaseSummary.vue'
 import { usePage, dateTime, matches, message, useList } from './shared'
 
 type Revision = { revision: number; reason: string; actor: string; createdAt: string }
@@ -21,9 +22,6 @@ const busy = ref(false)
 const error = ref('')
 const base = ref(0)
 const confirming = ref(false)
-const resources: Record<keyof Config, string> = {
-  listeners:'监听器', services:'服务', routes:'路由', certificates:'证书', policies:'策略',
-}
 const blocked = computed(() => {
   if (ctx.role === 'viewer') return '当前账号仅可查看历史版本。'
   if (ctx.dirty) return '有未发布的改动，请先发布或放弃草案。'
@@ -88,7 +86,7 @@ const { page, visible } = usePage(query)
 <template>
   <div class="ops-card">
     <Search v-model="query" placeholder="搜索版本、说明或发布人" :loading="loading" @refresh="refresh">
-      <span class="op-tag good">当前 v{{ ctx.revision }}</span>
+      <span v-if="ctx.revision" class="op-tag good">当前 v{{ ctx.revision }}</span>
     </Search>
     <p class="ops-failure" v-if="failed" role="alert">{{ failed }}</p>
     <div class="ops-line" v-else-if="ctx.dirty"><Info :size="14"/>有未发布的改动，请先发布或放弃草案再回滚。</div>
@@ -97,9 +95,12 @@ const { page, visible } = usePage(query)
         <thead><tr><th>版本</th><th>发布说明</th><th>发布人</th><th>发布时间</th><th>操作</th></tr></thead>
         <tbody>
           <tr v-for="row in visible(filtered)" :key="row.revision">
-            <td><div class="op-actions"><strong class="op-mono">v{{ row.revision }}</strong><span v-if="row.revision===ctx.revision" class="op-tag good">生效中</span></div></td>
+            <td><div class="version" :class="{current:row.revision===ctx.revision}">
+              <GitCommitHorizontal :size="21"/><strong class="op-mono">v{{ row.revision }}</strong>
+              <span v-if="row.revision===ctx.revision" class="op-tag good">生效中</span>
+            </div></td>
             <td class="op-wrap">{{ row.reason || '未填写说明' }}</td>
-            <td>{{ row.actor }}</td>
+            <td><span class="actor"><UserRound :size="14"/>{{ row.actor }}</span></td>
             <td class="op-mono">{{ dateTime(row.createdAt) }}</td>
             <td><div class="op-actions">
               <button class="op-btn compact" @click="inspect(row)"><FileClock :size="13"/>查看</button>
@@ -117,7 +118,7 @@ const { page, visible } = usePage(query)
     <Pager v-model="page" :count="filtered.length" />
   </div>
   <p class="ops-tip">网关保留最近 100 个发布版本。回滚会产生新版本，账号、挂载目录和证书文件不会随配置恢复。</p>
-  <Dialog v-if="target" :title="confirming ? '确认回滚配置' : '配置版本 v'+target.revision" :busy="busy" :error="error"
+  <Dialog v-if="target" :icon="FileClock" :title="confirming ? '确认回滚配置' : '配置版本 v'+target.revision" :busy="busy" :error="error"
     :submit="confirming && !blocked ? '确认回滚并发布' : undefined" :danger="confirming" @close="close" @submit="restore">
     <div v-if="confirming" class="op-actions">
       <span class="op-tag">生效 v{{ base }}</span><ArrowRight :size="14"/><span class="op-tag good">恢复 v{{ target.revision }} 的配置</span>
@@ -127,13 +128,8 @@ const { page, visible } = usePage(query)
       <p class="ops-tip">{{ target.actor }} · {{ dateTime(target.createdAt) }}</p>
     </div>
     <span v-if="busy" class="ops-tip" role="status">正在处理…</span>
-    <template v-if="snapshot && !confirming">
-      <div v-for="(label,key) in resources" :key="key" class="ops-stack op-summary">
-        <strong>{{ label }} · {{ snapshot[key].length }}</strong>
-        <div v-if="snapshot[key].length" class="op-chips"><span v-for="resource in snapshot[key]" :key="resource.id" class="op-tag">{{ resource.id }}</span></div>
-      </div>
-      <details><summary>完整配置</summary><pre class="op-wrap">{{ JSON.stringify(snapshot,null,2) }}</pre></details>
-    </template>
+    <ReleaseSummary v-if="snapshot && !confirming" :snapshot="snapshot" :base="ctx.config"
+      :dirty="ctx.dirty" :version="target.revision" :current="ctx.revision"/>
     <template v-if="preview">
       <p v-if="blocked" class="ops-failure">{{ blocked }}</p>
       <div v-if="preview.changes.length" class="ops-stack">
@@ -147,15 +143,21 @@ const { page, visible } = usePage(query)
   </Dialog>
 </template>
 <style scoped>
-.op-summary {gap:6px}
-details {min-width:0}
-summary {cursor:pointer;color:var(--blue)}
-pre.op-wrap {max-width:100%;padding:12px;background:var(--bg);border-radius:7px;line-height:1.55;white-space:pre-wrap}
-@media(max-width:720px) {
+.version,.actor {display:flex;align-items:center;gap:7px;color:var(--muted)}
+.actor {overflow-wrap:anywhere;white-space:normal;max-width:220px}
+.version.current {color:var(--blue)}
+.version .op-mono {font-size:14px}
+td:last-child {width:1%}
+td:last-child .op-actions {justify-content:flex-end}
+.ops-scroll th:last-child {text-align:right}
+@container ops (max-width:760px) {
   .ops-scroll td:first-child {grid-column:1;grid-row:1}
   .ops-scroll td:nth-child(2) {grid-column:1/3;grid-row:2;font-weight:520}
   .ops-scroll td:nth-child(3) {grid-column:1/3;grid-row:3;color:var(--muted)}
   .ops-scroll td:nth-child(4) {grid-column:1/3;grid-row:4;color:var(--muted)}
-  .ops-scroll td:last-child {grid-column:2;grid-row:1}
+  .ops-scroll td:last-child {grid-column:2;grid-row:1;width:auto}
+}
+@container ops (max-width:340px) {
+  .ops-scroll td:last-child {grid-column:1/3;grid-row:5}
 }
 </style>

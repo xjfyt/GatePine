@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { FileKey2, Upload, Trash2, RefreshCw, FileCheck2, ShieldCheck, CalendarClock } from 'lucide-vue-next'
+import { FileKey2, Upload, Trash2, RefreshCw, FileCheck2, ShieldCheck, CalendarClock, Link2, CircleAlert, ArrowRight, ArrowUpRight } from 'lucide-vue-next'
 import Pager from './Pager.vue'
 import type { Certificate, Context, Listener, Revision } from '../../types'
 import Dialog from './Dialog.vue'
 import RenewalDialog from './RenewalDialog.vue'
 import Search from './Search.vue'
+import FilterTabs from './FilterTabs.vue'
 import { usePage, dateTime, matches, message, useList } from './shared'
 
 type Info = {
@@ -17,6 +18,7 @@ const { ctx } = defineProps<{ ctx: Context }>()
 const { list, loading, failed, refresh } = useList<Info>(ctx, '/certificates')
 const renewal = ref(false)
 const query = ref('')
+const status = ref('')
 const admin = computed(() => ctx.role === 'admin')
 // A rotated certificate keeps its logical ID. Compare file versions so a
 // different draft never inherits an earlier chain's valid badge.
@@ -50,9 +52,20 @@ const rows = computed(() => {
     }
   })
 })
-const filtered = computed(() => rows.value.filter(({ cert, info, listeners }) =>
-  matches(query.value, cert.id, info?.subject ?? '', ...info?.names ?? [], ...listeners.map(l => l.id))))
-const attention = computed(() => rows.value.filter(r => r.info && r.info.status !== 'valid').length)
+const controls = [
+  {id:'',label:'全部证书',icon:ShieldCheck,match:()=>true},
+  {id:'linked',label:'已关联监听器',icon:Link2,match:(r:typeof rows.value[number])=>!!r.listeners.length},
+  {id:'pending',label:'待发布',icon:Upload,match:(r:typeof rows.value[number])=>!!r.pending},
+  {id:'attention',label:'需关注',icon:CircleAlert,attention:true,match:(r:typeof rows.value[number])=>!!r.info && r.info.status!=='valid'},
+]
+const filters = computed(()=>controls.map(c=>({...c,count:rows.value.filter(c.match).length})))
+const filtered = computed(() => {
+  const condition=controls.find(c=>c.id===status.value)?.match ?? controls[0].match
+  return rows.value.filter(row=>condition(row) && matches(query.value,row.cert.id,row.info?.subject ?? '',
+    ...row.info?.names ?? [],...row.listeners.map(l=>l.id)))
+})
+const narrowed = computed(()=>!!query.value || !!status.value)
+function clear() {query.value=status.value=''}
 const mode = ref<'import'|'rotate'|'remove'|null>(null)
 const selected = ref('')
 const certPem = ref('')
@@ -119,6 +132,7 @@ async function save() {
     if (revision !== ctx.revision) throw new Error('导入期间生效版本已改变，请重新确认草案。')
     if (existing) Object.assign(existing, cert)
     else ctx.config.certificates.push(cert)
+    clear()
     open(null)
     ctx.toast('证书已校验并写入草案，发布后生效。', 'success')
   } catch (err) {
@@ -127,19 +141,15 @@ async function save() {
     busy.value = false
   }
 }
-const { page, visible } = usePage(query)
+const { page, visible } = usePage(query,status)
 </script>
 <template>
   <div class="ops-card">
+    <FilterTabs v-if="rows.length" v-model="status" label="证书状态" :items="filters"/>
     <Search v-model="query" placeholder="搜索证书、域名或监听器" :loading="loading" @refresh="refresh">
       <button v-if="admin" class="op-btn" @click="renewal = true"><CalendarClock :size="15"/>自动续期</button>
       <button v-if="admin" class="op-btn primary" @click="open('import')"><Upload :size="15"/>导入证书</button>
     </Search>
-    <div class="ops-line">
-      <ShieldCheck :size="15"/> {{ rows.length }} 张证书
-      <span>·</span> {{ rows.filter(row => row.listeners.length).length }} 张已关联监听器
-      <span v-if="attention" class="op-tag warn">{{ attention }} 张需关注</span>
-    </div>
     <p v-if="failed || basisError" role="alert" class="ops-failure">{{ failed || basisError }}</p>
     <div v-if="filtered.length" class="ops-scroll op-mobile-list">
       <table>
@@ -166,9 +176,16 @@ const { page, visible } = usePage(query)
       </table>
     </div>
     <div v-else-if="!failed" class="ops-empty">
-      <FileKey2/><strong>{{ query ? '没有匹配的证书' : loading ? '正在加载证书' : '尚未导入证书' }}</strong>
-      <span>{{ query ? '检查域名或清空搜索条件。' : '导入 PEM 证书后，可在 HTTPS 监听器中绑定域名。' }}</span>
-      <button v-if="query" class="op-btn" @click="query=''">清空搜索</button>
+      <FileKey2/><strong>{{ narrowed ? '没有匹配的证书' : loading ? '正在加载证书' : '尚未导入证书' }}</strong>
+      <button v-if="narrowed" class="op-btn" @click="clear">清空筛选</button>
+      <template v-else-if="!loading">
+        <span>{{ admin?'导入 PEM 证书后，可在 HTTPS 监听器中绑定域名。':'管理员导入并发布证书后，可在这里查看域名、有效期和关联监听器。' }}</span>
+        <div v-if="admin" class="steps">
+          <button @click="open('import')"><b>1</b>导入 PEM</button><ArrowRight :size="14"/>
+          <button @click="ctx.navigate('listeners')"><b>2</b>绑定监听器<ArrowUpRight :size="13"/></button><ArrowRight :size="14"/>
+          <span><b>3</b>发布并验证</span>
+        </div>
+      </template>
     </div>
     <Pager v-model="page" :count="filtered.length" />
   </div>
@@ -177,7 +194,7 @@ const { page, visible } = usePage(query)
   <Dialog v-if="mode === 'remove'" title="移除证书引用" submit="移除引用" danger :error="error" @close="open(null)" @submit="save">
     <p>确认从草案中移除 <strong>{{ selected }}</strong>？服务器中的文件会保留，供历史版本恢复使用。</p>
   </Dialog>
-  <Dialog v-else-if="mode" :title="mode==='rotate' ? '替换证书' : '导入证书'" subtitle="证书与私钥存放在网关主机，草案只记录文件引用。"
+  <Dialog v-else-if="mode" :icon="FileKey2" :title="mode==='rotate' ? '替换证书' : '导入证书'" subtitle="证书与私钥存放在网关主机，草案只记录文件引用。"
     :submit="mode==='rotate' ? '校验并替换' : '校验并导入'" :busy="busy" :error="error" @close="open(null)" @submit="save">
     <label>证书标识<input v-model.trim="selected" required maxlength="64" pattern="[a-zA-Z0-9_.\-]+" :disabled="mode==='rotate' || busy" placeholder="例如 portal-tls"/></label>
     <div v-for="kind in ['cert','key']" :key="kind" class="pem-section">
@@ -199,7 +216,21 @@ const { page, visible } = usePage(query)
 .pem-section input[type=file] {position:absolute;inset:0;opacity:0;cursor:pointer}
 .pem-section .op-btn:focus-within {outline:2px solid currentColor}
 .pem-section textarea {font:12px/1.55 ui-monospace,monospace}
-@media(max-width:720px) {
+.steps,.steps button,.steps span {display:flex;align-items:center;gap:8px}
+.steps {padding:10px;margin-top:10px;border-radius:12px;background:var(--hover);font-size:12px}
+.steps button,.steps span {padding:6px 8px;border-radius:7px}
+.steps button {color:var(--blue)}
+.steps button:hover {background:var(--soft)}
+.steps b {display:grid;place-items:center;width:22px;height:22px;background:white;border-radius:50%;box-shadow:var(--shadow)}
+.ops-scroll .op-chips .op-tag {max-width:100%;white-space:normal;overflow-wrap:anywhere}
+@container ops (max-width:480px) {
+  .steps {flex-direction:column;align-items:flex-start;gap:2px;padding:8px 19px}
+  .steps>svg {display:none}
+}
+@container ops (max-width:350px) {
+  .ops-tools .op-btn {padding-inline:8px;font-size:12px}
+}
+@container ops (max-width:760px) {
   .ops-scroll td:nth-child(2) {align-self:start}
   .ops-scroll td:nth-child(3) {grid-column:1/3;color:var(--muted)}
   .ops-scroll td:nth-child(3)::before {content:"到期时间　"}

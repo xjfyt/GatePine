@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ArrowRight, CircleAlert, Fingerprint, Link2, ShieldCheck } from 'lucide-vue-next'
+import { ArrowRight, CircleAlert, Fingerprint, Link2, ShieldCheck, UserRound, UserRoundPlus } from 'lucide-vue-next'
 import type { Context } from '../../types'
 import Dialog from './Dialog.vue'
 import { message, roles } from './shared'
@@ -82,7 +82,7 @@ async function save() {
 }
 </script>
 <template>
-  <Dialog :title="title" :submit="submit" :busy="busy" :error="error"
+  <Dialog :title="title" :icon="creating?UserRoundPlus:UserRound" :submit="submit" :busy="busy" :error="error"
     :danger="action==='delete' || (toggling && !enable)" @close="emit('close')" @submit="save">
     <p v-if="action==='delete'">账号 <strong>{{ name }}</strong> 及其所有会话、SSO 绑定与访问密钥都将删除。此操作无法撤销。</p>
     <template v-else-if="toggling">
@@ -93,7 +93,7 @@ async function save() {
     </template>
     <template v-else>
       <div class="ops-grid">
-        <label>账号名称<input v-model.trim="name" required :disabled="!creating" maxlength="64" placeholder="例如 release-bot"/></label>
+        <label>账号名称<input v-model.trim="name" required :autofocus="creating" :disabled="!creating" maxlength="64" spellcheck="false" placeholder="例如 release-bot"/></label>
         <label>管理角色<select v-model="role" :disabled="self">
           <option v-for="(label, key) in roles" :key="key" :value="key">{{ label }}</option>
         </select></label>
@@ -131,8 +131,10 @@ async function save() {
         <label>{{ creating ? '初始密码' : account.hasPassword===false ? '设置本地密码' : '重置密码' }}
           <input type="password" v-model="pwd" :required="requiresPassword" autocomplete="new-password" minlength="12" maxlength="256" :placeholder="requiresPassword ? '至少 12 个字符' : '可选，至少 12 个字符'"/>
         </label>
-        <label>确认密码<input type="password" v-model="repeat" :required="!!pwd" autocomplete="new-password" maxlength="256"/></label>
+        <label>确认密码<input type="password" v-model="repeat" :required="!!pwd" autocomplete="new-password" maxlength="256"
+          placeholder="再次输入密码" :aria-invalid="!!repeat && pwd!==repeat"/></label>
       </div>
+      <p v-if="repeat && pwd!==repeat" class="ops-failure" role="status">两次输入的密码不一致。</p>
       <p v-if="creating && binding==='set'" class="ops-tip">密码留空时，只能通过单点登录访问此账号。</p>
       <p v-if="!creating && resetSessions" class="op-warning"><CircleAlert :size="16"/>
         <span>变更将注销该账号的所有会话，并撤销其签发的访问密钥。{{ self ? '你需要重新登录。' : '' }}</span>

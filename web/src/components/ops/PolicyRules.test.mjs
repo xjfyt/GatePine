@@ -1,7 +1,19 @@
 // Run from web/ with Node 24 using node --test src/components/ops/PolicyRules.test.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { parseAddresses, corsDraft, corsFields, corsConflict } from './PolicyRules.ts'
+import { parseAddresses, corsDraft, corsFields, corsConflict, removesAiKey } from './PolicyRules.ts'
+
+test('an authenticated AI route retains a keyed policy after edits or unbinding', () => {
+  const next={id:'key',apiKeyEnv:'GATEPINE_KEY_CHAT'}
+  const policies=new Map([['key',next],['secondary',next],['limits',{apiKeyEnv:''}]])
+  const ai={action:'ai',policyIds:['key','limits']}
+  assert.equal(removesAiKey(ai,policies,next,false),true)
+  assert.equal(removesAiKey(ai,policies,{...next,apiKeyEnv:''},true),true)
+  assert.equal(removesAiKey(ai,policies,next,true),false)
+  assert.equal(removesAiKey({...ai,policyIds:['key','secondary']},policies,next,false),false)
+  assert.equal(removesAiKey({...ai,action:'proxy'},policies,next,false),false)
+  assert.equal(removesAiKey({...ai,policyIds:['limits']},policies,{id:'limits',apiKeyEnv:''},false),false)
+})
 
 const spa = 'https://app.example.org'
 const dev = 'http://localhost:8080'

@@ -104,7 +104,7 @@ async function submit() {
 watch(plan,()=>{if(!loading.value && active.value) failure.value=''})
 </script>
 <template>
-  <Dialog :key="String(preview)" title="证书自动续期" wide
+  <Dialog :key="String(preview)" title="证书自动续期" :icon="CalendarClock" wide
     :subtitle="preview ? '在网关宿主机的 GatePine 项目目录执行，复制不会启动进程。' : '为已发布的 HTTPS 入口生成外部续期命令。'"
     :submit="!available.length ? '' : preview ? '复制命令' : '生成命令'" :error="failure" @submit="submit" @close="emit('close')">
     <p v-if="loading" class="ops-tip" role="status">正在核对已发布的证书与监听器…</p>

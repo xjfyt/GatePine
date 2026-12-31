@@ -1,4 +1,17 @@
-import type { Policy } from '../../types'
+import type { Policy, Route } from '../../types'
+
+// Only prevent the loss of an existing binding. A draft route that is still
+// being assembled remains editable until server-side publish validation.
+export function removesAiKey(
+  route:Pick<Route,'action'|'policyIds'>,
+  policies:ReadonlyMap<string,Pick<Policy,'apiKeyEnv'>>,
+  next:Pick<Policy,'id'|'apiKeyEnv'>,
+  bound:boolean,
+) {
+  return route.action==='ai' && !!policies.get(next.id)?.apiKeyEnv &&
+    route.policyIds.includes(next.id) && (!bound || !next.apiKeyEnv) &&
+    !route.policyIds.some(id=>id!==next.id && policies.get(id)?.apiKeyEnv)
+}
 
 export interface CorsDraft {
   mode:'off'|'specific'|'all'

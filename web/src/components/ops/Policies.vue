@@ -2,11 +2,12 @@
 import { computed, ref, watch } from 'vue'
 import { ArrowUpRight, Gauge, Globe2, Info, Layers3, Pencil, Plus, Search, ShieldCheck, SlidersHorizontal, Trash2 } from 'lucide-vue-next'
 import Pager from './Pager.vue'
+import SearchBar from './Search.vue'
 import type { Context, Policy } from '../../types'
 import Dialog from './Dialog.vue'
 import PolicyHeaders from './PolicyHeaders.vue'
 import PolicyCors from './PolicyCors.vue'
-import { corsConflict, corsDraft, corsFields, parseAddresses, policyOrigins } from './PolicyRules'
+import { corsConflict, corsDraft, corsFields, parseAddresses, policyOrigins, removesAiKey } from './PolicyRules'
 import { usePage, matches, message } from './shared'
 
 const props = defineProps<{ ctx: Context }>()
@@ -28,6 +29,7 @@ const sourceId = ref('')
 const error = ref('')
 const bound = ref<string[]>([])
 const routeFilter = ref('')
+const onlyBound = ref(false)
 type HeaderRow = { name: string; value: string }
 const request = ref<HeaderRow[]>([])
 const response = ref<HeaderRow[]>([])
@@ -66,16 +68,18 @@ const rows = computed(() => config.value.policies.map(policy => ({
   policy, tags: features(policy), routes: routesByPolicy.value.get(policy.id) || [],
 })).filter(({ policy, tags, routes }) =>
   (!group.value || group.value === (routes.length ? 'used' : 'unused')) &&
-  matches(keyword.value, policy.id, ...tags, ...routes, ...policyOrigins(policy), ...policy.allowIps, ...(policy.denyIps ?? []))
+  matches(keyword.value, policy.id, policy.apiKeyEnv, ...tags, ...routes, ...policyOrigins(policy), ...policy.allowIps, ...(policy.denyIps ?? []))
 ))
-watch(routeFilter, () => { shownRoutes.value = 50 })
+watch([routeFilter,onlyBound], () => { shownRoutes.value = 50 })
 const eligible = computed(() => {
   const ids = new Set(config.value.listeners.filter(l => ['http', 'https'].includes(l.protocol)).map(l => l.id))
   return config.value.routes.filter(route => ids.has(route.listenerId))
 })
-const options = computed(() => eligible.value.filter(r =>
-  matches(routeFilter.value, r.id, r.host, r.pathPrefix, r.listenerId)
-))
+const options = computed(() => {
+  const selected=onlyBound.value ? new Set(bound.value) : undefined
+  return eligible.value.filter(r => (!selected || selected.has(r.id)) &&
+    matches(routeFilter.value, r.id, r.note ?? '', r.host, r.pathPrefix, r.listenerId))
+})
 
 function open(source?: Policy, tab = 'access') {
   sourceId.value = source?.id || ''
@@ -89,6 +93,7 @@ function open(source?: Policy, tab = 'access') {
   request.value = pairs(form.value.requestHeaders)
   response.value = pairs(form.value.responseHeaders)
   routeFilter.value = ''
+  onlyBound.value = false
   shownRoutes.value = 50
   bound.value = [...(routesByPolicy.value.get(sourceId.value) || [])]
   error.value = ''
@@ -151,6 +156,10 @@ function save() {
     const policies = new Map(config.value.policies.map(item => [item.id, item]))
     const checked = new Set<string>()
     for (const route of eligible.value) {
+      if (removesAiKey(route,policies,p,selected.has(route.id))) {
+        if (selected.has(route.id)) tab='access'
+        throw Error('AI 路由 '+route.id+' 至少需要一项 API Key 策略，请保留密钥引用或先绑定另一项鉴权策略。')
+      }
       if (!selected.has(route.id)) continue
       const existing = route.policyIds.filter(id => id !== p.id)
       if (existing.length >= 16) throw Error('路由 ' + route.id + ' 最多可绑定 16 项策略')
@@ -183,15 +192,14 @@ const { page, visible } = usePage(keyword, group)
 
 <template>
   <div class="ops-card">
-    <div class="ops-tools">
-      <div class="op-search">
-        <Search :size="15" /><input v-model="keyword" type="search" placeholder="搜索策略、规则或路由" aria-label="搜索策略、规则或路由">
-      </div>
-      <select v-model="group" aria-label="绑定状态">
-        <option value="">全部策略</option><option value="used">已绑定</option><option value="unused">未绑定</option>
-      </select>
+    <SearchBar v-model="keyword" local placeholder="搜索策略、规则或路由">
+      <template #filters>
+        <select v-model="group" aria-label="绑定状态">
+          <option value="">全部策略</option><option value="used">已绑定</option><option value="unused">未绑定</option>
+        </select>
+      </template>
       <button v-if="!readOnly" type="button" class="op-btn primary" @click="open()"><Plus :size="16" />新建策略</button>
-    </div>
+    </SearchBar>
     <div v-if="rows.length" class="ops-scroll op-mobile-list">
       <table>
         <thead><tr><th>策略标识</th><th>已配置规则</th><th>绑定路由</th><th>操作</th></tr></thead>
@@ -231,7 +239,7 @@ const { page, visible } = usePage(keyword, group)
     <Pager v-model="page" :count="rows.length" />
   </div>
 
-  <Dialog v-if="dialog === 'edit'" wide :title="readOnly ? '策略详情' : sourceId ? '编辑策略' : '新建策略'"
+  <Dialog v-if="dialog === 'edit'" wide :icon="ShieldCheck" :title="readOnly ? '策略详情' : sourceId ? '编辑策略' : '新建策略'"
     subtitle="策略保存到草案，发布后生效。"
     :submit="readOnly ? undefined : '保存到草案'" :error="error" @submit="save" @close="dialog = undefined">
     <label>策略标识<input v-model.trim="form.id" :readonly="readOnly || !!sourceId" maxlength="64" placeholder="portal-access"></label>
@@ -253,7 +261,7 @@ const { page, visible } = usePage(keyword, group)
       <div class="policy-tip"><Info :size="15"/><span>按直连客户端 IP 判定。每行一个 IPv4、IPv6 或 CIDR，每份清单最多 256 项。服务上的访问限制仍然生效。</span></div>
       <label>API Key 环境变量
         <input v-model.trim="form.apiKeyEnv" :readonly="readOnly" placeholder="GATEPINE_KEY_PORTAL" maxlength="128" :spellcheck="false">
-        <span class="ops-tip">只填服务器环境变量名。客户端使用 X-API-Key 请求头，留空关闭校验。</span>
+        <span class="ops-tip">只填服务器环境变量名。客户端使用 X-API-Key，AI 路由也可改用 Bearer。普通路由留空时关闭此项校验。</span>
       </label>
     </template>
     <template v-else-if="section === 'limits'">
@@ -271,14 +279,18 @@ const { page, visible } = usePage(keyword, group)
     </template>
     <template v-else>
       <span class="ops-tip">仅 HTTP 与 HTTPS 可用。新策略追加至已选路由的末尾，同名头按顺序覆盖。</span>
-      <div class="policy-filter">
-        <Search :size="15" aria-hidden="true" />
-        <input v-model="routeFilter" type="search" aria-label="搜索路由" placeholder="搜索路由、域名、路径或监听器">
+      <div class="policy-tools">
+        <div class="policy-filter">
+          <Search :size="15" aria-hidden="true" />
+          <input v-model="routeFilter" type="search" aria-label="搜索路由" placeholder="搜索路由、备注、域名、路径或监听器">
+        </div>
+        <label class="op-check"><input type="checkbox" v-model="onlyBound">只看已选</label>
       </div>
       <div class="policy-routes">
         <label class="op-check" v-for="r in options.slice(0, shownRoutes)" :key="r.id">
           <input v-model="bound" type="checkbox" :value="r.id" :disabled="readOnly">
-          <span><strong>{{ r.id }}</strong><small>{{ r.listenerId }} · {{ r.host }}{{ r.pathPrefix }}</small></span>
+          <span><strong>{{ r.id }}</strong><small v-if="r.note">{{ r.note }}</small><small>{{ r.listenerId }} · {{ r.host }}{{ r.pathPrefix }}</small></span>
+          <b class="op-tag" v-if="r.action==='ai'">AI</b>
         </label>
         <button v-if="shownRoutes < options.length" type="button" class="op-btn compact" @click="shownRoutes += 50">
           继续显示 · 还有 {{ options.length - shownRoutes }} 条
@@ -316,7 +328,8 @@ const { page, visible } = usePage(keyword, group)
 .policy-tabs button { flex:1; color:var(--muted); font-size:13px; gap:5px; white-space:nowrap; padding:8px; border-radius:7px }
 .policy-tabs button:hover { color:var(--navy) }
 .policy-tabs button[aria-pressed=true] { color:var(--blue); background:var(--panel); box-shadow:0 1px 4px #153a8417; font-weight:600 }
-.policy-filter { position:relative }
+.policy-tools {display:flex;align-items:center;gap:14px}
+.policy-filter { position:relative;flex:1;min-width:0 }
 .policy-filter > svg { position:absolute; left:11px; top:50%; transform:translateY(-50%); color:var(--muted); pointer-events:none }
 .policy-filter input[type=search] { padding-left:34px }
 .policy-routes { max-height:270px; overflow:auto; display:grid; gap:8px }
@@ -325,15 +338,16 @@ const { page, visible } = usePage(keyword, group)
 .policy-routes label:has(:enabled):hover { background:var(--hover) }
 .policy-routes label:has(:checked) { color:var(--navy); background:var(--soft); border-color:#b8cdf5 }
 .policy-routes input[type=checkbox] { width:16px; height:16px; flex:none; accent-color:var(--blue) }
-.policy-routes span { display:grid; gap:2px; overflow-wrap:anywhere }
-@media(max-width:650px) {
+.policy-routes span { display:grid; gap:2px; overflow-wrap:anywhere;min-width:0 }
+.policy-routes .op-tag {margin-left:auto;background:#edf2ff;color:var(--blue)}
+@container ops (max-width:620px) {
   .policy-starters { grid-template-columns:1fr; gap:8px }
   .policy-start { grid-template-columns:auto 1fr auto; align-items:center; padding:12px; gap:0 10px }
   .policy-start-icon { grid-row:span 2; margin:0 }
   .policy-start-arrow { position:static; grid-column:3; grid-row:1 / span 2 }
   .policy-tabs button {flex:1 1 29%;font-size:12px;padding:7px 4px;gap:3px}
 }
-@media(max-width:720px) {
+@container ops (max-width:760px) {
   .ops-scroll td:first-child {grid-column:1/3}
   .ops-scroll td:nth-child(2) {grid-column:1/3}
   .ops-scroll td:last-child {justify-self:end}

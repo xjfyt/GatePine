@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { ScrollText } from 'lucide-vue-next'
+import { computed, ref, watch } from 'vue'
+import { CircleAlert, FileClock, KeyRound, ScrollText, UsersRound } from 'lucide-vue-next'
 import Pager from './Pager.vue'
 import type { Context } from '../../types'
 import Search from './Search.vue'
+import FilterTabs from './FilterTabs.vue'
 import { usePage, dateTime, matches, useList } from './shared'
 
 type Entry = { actor: string; action: string; detail: string; createdAt: string }
@@ -18,22 +19,38 @@ const labels: Record<string,string> = {
 const { list, loading, failed, refresh } = useList<Entry>(ctx,'/audit')
 const query = ref('')
 const action = ref('')
-const scope = computed(() => !identities ? list.value :
-  list.value.filter(row => /^(?:oidc\.|user\.|token\.|login(?:$|\.)|logout$|bootstrap$)/.test(row.action)))
-const actions = computed(() => Array.from(new Set(scope.value.map(row => row.action))).sort())
-const filtered = computed(() => scope.value.filter(row =>
+const category = ref('')
+const identity = (row:Entry) => /^(?:oidc\.|user\.|token\.|login(?:$|\.)|logout$|bootstrap$)/.test(row.action)
+const scope = computed(() => !identities ? list.value : list.value.filter(identity))
+const choices = [
+  {id:'',label:'全部记录',icon:ScrollText,match:()=>true},
+  ...(identities ? [] : [{id:'config',label:'配置发布',icon:FileClock,match:(r:Entry)=>r.action==='publish'}]),
+  {id:'user',label:'账号与登录',icon:UsersRound,match:(r:Entry)=>identity(r) && !r.action.startsWith('token.')},
+  {id:'key',label:'访问密钥',icon:KeyRound,match:(r:Entry)=>r.action.startsWith('token.')},
+  {id:'denied',label:'登录失败',icon:CircleAlert,attention:true,match:(r:Entry)=>r.action.endsWith('.denied')},
+]
+const groups = computed(()=>choices.map(choice=>({...choice,count:scope.value.filter(choice.match).length})))
+const current = computed(()=>scope.value.filter(choices.find(c=>c.id===category.value)?.match ?? choices[0].match))
+const actions = computed(() => Array.from(new Set(current.value.map(row => row.action))).sort())
+watch(category,()=>{action.value=''})
+watch(actions,values=>{if (!values.includes(action.value)) action.value=''})
+const filtered = computed(() => current.value.filter(row =>
   (!action.value || row.action===action.value) && matches(query.value, row.actor, row.action, row.detail, labels[row.action] || '')))
-const { page, visible } = usePage(query, action)
+const { page, visible } = usePage(query, action, category)
+const narrowed = computed(()=>!!(query.value || action.value || category.value))
+function clear() {query.value=action.value=category.value=''}
 </script>
 <template>
   <div :class="identities ? 'identity-audit' : 'ops-card'">
+    <FilterTabs v-if="scope.length" v-model="category" label="审计分类" :items="groups"/>
     <Search v-model="query" placeholder="搜索操作者、动作或详情" :loading="loading" @refresh="refresh">
       <template #filters>
-        <select aria-label="筛选动作" v-model="action">
+        <select aria-label="筛选动作" v-model="action" :disabled="!actions.length">
           <option value="">所有动作</option>
           <option v-for="value in actions" :key="value" :value="value">{{ labels[value] || value }}</option>
         </select>
       </template>
+      <button v-if="narrowed && filtered.length" class="op-btn" @click="clear">重置筛选</button>
     </Search>
     <p v-if="failed" class="ops-failure" role="alert">{{ failed }}</p>
     <div v-if="filtered.length" class="ops-scroll op-mobile-list">
@@ -42,7 +59,9 @@ const { page, visible } = usePage(query, action)
         <tbody>
           <tr v-for="(row,i) in visible(filtered)" :key="i">
             <td class="op-mono" :title="row.createdAt">{{ dateTime(row.createdAt) }}</td>
-            <td><strong>{{ row.actor }}</strong></td>
+            <td><button class="actor" :title="'搜索操作者 '+row.actor" @click="query=row.actor">
+              <span class="op-avatar">{{ row.actor[0]?.toUpperCase() }}</span>{{ row.actor }}
+            </button></td>
             <td><span class="op-tag" :class="{ warn:/denied|disable|remove|revoke|unbind/.test(row.action) }">{{ labels[row.action] || row.action }}</span>
               <span v-if="labels[row.action]" class="ops-tip op-mono">{{ row.action }}</span></td>
             <td class="op-wrap">{{ row.detail || '—' }}</td>
@@ -52,8 +71,8 @@ const { page, visible } = usePage(query, action)
     </div>
     <div v-else-if="!failed" class="ops-empty">
       <ScrollText/>
-      <strong>{{ query || action ? '没有匹配的操作' : loading ? '正在加载记录' : '暂无操作记录' }}</strong>
-      <button v-if="query || action" class="op-btn" @click="query='';action=''">重置筛选</button>
+      <strong>{{ narrowed ? '没有匹配的操作' : loading ? '正在加载记录' : '暂无操作记录' }}</strong>
+      <button v-if="narrowed" class="op-btn" @click="clear">重置筛选</button>
       <span v-else>{{ identities ? '此处展示最近的成员、登录和访问密钥管理操作。' : '配置发布和身份管理等操作会记录在此处。' }}</span>
     </div>
     <Pager v-model="page" :count="filtered.length" />
@@ -65,7 +84,11 @@ const { page, visible } = usePage(query, action)
 .inset {padding:13px 18px;border-top:1px solid var(--subline)}
 .identity-audit .ops-failure {padding:0 18px 14px}
 td .ops-tip {margin-top:3px;font-size:11px}
-@media(max-width:680px) {
+.actor {text-align:left;white-space:normal;overflow-wrap:anywhere;max-width:220px;font-weight:550}
+.actor:hover {color:var(--blue)}
+.actor .op-avatar {width:29px;height:29px;font-size:12px;margin-right:2px}
+.ops-scroll td:last-child {font-size:13px;color:#435876}
+@container ops (max-width:760px) {
   .ops-scroll td:first-child {grid-column:1/3;grid-row:3;color:var(--muted)}
   .ops-scroll td:nth-child(2) {grid-column:1;grid-row:1}
   .ops-scroll td:nth-child(3) {grid-column:2;grid-row:1;text-align:right}

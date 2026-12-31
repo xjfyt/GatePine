@@ -2,13 +2,14 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   ArrowUpRight, Bot, Braces, CircleOff, CodeXml, KeyRound, Plus, RotateCw,
-  SearchX, Sparkles, Terminal, TriangleAlert,
+  CalendarClock, KeySquare, SearchX, Sparkles, Terminal, TriangleAlert, Watch,
 } from 'lucide-vue-next'
 import type { Context } from '../../types'
 import AccessKeyDialog from './AccessKeyDialog.vue'
 import { purposes, scopeName, type AccessKey, type Purpose, type Task } from './AccessKeyModel'
 import Pager from './Pager.vue'
 import Search from './Search.vue'
+import FilterTabs from './FilterTabs.vue'
 import { dateTime, matches, roles, useList, usePage } from './shared'
 
 const { ctx } = defineProps<{ ctx: Context }>()
@@ -21,11 +22,20 @@ const icons = { mcp:Bot, skill:Sparkles, automation:Terminal }
 const task = ref<Task>()
 const kind = ref<Purpose|''>('')
 const query = ref('')
-const state = ref<''|'unused'|'expiring'>('')
+const state = ref('')
 const { page, visible } = usePage(query,kind,state)
 const daysLeft = (item:AccessKey) => Math.ceil((Date.parse(item.expiresAt) - now.value) / 86400000)
 const active = computed(() => list.value.filter(item => daysLeft(item) > 0))
-const expiring = computed(() => active.value.filter(item => daysLeft(item) <= 7).length)
+const filters = computed(()=>[
+  {id:'',label:'当前有效',icon:KeySquare,count:active.value.length},
+  {id:'expiring',label:'7 天内到期',icon:CalendarClock,attention:true,count:active.value.filter(item=>daysLeft(item)<=7).length},
+  {id:'unused',label:'暂无使用记录',icon:Watch,count:active.value.filter(item=>!item.lastUsedAt).length},
+])
+function remaining(item:AccessKey) {
+  const end=Date.parse(item.expiresAt)
+  const lifetime=end-Date.parse(item.createdAt)
+  return lifetime>0 ? Math.min(100,Math.max(0,100*(end-now.value)/lifetime)) : 0
+}
 const filtered = computed(() => !!(query.value.trim() || kind.value || state.value))
 const results = computed(() => active.value.filter(item =>
   (!kind.value || item.kind===kind.value) &&
@@ -57,18 +67,15 @@ function changed() {
       </div>
     </section>
     <section class="ops-card" aria-label="访问密钥列表">
+      <FilterTabs v-if="active.length" v-model="state" label="密钥状态" :items="filters"/>
       <Search v-model="query" placeholder="搜索名称、ID、创建人或权限" :loading="loading" @refresh="refresh">
         <template #filters>
           <select v-model="kind" aria-label="筛选用途">
             <option value="">全部用途</option>
             <option v-for="(label,id) in purposes" :key="id" :value="id">{{ label }}</option>
           </select>
-          <select v-model="state" aria-label="筛选状态">
-            <option value="">全部状态</option>
-            <option value="expiring">7 天内到期</option>
-            <option value="unused">暂无使用记录</option>
-          </select>
         </template>
+        <button v-if="filtered && results.length" class="op-btn" @click="clearFilters">清除筛选</button>
       </Search>
       <div v-if="failed" class="ops-empty" role="alert">
         <TriangleAlert/><strong>无法加载密钥</strong><span>{{ failed }}</span>
@@ -87,12 +94,6 @@ function changed() {
         </template>
       </div>
       <template v-else>
-        <div class="ops-line">
-          <span>当前有效 <b>{{ active.length }}</b></span>
-          <button v-if="expiring" class="op-tag warn" :aria-pressed="state==='expiring'"
-            @click="state=state==='expiring' ? '' : 'expiring'">{{ expiring }} 个将在 7 天内到期</button>
-          <button v-if="filtered" class="link" @click="clearFilters">清除筛选</button>
-        </div>
         <div class="ops-scroll">
           <table>
             <thead><tr><th>密钥名称 / 用途</th><th>授权范围</th><th>最近使用</th><th>到期时间</th><th>操作</th></tr></thead>
@@ -102,7 +103,7 @@ function changed() {
                   <div class="key-name">
                     <span class="badge" :class="item.kind"><component :is="icons[item.kind]" :size="17"/></span>
                     <div>
-                      <strong>{{ item.name }}</strong>
+                      <button class="key-title" title="查看密钥详情" @click="task={action:'details',key:item}">{{ item.name }}</button>
                       <p class="ops-tip">{{ purposes[item.kind] }} · {{ item.owner }}</p>
                     </div>
                   </div>
@@ -119,9 +120,11 @@ function changed() {
                   </div>
                 </td>
                 <td data-label="到期时间">
-                  <div>{{ dateTime(item.expiresAt,true) }}
-                    <p v-if="daysLeft(item)<=7" class="soon">{{ daysLeft(item)===1 ? '24 小时内到期' : '剩余 '+daysLeft(item)+' 天' }}</p>
-                    <p v-else class="ops-tip">剩余 {{ daysLeft(item) }} 天</p>
+                  <div :title="dateTime(item.expiresAt)">{{ dateTime(item.expiresAt,true) }}
+                    <p class="ops-tip lifetime" :class="{soon:daysLeft(item)<=7}">
+                      <span class="meter" aria-hidden="true"><i :style="{width:remaining(item)+'%'}"/></span>
+                      {{ daysLeft(item)===1 ? '24 小时内到期' : '剩余 '+daysLeft(item)+' 天' }}
+                    </p>
                   </div>
                 </td>
                 <td>
@@ -143,9 +146,9 @@ function changed() {
 </template>
 <style scoped>
 .access {container-type:inline-size}
-.intro {display:flex;align-items:center;gap:14px;padding:20px;background:linear-gradient(110deg,#f7faff,#fff 52%)}
+.intro {display:flex;align-items:center;gap:14px;padding:22px;background:linear-gradient(110deg,#f4f8ff,#fff 68%)}
 .mark,.key-name .badge {display:grid;place-items:center;flex:none;color:var(--blue);background:#edf3ff}
-.mark {height:44px;width:44px;border-radius:13px;background:linear-gradient(145deg,#e1ecff,#f2f6ff);border:1px solid #d6e4ff}
+.mark {height:44px;width:44px;border-radius:13px;color:white;background:linear-gradient(150deg,#5390ff,#1d54c9);box-shadow:inset 0 1px 2px #ffffff7a,0 4px 11px #2359ce24}
 .intro h2 {display:flex;align-items:center;gap:8px;font-size:15px}
 .intro h2 span {font:11px/1.6 ui-monospace,monospace;border:1px solid #dbe7ff;border-radius:5px;padding:0 6px;color:var(--blue);background:var(--soft)}
 .intro p {margin-top:4px;font-size:13px;color:var(--muted)}
@@ -153,32 +156,37 @@ function changed() {
 .link:hover {text-decoration:underline;text-underline-offset:3px}
 .link.danger {color:var(--danger)}
 .actions {display:flex;gap:9px;margin-left:auto}
-.ops-line {gap:12px}
-.ops-line b {color:var(--text);font-size:13px;font-weight:600}
-.ops-line .link {margin-left:auto;font-size:12px}
 .empty-keys {display:flex;align-items:center;justify-content:center;height:76px;margin-bottom:6px}
 .empty-keys svg {width:45px;height:45px;padding:10px;color:#89a6d5;border:1px solid #dae5f8;background:var(--hover);border-radius:13px;transform:rotate(-13deg)}
 .empty-keys svg:last-child {transform:rotate(13deg)}
 .empty-keys svg:nth-child(2) {width:60px;height:60px;padding:15px;z-index:1;margin:0 -9px;transform:translateY(-6px);background:linear-gradient(150deg,#4d86ff,#1c4ab9);color:white;box-shadow:0 6px 15px #2156d329;border:0;border-radius:17px}
 .ops-empty p {line-height:1.9}
 .key-name {display:flex;align-items:center;gap:11px;white-space:normal;overflow-wrap:anywhere}
+.key-title {display:block;text-align:left;font-weight:600;overflow-wrap:anywhere}
+.key-title:hover {color:var(--blue)}
 .key-name .badge {height:35px;width:35px;border-radius:10px}
 .badge.skill {color:#6744ca;background:#f2efff}
 .badge.automation {background:#eef2f8;color:#506385}
 td:first-child {max-width:280px;min-width:145px}
 td:last-child {width:1px}
 th:last-child {text-align:center}
-.soon {color:#99570a;font-size:12px}
-.op-actions {gap:16px;justify-content:flex-end}
-.op-actions .link {min-height:34px}
-@container (max-width:800px) {
+.lifetime {display:flex;align-items:center;gap:6px}
+.lifetime.soon {color:#99570a}
+.meter {width:36px;height:4px;background:#e7edf6;border-radius:4px}
+.meter i {display:block;height:100%;min-width:2px;background:#5486e7;border-radius:4px}
+.soon .meter i {background:#df9932}
+.op-actions {gap:4px;justify-content:flex-end}
+.op-actions .link {min-height:32px;padding:0 7px;border-radius:7px}
+.op-actions .link:hover {background:var(--soft);text-decoration:none}
+.op-actions .link.danger:hover {background:#fff2f2}
+@container (max-width:880px) {
   .intro {align-items:flex-start;display:grid;gap:10px 14px;grid-template-columns:auto 1fr}
   .actions {grid-column:2;margin-left:0}
   .ops-scroll table,.ops-scroll tbody {display:block}
   .ops-scroll thead {display:none}
   .ops-scroll tr {display:grid;grid-template-columns:repeat(3,1fr);gap:12px;padding:15px}
   .ops-scroll td {padding:0;display:block;min-width:0;white-space:normal;font-size:13px}
-  .ops-scroll td:first-child,.ops-scroll td:last-child {grid-column:1/-1;width:auto;max-width:none}
+  .ops-scroll td:first-child,.ops-scroll td:last-child {grid-column:1/-1;width:auto;max-width:none;padding:0}
   .ops-scroll td[data-label]::before {content:attr(data-label);display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
   .op-actions {border-top:1px solid var(--subline);padding-top:6px;gap:23px}
 }
@@ -189,7 +197,8 @@ th:last-child {text-align:center}
   .ops-scroll tr {grid-template-columns:minmax(0,1fr)}
   .ops-scroll td[data-label] {display:flex;justify-content:space-between;gap:12px;text-align:right}
   .ops-scroll td[data-label]::before {flex-shrink:0}
-  .ops-line {gap:8px}
+  .lifetime {justify-content:flex-end}
+  .op-actions {gap:10px}
   .ops-empty {padding:45px 12px}
 }
 </style>

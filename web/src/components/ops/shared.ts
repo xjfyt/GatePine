@@ -3,13 +3,14 @@ import type { Context } from '../../types'
 
 export const roles = { admin: '管理员', operator: '运维人员', viewer: '观察者' }
 
+const dateOptions = {year:'numeric',month:'2-digit',day:'2-digit'} as const
+const shortFormat = new Intl.DateTimeFormat('zh-CN',dateOptions)
+const longFormat = new Intl.DateTimeFormat('zh-CN',{
+  ...dateOptions,hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',
+})
 export function dateTime(input?: string, short = false) {
-  if (!input || !Number.isFinite(Date.parse(input))) return '—'
-  const date = new Date(input)
-  return new Intl.DateTimeFormat('zh-CN', {
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    ...(short ? {} : { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }),
-  }).format(date)
+  const date = input ? Date.parse(input) : NaN
+  return Number.isFinite(date) ? (short ? shortFormat : longFormat).format(date) : '—'
 }
 
 export function matches(keyword: string, ...fields: string[]) {
