@@ -42,6 +42,40 @@ class Profiles(unittest.TestCase):
             with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 bench.parse(argv)
 
+    def test_linux_descriptor_sampling_is_opt_in_and_preserves_the_high_water_mark(self):
+        with patch.object(bench.sys, "platform", "linux"):
+            monitor = bench.Monitor(bench.parse(["--profile", "quick", "--sample-fds"]))
+        child, output = Mock(pid=982), io.StringIO()
+        child.poll.return_value = None
+        with patch.object(bench, "memory", return_value=14), contextlib.redirect_stderr(output), \
+                patch.object(bench, "open_fds", side_effect=[12, 14, 42, 16]) as count:
+            plain = bench.Monitor(bench.parse([]))
+            plain.sample(child, "load")
+            self.assertNotIn("lastOpenFds", plain.summary())
+            for phase in ("baseline", "baseline", "load", "idle"):
+                monitor.sample(child, phase)
+        self.assertEqual(count.call_count, 4)
+        count.assert_called_with(982)
+        self.assertEqual([json.loads(p)["openFds"] for p in output.getvalue().splitlines()],
+                         [12, 14, 42, 16])
+        summary = monitor.summary()
+        self.assertEqual((summary["baselineOpenFds"], summary["peakSampledOpenFds"],
+                          summary["lastOpenFds"]), (14, 42, 16))
+
+    def test_descriptor_sampling_does_not_silently_substitute_zero(self):
+        with patch.object(bench.sys, "platform", "darwin"), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                bench.parse(["--sample-fds"])
+        with patch.object(bench.sys, "platform", "linux"):
+            monitor = bench.Monitor(bench.parse(["--sample-fds"]))
+        child = Mock()
+        child.poll.return_value = None
+        with patch.object(bench, "memory", return_value=10), \
+                patch.object(bench, "open_fds", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                monitor.sample(child, "idle")
+        self.assertIsNone(monitor.summary()["lastOpenFds"])
+
     def test_monitor_stops_over_budget_and_reports_sample(self):
         args = bench.parse(["--profile", "quick", "--stop-rss-mib", "100"])
         monitor = bench.Monitor(args)

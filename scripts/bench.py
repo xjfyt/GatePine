@@ -38,6 +38,12 @@ PROFILES = {
 }
 
 
+def open_fds(pid):
+    """Count the child process's descriptors without reading their targets."""
+    with os.scandir(f"/proc/{pid}/fd") as entries:
+        return sum(1 for _ in entries)
+
+
 class Monitor:
     """No locks or exceptions inside signal handlers, including during child creation."""
 
@@ -49,6 +55,7 @@ class Monitor:
         self.samples = 0
         self.cycle = 0
         self.peak = self.max_gap = 0
+        self.last_fds = self.peak_fds = self.baseline_fds = None
 
     def interrupt(self, sig, _):
         self.signal = sig
@@ -72,6 +79,11 @@ class Monitor:
         self.check()
         check(proc.poll() is None, f"gateway exited during {phase}")
         rss = memory(proc.pid)
+        if self.args.sample_fds:
+            self.last_fds = open_fds(proc.pid)
+            self.peak_fds = max(self.last_fds, self.peak_fds or 0)
+            if phase == "baseline":
+                self.baseline_fds = self.last_fds
         now, wall = time.monotonic(), time.time()
         if self.samples:
             # Some hosts suspend the monotonic clock while asleep.
@@ -80,16 +92,22 @@ class Monitor:
         self.samples += 1
         self.peak = max(self.peak, rss)
         if self.args.profile:
-            print(json.dumps({"cycle": self.cycle, "phase": phase,
-                              "elapsedSeconds": round(now - self.started, 3), "rssMiB": rss}),
-                  file=sys.stderr, flush=True)
+            point = {"cycle": self.cycle, "phase": phase,
+                     "elapsedSeconds": round(now - self.started, 3), "rssMiB": rss}
+            if self.args.sample_fds:
+                point["openFds"] = self.last_fds
+            print(json.dumps(point), file=sys.stderr, flush=True)
             check(rss <= self.args.stop_rss_mib, f"sampled RSS {rss} MiB exceeds stop threshold")
         return rss
 
     def summary(self):
-        return {"samples": self.samples, "peakSampledRssMiB": self.peak,
+        data = {"samples": self.samples, "peakSampledRssMiB": self.peak,
                 "longestGapSeconds": round(self.max_gap, 3),
                 "elapsedSeconds": round(time.monotonic() - self.started, 3)}
+        if self.args.sample_fds:
+            data.update(baselineOpenFds=self.baseline_fds, peakSampledOpenFds=self.peak_fds,
+                        lastOpenFds=self.last_fds)
+        return data
 
 
 def assess(args, cycles, monitor):
@@ -377,6 +395,9 @@ def run(args, monitor, results):
             if args.drain:
                 idle(proc, args.drain, args.sample_every, monitor, "drain")
             cycle["idleRssMiB"] = idle(proc, args.idle, args.sample_every, monitor, "idle")
+            if args.sample_fds:
+                cycle["idleEndOpenFds"] = monitor.last_fds
+            cycle["revision"] = work.revision
             cycle["cycle"] = n
             cycle["elapsedSeconds"] = monitor.summary()["elapsedSeconds"]
             results.append(cycle)
@@ -401,6 +422,7 @@ def parse(argv=None):
     p.add_argument("--binary", type=Path, default=ROOT / "target/release/gatepine")
     p.add_argument("--duration", "--seconds", type=float, help="seconds per load cycle")
     p.add_argument("--cycles", type=int)
+    p.add_argument("--sample-fds", action="store_true", help="also count open descriptors via Linux /proc")
     p.add_argument("--concurrency", type=int, help="workers (default 8, profiles 2)")
     p.add_argument("--rate", type=int, help="aggregate load RPS ceiling (default unlimited, profiles 100)")
     p.add_argument("--publish-every", type=float, help="seconds between swaps, 0 disables")
@@ -414,6 +436,8 @@ def parse(argv=None):
     group.add_argument("--max-idle-mib", type=float, help="idle median limit after warmup (default 64)")
     group.add_argument("--max-growth-mib", type=float, help="idle window growth limit (default 8)")
     args = p.parse_args(argv)
+    if args.sample_fds and sys.platform != "linux":
+        p.error("--sample-fds requires Linux /proc")
     for name, default in PROFILES.get(args.profile, DEFAULTS).items():
         if getattr(args, name) is None:
             setattr(args, name, default)
