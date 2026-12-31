@@ -6,11 +6,12 @@
 > - `src/runtime.rs`、`src/admin.rs` — 预览、资源准备、发布及恢复
 > - `src/stream.rs`、`src/policy.rs` — 四层会话和 HTTP 策略
 > - `src/acl.rs`、`src/routing/validation.rs` — 服务访问名单、备注、重写和重定向校验
+> - `src/routing/redirect.rs`、`src/policy/validate.rs` — 同站重定向的查询串与响应头限制
 > - `src/acl/trusted.rs`、`src/pool/limits.rs`、`src/policy/consumer.rs` — 可信代理、服务并发与调用方额度
 > - `examples/mixed-site.json` — 本机 HTTP、TCP、UDP 组合示例
 >
 > **维护提示** — 修改配置字段、匹配优先级、默认值、资源校验或示例端口时同步核对
-> **最后验证** — 2027-01-01（macOS ARM64 独立实例实测混合站点、四层回包和配置恢复。另用回环请求核对可信代理、服务限额、业务密钥与调用方额度。稳定灰度与节点保持按配置模型核对。回源 Host 在 macOS ARM64 和 Linux x86_64 真实回环核对 5 种选择）
+> **最后验证** — 2027-01-01（macOS ARM64 独立实例实测混合站点、四层回包和配置恢复。另用回环请求核对可信代理、服务限额、业务密钥与调用方额度。稳定灰度、节点保持和同站重定向保留查询串已在隔离实例复验。回源 Host 在 macOS ARM64 和 Linux x86_64 真实回环核对 5 种选择）
 
 ## 一、配置的提交单位
 
@@ -163,7 +164,7 @@ SSH、数据库和缓存使用 `tcp` 服务。为每个独立入口建立监听�
 |---|---|
 | `proxy` | 使用 `serviceId` 选择服务。后端返回的 404 会传给客户端，不会再转到前端首页 |
 | `static` | `mount` 是数据目录中 `sites/` 下的相对目录。Unix 上只读访问，禁止隐藏目录和符号链接，仅接受 GET 与 HEAD |
-| `redirect` | `redirect` 指定站内绝对路径或 HTTP(S) 网址，`redirectCode` 指定状态码。缺省或 0 使用 307 |
+| `redirect` | `redirect` 指定站内绝对路径或 HTTP(S) 网址，`redirectCode` 缺省或 0 使用 307。仅站内路径可启用 `redirectKeepQuery` 保留请求查询串 |
 | `ai` | 挂载[模型接口](./03-ai-gateway.md)，自动移除入口前缀。需绑定业务密钥策略和至少一个部署，在部署里选择服务。禁用其他动作、查询条件和路径改写 |
 | `aggregate` | [并行读取 JSON](./07-aggregate.md)，须用精确域名或 IP、精确路径、单一 GET 及业务认证。2 至 4 个固定源分别在服务的 `aggregatePaths` 中授权。空许可列表禁止聚合读取，不影响普通代理 |
 
@@ -200,7 +201,19 @@ HTTP(S) 路由的 `requestId` 默认关闭。开启后，每个命中该路由�
 
 `rewritePrefix` 仅适用于 HTTP 代理，与 `stripPrefix: true` 互斥。目标前缀需为规范路径，除 `/` 外不以斜杠结尾。请求恰好等于匹配前缀时，去前缀得到 `/`，替换则得到目标前缀本身。静态路由只能选择保留或去除前缀。
 
-若要浏览器改用另一个地址，选择 `redirect` 动作。可用状态码为 301、302、303、307、308。网关把配置的固定地址写入 `Location`，不自动追加原路径尾部或原查询串。地址最多 8192 字节，使用可见 ASCII 字符，中文需按 URL 编码。禁用 `//host` 形式、反斜杠及含用户凭据的绝对网址。
+若要浏览器改用另一个地址，选择 `redirect` 动作。可用状态码为 301、302、303、307、308。默认把配置的固定地址写入 `Location`，不追加原路径尾部或原查询串。地址最多 8192 字节，使用可见 ASCII 字符，中文需按 URL 编码。禁用 `//host` 形式、反斜杠及含用户凭据的绝对网址。
+
+需要给 `/api` 补尾斜杠并保留查询参数时，可在原有 `/api` 前缀代理旁加一条精确路由。请求 `/api?tag=a&tag=b` 会收到指向 `/api/?tag=a&tag=b` 的 301，`/api/` 和 `/api/items` 仍由前缀代理处理。
+
+```json
+{
+  "id": "api-slash", "listenerId": "web", "host": "portal.example.org",
+  "pathPrefix": "/api", "exactPath": true, "action": "redirect",
+  "redirect": "/api/", "redirectCode": 301, "redirectKeepQuery": true
+}
+```
+
+`redirectKeepQuery` 为布尔值，默认 `false`，关闭时配置响应省略此字段。启用时，`action` 必须为 `redirect`，目标必须是以单个 `/` 开头且不含 `?` 或 `#` 的合法站内绝对路径。即使域名相同也不能填写完整网址。绑定的策略不得通过 `responseHeaders` 覆盖 `Location`，原有 `removeResponseHeaders` 禁止移除该头的限制也适用。精确路由独立绑定策略，需按站点要求设置 `policyIds`。只在目标允许接收全部查询参数时启用，空查询和长度限制见[流量处理](../04-modules/01-data-plane.md)。
 
 ### 2、给 HTTP 路由绑定访问策略
 

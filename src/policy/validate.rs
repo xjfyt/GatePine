@@ -290,6 +290,17 @@ pub fn validate(config: &Config) -> Result<()> {
             let (p, cors) = index
                 .get(id.as_str())
                 .ok_or_else(|| anyhow::anyhow!("路由 {} 缺失策略 {id}", route.id))?;
+            // Removal is already forbidden by headers_ok. A replacement would
+            // bypass the same-site target and add a Location even on 400/414.
+            ensure!(
+                !route.redirect_keep_query
+                    || !p
+                        .response_headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case("location")),
+                "路由 {} 已启用 redirectKeepQuery，策略 {id} 不能覆盖响应头 Location",
+                route.id
+            );
             if let Some(binding) = &p.plugin {
                 ensure!(!has_plugin, "路由 {} 仅允许一个本机插件", route.id);
                 ensure!(

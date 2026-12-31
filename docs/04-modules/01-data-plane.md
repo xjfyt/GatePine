@@ -7,6 +7,7 @@
 > - `src/acl/trusted.rs`、`src/policy/consumer.rs` — 前置代理来源解析、业务凭据与请求计数
 > - `src/pool/limits.rs`、`src/proxy/guarded.rs` — 服务在途限制和响应体空闲超时
 > - `src/routing.rs` — 域名、完整路径段和请求条件匹配
+> - `src/routing/redirect.rs`、`src/routing/simulation/decisions.rs`、`tests/test_http_features.py` — 同站重定向与试算的查询串校验和边界
 > - `src/policy.rs` — IP、速率、请求体、跨域、凭据与头处理
 > - `src/tls.rs` — 证书索引与 HTTPS 终止
 > - `src/proxy.rs`、`src/proxy/client.rs`、`src/proxy/headers.rs` — 上游协议、主机选择、转发与重试
@@ -19,7 +20,7 @@
 > - `src/metrics.rs`、`src/metrics/targets.rs`、`src/web/grpc.rs`、`src/llm.rs` — 分钟、会话、RPC、接口与可选推理统计
 >
 > **维护提示** — 修改选路顺序、协议适配、策略、回源、缓冲或超时后复核
-> **最后验证** — 2027-01-01（macOS ARM64、Linux x86_64 和 Linux ARM64 本地回环核对分块响应、取消和尾部计量。5 种回源 Host 选项另在 Linux x86_64 与 macOS ARM64 上验证，包括 `requestAuthority`、重试和 TLS。此前已核对来源热更新、调用方授权、并发隔离、上游空闲超时、四层与 WebSocket 计量和原生 gRPC 终态）
+> **最后验证** — 2027-01-01（macOS ARM64、Linux x86_64 和 Linux ARM64 本地回环核对分块响应、取消和尾部计量。5 种回源 Host 选项另在 Linux x86_64 与 macOS ARM64 上验证，包括 `requestAuthority`、重试和 TLS。同站重定向保留查询串已在 macOS ARM64 和 Linux x86_64 上回环验证。此前已核对来源热更新、调用方授权、并发隔离、上游空闲超时、四层与 WebSocket 计量和原生 gRPC 终态）
 
 ## 一、先确定协议边界
 
@@ -70,7 +71,11 @@
 | `/apiculture` | 进入根路由。文件缺失且明确接受 HTML 时才可能返回首页 |
 | `/assets/missing.js` | 文件缺失返回 `404`，页面能捕获构建产物缺失 |
 
-如果将 `/api` 的去前缀改为 `rewritePrefix: "/v2"`，则 `/api` 回源为 `/v2`，`/api/orders?page=2` 回源为 `/v2/orders?page=2`。试算中的 `path` 只展示改写后的路径。重定向直接返回配置的 `Location`，状态码取 `redirectCode`，缺省或为 0 使用 307。试算结果中的跳转目标隐藏查询串和片段。
+如果将 `/api` 的去前缀改为 `rewritePrefix: "/v2"`，则 `/api` 回源为 `/v2`，`/api/orders?page=2` 回源为 `/v2/orders?page=2`。试算中的 `path` 只展示改写后的路径。
+
+重定向在路由策略放行后直接返回 `Location`，状态码取 `redirectCode`，缺省或为 0 使用 307。默认只发送固定目标。[同站重定向](../03-config/01-configuration.md)启用 `redirectKeepQuery` 后，网关只在配置的路径后追加 `?` 和非空原查询串，不拼入 Host 或其余路径。请求 `/api` 和 `/api?` 得到相同目标。即使路由使用了解码后的参数匹配，跳转仍保留原顺序、重复键、空值、无值键、加号以及百分号编码的大小写。
+
+保留查询串时，合成后的 `Location` 含分隔符最多 16384 字节，超出返回 `414`。查询串须符合 URI 查询语法，允许 `/` 与 `?`，百分号后须有两位十六进制数字，非 ASCII 字符须编码。格式或响应头值无效返回 `400`。两种失败都不带 `Location`，不尝试其他路由或上游。试算与草案对照仅在命中已启用的重定向时返回 `redirectKeepQuery: true`。分支给出跳转或拒绝原因与状态，试算目标隐藏查询串和片段，访问记录和指标也不记录请求查询串。
 
 ## 三、入站证书与策略
 

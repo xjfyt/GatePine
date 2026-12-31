@@ -5,6 +5,7 @@ use crate::{
     affinity::Key,
     model::{AffinitySource, Config, Listener, Policy, Route},
     policy,
+    routing::redirect,
 };
 use anyhow::{Context, Result};
 use axum::{
@@ -224,7 +225,7 @@ pub(super) fn evaluate<'a>(
     route: &'a Route,
     mut peer: Option<IpAddr>,
     req: &Request,
-    has_query: bool,
+    raw_query: Option<&str>,
 ) -> Result<Decision<'a>> {
     let web = matches!(listener.protocol.as_str(), "http" | "https");
     let mut primary = Branch {
@@ -297,7 +298,8 @@ pub(super) fn evaluate<'a>(
                 access: primary.check_service(cfg, peer, web, &item.service_id)?,
             });
         }
-        if primary.outcome == "pass" && crate::aggregate::invalid_request(req, has_query) {
+        if primary.outcome == "pass" && crate::aggregate::invalid_request(req, raw_query.is_some())
+        {
             primary.stop(
                 "deny",
                 Some(400),
@@ -343,7 +345,15 @@ pub(super) fn evaluate<'a>(
             }
         }
         match route.action.as_str() {
-            "redirect" => branch.stop("redirect", Some(redirect_code(route)), "在网关返回重定向"),
+            "redirect" => match redirect::query(route, raw_query) {
+                Ok(_) => branch.stop("redirect", Some(redirect_code(route)), "在网关返回重定向"),
+                Err(StatusCode::URI_TOO_LONG) => branch.stop(
+                    "deny",
+                    Some(414),
+                    format!("重定向目标超过 {} 字节", redirect::MAX_LOCATION_BYTES),
+                ),
+                Err(_) => branch.stop("deny", Some(400), "查询串格式无效，不能生成重定向目标"),
+            },
             "static" => branch.online_checks.push("实际文件、目录索引与站点回退"),
             "ai" => branch
                 .online_checks

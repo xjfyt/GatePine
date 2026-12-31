@@ -730,12 +730,18 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
                     reply
                 }
                 "static" => files::serve(&rt.sites, route, req).await,
-                "redirect" => (
-                    StatusCode::from_u16(routing::redirect_code(route))
-                        .unwrap_or(StatusCode::TEMPORARY_REDIRECT),
-                    [(LOCATION, route.redirect.as_str())],
-                )
-                    .into_response(),
+                "redirect" => match routing::redirect::location(route, req.uri().query()) {
+                    Ok(target) => (
+                        StatusCode::from_u16(routing::redirect_code(route))
+                            .unwrap_or(StatusCode::TEMPORARY_REDIRECT),
+                        [(LOCATION, target)],
+                    )
+                        .into_response(),
+                    Err(status) => {
+                        log.trace.reason = "invalid_request";
+                        status.into_response()
+                    }
+                },
                 _ => StatusCode::NOT_FOUND.into_response(),
             }
         }

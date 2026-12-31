@@ -164,6 +164,10 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 
 仅 `action=redirect` 可指定非零 `redirectCode`。支持 `301`、`302`、`303`、`307`、`308`，省略或设置 `0` 时实际返回 `307`。`POST /simulate` 命中重定向时，管理接口仍返回 `200`，响应体额外包含实际生效的 `redirectCode`。其余动作和未命中时省略该字段。试算的 `target` 隐去重定向地址中的查询串与片段。将接口定义中的试算请求路径改为 `/old`，可验证 `legacy` 路由返回 `redirectCode=308`、`target=/api/items`。
 
+需要[同站补尾斜杠](../03-config/01-configuration.md)时，可为重定向路由显式设置 `redirectKeepQuery=true`。默认关闭，关闭时读取配置和试算均省略该字段。启用后要求目标是以单个 `/` 开头、不含 `?` 或 `#` 的站内绝对路径，策略不得覆盖或移除 `Location`。业务请求的非空查询串原样附加，保留重复参数、顺序和编码。合成的响应头值超过 16,384 字节返回 414，查询串字符或百分号编码不合法返回 400。两种情况都不发重定向。
+
+试算或比较命中这类路由时，`redirectCode` 和 `redirectKeepQuery` 描述配置。实际判定见 `branches[].outcome` 和 `status`，可能因校验或策略提前结束。试算的 `target` 不回显查询内容。如需验证重复参数及原始编码，在 `path` 后写完整查询串，避免使用会合并同名键的 `query` 对象。
+
 灰度只适用于 HTTP(S) 的 `proxy` 动作。假设 `web` 已监听 HTTP，`app` 和 `trial` 是两个已存在的 HTTP 类服务，下面的路由让每个匹配请求有 10% 概率选择 `trial`。
 
 ```json

@@ -178,10 +178,13 @@ fn explain(cfg: &Config, listener: &Listener, req: &Sample) -> Result<Value> {
     }
     if route.action == "redirect" {
         reasons.push(format!("重定向动作配置为 HTTP {}", redirect_code(route)));
+        if route.redirect_keep_query {
+            reasons.push("同站重定向保留非空原查询串".into());
+        }
     }
     // The synthetic request carries headers only. Even a trailing '?' is a query.
-    let has_query = !query.is_empty() || req.path.contains('?');
-    let decision = decisions::evaluate(cfg, listener, route, peer, &request, has_query)?;
+    let raw_query = (!query.is_empty() || req.path.contains('?')).then_some(query.as_str());
+    let decision = decisions::evaluate(cfg, listener, route, peer, &request, raw_query)?;
     if let Some(plan) = &route.aggregate {
         reasons.push(format!(
             "聚合 {} 个源，所有源都须允许此来源，包括可选源",
@@ -235,6 +238,9 @@ fn explain(cfg: &Config, listener: &Listener, req: &Sample) -> Result<Value> {
     }
     if route.action == "redirect" {
         result["redirectCode"] = redirect_code(route).into();
+        if route.redirect_keep_query {
+            result["redirectKeepQuery"] = true.into();
+        }
     }
     if route.canary_percent > 0 {
         result["canaryServiceId"] = route.canary_service_id.as_str().into();
@@ -325,8 +331,53 @@ mod tests {
             let result = simulate(req).unwrap();
             assert_eq!(result["target"], "https://www.example.org/app");
             assert_eq!(result["redirectCode"], effective);
+            assert!(result.get("redirectKeepQuery").is_none());
             assert!(!result.to_string().contains("hidden"));
             assert!(!result.to_string().contains("#state"));
+        }
+    }
+
+    #[test]
+    fn redirect_query_comparison_distinguishes_policy_and_result_without_revealing_input() {
+        let mut input = example();
+        let mut config = input.as_object_mut().unwrap().remove("config").unwrap();
+        config["routes"][0] = json!({
+            "id":"local","listenerId":"web","host":"demo.example.org","pathPrefix":"/api",
+            "action":"redirect","redirect":"/new/","redirectCode":301
+        });
+        let active = serde_json::from_value(config.clone()).unwrap();
+        config["routes"][0]["redirectKeepQuery"] = json!(true);
+        let mut samples = Vec::new();
+        for path in ["/api", "/api?", "/api?x=hidden&x=2", "/api?x=hidden%g0"] {
+            input["path"] = json!(path);
+            input["query"] = json!({});
+            samples.push(input.clone());
+        }
+        input["path"] = json!("/api?x=hidden");
+        input["query"] = json!({"extra":"+".repeat(6000)});
+        samples.push(input);
+        let result = compare(
+            json!({"baseRevision":2,"config":config,"samples":samples}),
+            2,
+            &active,
+        )
+        .unwrap();
+        assert!(!result.to_string().contains("hidden"));
+        let rows = result["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        for (row, status) in rows.iter().zip([301, 301, 301, 400, 414]) {
+            assert_eq!(row["changed"], true);
+            assert!(row["before"].get("redirectKeepQuery").is_none());
+            assert_eq!(row["before"]["branches"][0]["status"], 301);
+            let after = &row["after"];
+            assert_eq!(after["redirectKeepQuery"], true);
+            assert_eq!(after["target"], "/new/");
+            assert_eq!(after["path"], "/api");
+            assert_eq!(after["branches"][0]["status"], status);
+            assert_eq!(
+                after["branches"][0]["outcome"],
+                if status == 301 { "redirect" } else { "deny" }
+            );
         }
     }
 

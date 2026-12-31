@@ -7,6 +7,7 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
+pub(crate) mod redirect;
 mod simulation;
 mod validation;
 pub use simulation::{compare, simulate};

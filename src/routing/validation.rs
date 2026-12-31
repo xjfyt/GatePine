@@ -360,6 +360,14 @@ fn check_route(r: &Route, proto: &str, services: &HashMap<&str, &str>) -> Result
             || (r.action == "redirect" && matches!(r.redirect_code, 301 | 302 | 303 | 307 | 308)),
         "路由 {id} 的 redirectCode 仅用于重定向，支持 301、302、303、307 或 308"
     );
+    ensure!(
+        !r.redirect_keep_query
+            || (r.action == "redirect"
+                && r.redirect.starts_with('/')
+                && !r.redirect.starts_with("//")
+                && !r.redirect.contains(['?', '#'])),
+        "路由 {id} 的 redirectKeepQuery 仅用于重定向到不含查询串和片段的站内绝对路径"
+    );
     if web || proto == "tls" {
         ensure!(site(&r.host), "路由 {id} 需要明确的域名、单标签泛域名或 *");
     } else {

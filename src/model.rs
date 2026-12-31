@@ -304,6 +304,8 @@ pub struct Route {
         skip_serializing_if = "Option::is_none"
     )]
     pub aggregate: Option<Box<Aggregate>>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub redirect_keep_query: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]

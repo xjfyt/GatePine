@@ -1374,10 +1374,11 @@ components:
         aggregate: {$ref: '#/components/schemas/SimulationAggregate'}
         path: {type: string, description: 改写后的路径，四层路由或未命中时为空}
         reasons: {$ref: '#/components/schemas/Strings'}
-        redirectCode: {type: integer, enum: [301, 302, 303, 307, 308], description: 仅命中重定向时返回实际生效的状态码}
+        redirectCode: {type: integer, enum: [301, 302, 303, 307, 308], description: 仅命中重定向时返回配置生效的状态码。实际分支可能提前拒绝}
+        redirectKeepQuery: {type: boolean, const: true, description: 仅在命中启用此项的重定向路由时返回。target 始终隐去查询串和片段}
       if: {properties: {action: {const: redirect}}}
       then: {required: [redirectCode]}
-      else: {not: {required: [redirectCode]}}
+      else: {not: {anyOf: [{required: [redirectCode]}, {required: [redirectKeepQuery]}]}}
       dependentRequired:
         canaryServiceId: [canaryPercent]
         canaryPercent: [canaryServiceId]
@@ -1752,13 +1753,27 @@ components:
           description: HTTP(S) 代理替换匹配前缀，空值关闭。要求规范路径，除根外不能以斜杠结尾，与 stripPrefix 互斥
         mount: {type: string, description: sites 根目录下的相对目录}
         spa: {type: boolean, default: false}
-        redirect: {type: string, description: HTTP(S) URL 或站内绝对路径}
+        redirect: {type: string, maxLength: 8192, description: HTTP(S) URL 或站内绝对路径。只能包含可见 ASCII 字符}
+        redirectKeepQuery:
+          type: boolean
+          default: false
+          description: |
+            仅对站内绝对路径的重定向保留非空原始查询串。目标以单个斜杠开头，不能含查询串或片段。
+            不得用策略覆盖 Location。查询串格式不合法返回 400，合成后的 Location 超过 16384 字节返回 414。
+            未启用时配置响应省略此字段。
         redirectCode: {type: integer, enum: [0, 301, 302, 303, 307, 308], default: 0, description: 重定向时 0 代表 307，其他动作只允许 0}
         policyIds: {type: array, maxItems: 16, uniqueItems: true, items: {$ref: '#/components/schemas/Id'}}
         idleSeconds: {type: integer, minimum: 0, maximum: 31536000}
       if: {required: [rewritePrefix], properties: {rewritePrefix: {minLength: 1}}}
       then: {properties: {action: {const: proxy}, stripPrefix: {const: false}}}
       allOf:
+        - if: {required: [redirectKeepQuery], properties: {redirectKeepQuery: {const: true}}}
+          then:
+            required: [redirect]
+            properties:
+              action: {const: redirect}
+              redirect:
+                pattern: '^/(?!/)(?!.*[?#\\])[!-~]*$'
         - if: {required: [aggregate]}
           then: {properties: {action: {const: aggregate}}}
         - if: {required: [canaryServiceId], properties: {canaryServiceId: {minLength: 1}}}

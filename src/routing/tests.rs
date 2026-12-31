@@ -198,6 +198,51 @@ fn rewrite_and_redirect_constraints_are_enforced_on_publish() {
 }
 
 #[test]
+fn redirect_query_is_a_strict_opt_in_for_valid_local_paths() {
+    for input in [json!({}), json!({"redirectKeepQuery":false})] {
+        let route: Route = serde_json::from_value(input).unwrap();
+        assert!(!route.redirect_keep_query);
+        assert!(json!(route).get("redirectKeepQuery").is_none());
+    }
+    for value in [json!(null), json!("true"), json!(1)] {
+        assert!(serde_json::from_value::<Route>(json!({"redirectKeepQuery":value})).is_err());
+    }
+    let mut cfg = web(vec![site("app", "*", "/api")]);
+    cfg.routes[0].redirect_keep_query = true;
+    assert!(validate(&cfg).is_err());
+    cfg.routes[0].service_id.clear();
+    cfg.routes[0].action = "redirect".into();
+    for target in [
+        "/",
+        "/api/",
+        "/%E6%9D%BE/%3F%23",
+        &format!("/{}", "x".repeat(8191)),
+    ] {
+        cfg.routes[0].redirect = target.into();
+        validate(&cfg).unwrap();
+        assert_eq!(json!(cfg.routes[0])["redirectKeepQuery"], true);
+    }
+    for target in [
+        "",
+        "relative",
+        "http://example.org",
+        "https://example.org/api/",
+        "//site",
+        "/\\site",
+        "/a//b",
+        "/?",
+        "/#fragment",
+        "/%2F",
+        "/%2e%2e/",
+        "/%FF",
+        &format!("/{}", "x".repeat(8192)),
+    ] {
+        cfg.routes[0].redirect = target.into();
+        assert!(validate(&cfg).is_err(), "{target}");
+    }
+}
+
+#[test]
 fn service_and_route_notes_are_single_line_unicode_and_bounded() {
     let mut cfg = web(vec![site("app", "*", "/")]);
     let note = "订单".repeat(256);

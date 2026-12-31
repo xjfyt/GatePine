@@ -105,6 +105,28 @@ fn headers_follow_binding_order_and_connection_cannot_erase_policy() {
 }
 
 #[test]
+fn retaining_a_redirect_query_requires_control_of_location_in_every_response() {
+    let mut c = fixture(vec![policy("first"), policy("second")]);
+    c.routes[0].action = "redirect".into();
+    c.routes[0].redirect = "/new".into();
+    c.policies[1]
+        .response_headers
+        .insert("LoCaTion".into(), "/fixed".into());
+    validate(&c).unwrap();
+    c.routes[0].redirect_keep_query = true;
+    assert!(validate(&c).unwrap_err().to_string().contains("Location"));
+    c.policies[1].response_headers.clear();
+    c.policies[0]
+        .request_headers
+        .insert("Location".into(), "/hint".into());
+    validate(&c).unwrap();
+    c.policies[0]
+        .remove_response_headers
+        .push("LOcAtion".into());
+    assert!(validate(&c).is_err());
+}
+
+#[test]
 fn business_key_required_once_and_consumed() {
     let mut fields = HeaderMap::new();
     assert_eq!(
