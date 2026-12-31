@@ -28,6 +28,10 @@ else:
 OBSERVED = "passthrough"
 RAW = "raw"
 PROXIES = (OBSERVED, RAW)
+PROXY_HEADS = {
+    "utf8": "松林小径穿过河谷，沿岸有三座木桥。🌲 午后转晴，适合步行。🥾 ",
+    "escaped": '松林站的记录写着 "已完成"，文件路径为 C:\\reports\\daily.json。\n',
+}
 # Keep historical "all" campaigns comparable. Extra controls are opt-in.
 MODES = ("chat", "responses", OBSERVED)
 CALLS = ("tools-args", "tools-snapshot")
@@ -59,11 +63,15 @@ def parse(argv=None):
     parser.add_argument("--streams", type=int, help="concurrent streams per mode (default 32)")
     parser.add_argument("--cycles", type=int, default=1, help="successive rounds per process (1..20)")
     parser.add_argument("--head-kib", type=int, help="first delta in KiB (default text 248, proxy 60, arguments 1)")
+    parser.add_argument("--proxy-head", choices=PROXY_HEADS, default=argparse.SUPPRESS,
+                        help="raw or passthrough only. Budget the content after JSON escaping.")
     parser.add_argument("--steady", action="store_true", help="no slow readers, swap or cancellations")
     parser.add_argument("--idle", type=int, default=2, help="seconds after drain")
     parser.add_argument("--stop-rss-mib", type=int, default=256)
     parser.add_argument("--stop-open-fds", type=int, help="optional Linux descriptor ceiling")
     args = parser.parse_args(argv)
+    if hasattr(args, "proxy_head") and args.mode not in PROXIES:
+        parser.error("--proxy-head requires --mode raw or --mode passthrough")
     if args.duration is None:
         args.duration = 2 if args.quick else 180
     if args.streams is None:
@@ -112,6 +120,13 @@ def config(port, upstream, mode, streams, swapped=False):
 
 def encoded(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def proxy_text(pattern, size):
+    # Each unit is complete UTF-8. Count escaped bytes excluding the enclosing quotes.
+    unit = PROXY_HEADS[pattern]
+    count, tail = divmod(size, len(encoded(unit)) - 2)
+    return unit * count + "x" * tail
 
 
 def tool_request():
@@ -356,6 +371,27 @@ def summary(rows):
             "postWarmup": trend}
 
 
+def process_cost(pid):
+    """Optional cumulative counters, scoped to this one Linux gateway process."""
+    metrics = {}
+    directory = Path("/proc") / str(pid)
+    try:
+        # Field 2 (comm) may contain spaces and parentheses. Split after it.
+        fields = (directory / "stat").read_bytes().rsplit(b")", 1)[1].split()
+        ticks = int(fields[11]) + int(fields[12])
+        metrics["processCpuSeconds"] = round(ticks / os.sysconf("SC_CLK_TCK"), 6)
+    except (IndexError, OSError, ValueError, ZeroDivisionError):
+        pass
+    try:
+        for row in (directory / "status").read_bytes().splitlines():
+            if row.startswith(b"VmHWM:"):
+                metrics["processHighWaterMiB"] = round(int(row.split()[1]) / 1024, 3)
+                break
+    except (IndexError, OSError, ValueError):
+        pass
+    return metrics
+
+
 def driver_memory():
     """Separate the fixture's RSS from the gateway and optional bounded cgroup."""
     values = {"driverRssMiB": bench.memory(os.getpid())}
@@ -431,14 +467,19 @@ class Round:
         self.call = mode in CALLS
         self.nonces = set()
         self.head_kib = args.head_kib or (1 if self.call else 60 if self.proxy else 248)
-        prefix = '{"value":"松' if self.call else "松"
-        self.text = prefix + "x" * (1024 * self.head_kib - len(prefix.encode()))
+        if hasattr(args, "proxy_head"):
+            self.text = proxy_text(args.proxy_head, 1024 * self.head_kib)
+        else:
+            prefix = '{"value":"松' if self.call else "松"
+            self.text = prefix + "x" * (1024 * self.head_kib - len(prefix.encode()))
         if self.call:
             size = 1024 * self.head_kib + 3 * self.ticks + 2
             padding = ARG_BYTES - size if mode == "tools-snapshot" else 0
             self.close_args = "z" * padding + '"}'
             self.argument_bytes = size + padding
         self.head = delta(mode, self.text)
+        if self.proxy:
+            check(len(self.head) == len(delta(mode, "")) + 1024 * self.head_kib, "wrong proxy head size")
         self.cancel_tick = self.ticks * 2 // 3
         self.cancel = set() if args.steady else set(range(7, self.n, 8))
         self.slow = set() if args.steady else set(range(3, self.n, 8))
@@ -632,6 +673,7 @@ class Round:
         if self.args.mode in ("tools", *TOOLS):
             point.update(driver_memory())
         if sys.platform.startswith("linux"):
+            point.update(process_cost(self.proc.pid))
             point["openFds"] = bench.open_fds(self.proc.pid)
             self.peak_fds = max(self.peak_fds or 0, point["openFds"])
         print(json.dumps(point), file=sys.stderr, flush=True)

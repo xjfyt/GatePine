@@ -89,6 +89,42 @@ class Limits(unittest.TestCase):
         self.assertEqual(bench.delta("raw", "松"), bench.delta("passthrough", "松"))
         self.assertEqual(bench.ending("raw"), bench.ending("passthrough"))
 
+    def test_linux_process_counters_exclude_child_cpu_and_handle_missing_fields(self):
+        stat = b"123 (gateway (testing) 3) S 0 0 0 0 0 0 0 0 0 0 120 45 40 50 0"
+        status = b"VmRSS: 123 kB\nVmHWM:\t6144 kB\n"
+        with patch.object(Path, "read_bytes", side_effect=[stat, status]), \
+                patch.object(os, "sysconf", return_value=100):
+            self.assertEqual(bench.process_cost(123),
+                             {"processCpuSeconds": 1.65, "processHighWaterMiB": 6.0})
+        with patch.object(Path, "read_bytes", side_effect=[b"truncated", OSError()]):
+            self.assertEqual(bench.process_cost(123), {})
+        with patch.object(Path, "read_bytes", side_effect=[OSError(), status]):
+            self.assertEqual(bench.process_cost(123), {"processHighWaterMiB": 6.0})
+
+    def test_proxy_head_profiles_keep_the_wire_budget(self):
+        for mode in bench.PROXIES:
+            default = bench.parse(["--mode", mode])
+            self.assertNotIn("proxy_head", vars(default))
+            work = bench.Round(default, mode, None, None, None, Mock())
+            self.assertEqual(work.text, "松" + "x" * (60 * 1024 - 3))
+        for mode in ("all", "chat", "responses", "tools", *bench.TOOLS):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                bench.parse(["--mode", mode, "--proxy-head", "utf8"])
+        for pattern, markers in (("utf8", ("🌲".encode(),)), ("escaped", (b'\\"', b'\\\\', b'\\n'))):
+            for size in (1, 60, 63):
+                heads = []
+                for mode in bench.PROXIES:
+                    args = bench.parse(["--mode", mode, "--head-kib", str(size), "--proxy-head", pattern])
+                    work = bench.Round(args, mode, None, None, None, Mock())
+                    heads.append(work.head)
+                    for marker in markers:
+                        self.assertIn(marker, work.head)
+                    self.assertEqual(len(work.head), len(bench.delta(mode, "")) + size * 1024)
+                    self.assertLess(len(work.head), 64 * 1024)
+                    data = json.loads(work.head.removeprefix(b"data: "))
+                    self.assertEqual(data["choices"][0]["delta"]["content"], work.text)
+                self.assertEqual(*heads)
+
 
 class Tools(unittest.TestCase):
     def test_driver_and_limited_cgroup_do_not_override_gateway_rss(self):
@@ -423,6 +459,21 @@ class LocalGateway(unittest.TestCase):
             self.assertGreater(row["traffic"]["bytesOut"], 8 * 60 * 1024)
             self.assertGreater(row["traffic"]["bytesIn"], 0)
         self.assertEqual(result["runs"][0]["traffic"], result["runs"][1]["traffic"])
+
+    def test_proxy_escaped_text_preserves_traffic_and_usage(self):
+        totals = []
+        for mode in bench.PROXIES:
+            rc, result, _ = self.run_fixture("--mode", mode, "--head-kib", "63", "--proxy-head", "escaped")
+            self.assertEqual(rc, 0, result.get("error"))
+            self.assertEqual(result["parameters"]["proxy_head"], "escaped")
+            row, = result["runs"]
+            totals.append(row["traffic"])
+            if mode == bench.RAW:
+                self.assertIsNone(row["llm"])
+            else:
+                usage = row["llm"]
+                self.assertEqual((usage["usageSamples"], usage["inputTokens"], usage["outputTokens"]), (7, 77, 49))
+        self.assertEqual(*totals)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux /proc")
     def test_descriptor_ceiling_stops_before_load(self):

@@ -66,6 +66,23 @@ done
 
 单独评估 Responses 函数时，参考[函数参数长流对照](./17-stream-tools.md)。该组测量大定义、持续参数增量及大型终态的额外开销，仅在显式选择时运行。
 
+### 2、保持首段线上的字节数相同
+
+仅在单独选择 `raw` 或 `passthrough` 时指定 `--proxy-head`。默认样本由“松”和字母填充。选 `utf8` 重复中文和多字节表情，选 `escaped` 重复含引号、反斜杠和换行的文本。完整片段后的余数由 ASCII 字母补齐。摘要的 `parameters.proxy_head` 记录显式选择的样本名，使用默认样本时省略。
+
+`--head-kib` 控制首帧 JSON 字符串转义后的内容字节数，不计两端引号、外围字段与 SSE 行分隔符。解码后的字符串长度可不同。比较两种代理时使用相同的轮次、大小和样本。逐帧校验原样转发，另按模式核对观察到的计量。下面的短测只查验样本生成和转发，正式负载沿用上一节的时长与并发。
+
+```bash
+for pattern in utf8 escaped
+do
+  for mode in raw passthrough
+  do
+    python3 -B scripts/stream_bench.py --binary "$GATEPINE_TEST_BINARY" \
+      --quick --mode "$mode" --proxy-head "$pattern" --head-kib 63
+  done
+done
+```
+
 ## 三、同一进程反复建流和排空
 
 用 `--cycles` 指定每种模式的轮数，范围为 1 至 20，默认 1。可先用短轮次重复触发大帧分配，随后在相同条件下拉长每轮输出时间。示例为单一模式的 8 轮、每轮 128 路和约 30 秒短帧，空闲期 35 秒，总时长约 9 分钟。
@@ -87,6 +104,11 @@ TOKIO_WORKER_THREADS=2 python3 -B scripts/stream_bench.py \
 每个成功跑完的模式另有一行 `summaries`。先对照 `idleRssMiB`、`idleOpenFds` 的逐轮末值，再对照峰值和短帧阶段。非 Linux 的描述符序列为 `null`。首轮作为预热，至少 7 轮时 `postWarmup` 分别列出随后最早 3 轮与最后 3 轮的中位数及后者减前者的差。更短的测试只给逐轮值，`postWarmup` 为 `null`。持续抬升需要在相同负载下重复验证，并分别用 `--steady` 和 `--head-kib 1` 对照换版、取消与大帧影响。单轮高位、三轮中位数持平及样本全部通过都无法单独判定是否存在泄漏。
 
 ## 四、如何判断结果
+
+Linux 若可读取进程计数，每次采样还包含下列可选字段。缺少某个读数时省略该字段，不补零。两项仅用于诊断，不改变原始停止条件。
+
+- `processCpuSeconds` 为网关从启动起的累计 CPU 秒数。依据[进程 stat](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html)第 14、15 项的用户态和内核态时钟计数，除以每秒时钟次数。可在同一进程内用空闲末次值减去准入时的值，比较相同请求数、时长和样本下消耗的 CPU 时间。它不包括压测进程或子进程。
+- `processHighWaterMiB` 取自[进程 status](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html) 的 `VmHWM`。它是该进程自启动以来内核记录的近似高水位，多轮之间不会重置。与定时采到的 `rssMiB` 峰值和整个容器内存分别记录。
 
 重复大事件后进程驻留偏高时，记录相同构建与工作线程数，在隔离环境按[长流内存排查手册](./16-stream-memory.md)对照系统默认和固定映射阈值。
 
