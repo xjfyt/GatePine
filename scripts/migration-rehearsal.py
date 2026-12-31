@@ -41,6 +41,10 @@ def reports(port, target):
             proxy_set_header Host $http_host;
             proxy_pass http://{LOCAL}:{target}/v2/;
         }}
+        location /catalog/ {{
+            proxy_set_header Host $http_host;
+            proxy_pass http://{LOCAL}:{target}/v2/;
+        }}
         location = /legacy {{ return 308 https://{PORTAL}/current; }}
         location / {{ root /srv/sites/portal; try_files $uri $uri/ =404; }}
     }}""", sites_root="/srv/sites")
@@ -91,7 +95,8 @@ def plan(sites):
                 rule["preserveHost"] = service.get("preserveHost", False)
                 if "hostHeader" in service:
                     rule["hostHeader"] = dict(service["hostHeader"])
-            for field in ("rewritePrefix", "stripPrefix", "redirectCode", "mount", "spa"):
+            for field in ("rewritePrefix", "stripPrefix", "redirectCode", "redirect",
+                          "redirectKeepQuery", "mount", "spa"):
                 if field in route:
                     rule[field] = route[field]
             rules.append(rule)
@@ -143,6 +148,15 @@ def candidate(base, host, report, port, target):
     expected_header = {"mode": "requestAuthority"} if host == PORTAL else None
     check(not service.get("preserveHost") and service.get("hostHeader") == expected_header,
           "回源 Host 规则与站点样本不符")
+    if host == PORTAL:
+        check([(r["pathPrefix"], r["action"], r.get("exactPath", False)) for r in draft["routes"]] == [
+            ("/api", "proxy", True), ("/api", "proxy", False), ("/catalog", "proxy", False),
+            ("/legacy", "redirect", True), ("/", "static", False), ("/catalog", "redirect", True)
+        ], "门户显式位置或补齐规则不符")
+        redirect = draft["routes"][-1]
+        check(redirect.get("redirectCode") == 301 and redirect.get("redirect") == "/catalog/"
+              and redirect.get("redirectKeepQuery") is True and "serviceId" not in redirect
+              and redirect["methods"] == [], "缺尾斜杠跳转不符")
     merged = deepcopy(base)
     merged["routes"] = [r for r in merged["routes"] if r["host"] != host]
     merged["services"].append(deepcopy(service))
@@ -161,6 +175,12 @@ def candidate(base, host, report, port, target):
 
 class Origin(smoke.HttpOrigin):
     """Tag responses so a retained stream proves exactly which origin answered."""
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        self.server.seen.append(self.command)
+        return True
 
     def do_GET(self):
         if self.path == ("/v1/events" if self.server.tag == "A" else "/v2/events"):
@@ -224,7 +244,29 @@ def probe(port, host, origin, suffix="/item" + QUERY, status=200, tls=None, *, a
     return received
 
 
-def verify(ports, host, selected, old, tls):
+def verify_catalog(ports, old, new, active, tls):
+    for port, context in ((ports["web"], None), (ports["secure"], tls)):
+        a, b = len(old.seen), len(new.seen)
+        if active:
+            for query in ("", "?", "?k=1&k=&q=a+b%2Fc%2f"):
+                headers, body = smoke.fetch(port, "/catalog" + query, 301, tls=context)
+                expected = "/catalog/" + ("" if query == "?" else query)
+                check(headers.get_all("Location") == [expected] and body == b"",
+                      "缺尾斜杠时的站内地址、原始查询或正文不符")
+        else:
+            headers, _ = smoke.fetch(port, "/catalog", 404, tls=context)
+            check("Location" not in headers, "基线或回切后仍保留跳转")
+        check((len(old.seen), len(new.seen)) == (a, b), "缺尾斜杠时意外回源")
+        if active:
+            # Separate request, never follow an address from a response.
+            headers, body = smoke.fetch(port, "/catalog/", tls=context, headers={"Origin": ORIGIN})
+            check(headers["Access-Control-Allow-Origin"] == ORIGIN
+                  and json.loads(body) == ["B", "GET", PORTAL, "/v2/"]
+                  and (len(old.seen), len(new.seen)) == (a, b + 1),
+                  "补齐尾斜杠后的响应、路径或回源次数不符")
+
+
+def verify(ports, host, selected, old, new, tls):
     web = ports["web"]
     for suffix in ("", "/", "/item" + QUERY):
         probe(web, host, selected, suffix)
@@ -244,6 +286,7 @@ def verify(ports, host, selected, old, tls):
     smoke.fetch(web, prefix + "x", 404, headers={"Host": host})
     for blocked in (TLS_ONLY, LOCKED):
         smoke.fetch(web, "/admin", 404, headers={"Host": blocked})
+    verify_catalog(ports, old, new, host == PORTAL and selected is new, tls)
     if selected.tag == "A":
         smoke.fetch(web, "/app.js", 404)
         return
@@ -291,12 +334,12 @@ def cutover(admin, ports, host, report, base, old, new, tls):
     config = candidate(base, host, report, ports["web"], new.server_port)
     change = preview(admin, revision, config, f"Rehearse {host}")
     web = ports["web"]
-    verify(ports, host, old, old, tls)
+    verify(ports, host, old, old, new, tls)
     with hold(web, host, old):
         wait_counts(admin, 1)
         published = admin.call("/publish", change)["revision"]
         check(published == revision + 1, "候选版本不符")
-        verify(ports, host, new, old, tls)
+        verify(ports, host, new, old, new, tls)
         with hold(web, host, new):
             wait_counts(admin, 2)
             undo = dict(revision=revision, baseRevision=published, reason=f"Restore {host}")
@@ -309,7 +352,7 @@ def cutover(admin, ports, host, report, base, old, new, tls):
             finished = probe(web, host, old)
             check(restored["revision"] == published + 1 and restored["config"] == before["config"],
                   "回切未精确恢复基线配置")
-            verify(ports, host, old, old, tls)
+            verify(ports, host, old, old, new, tls)
             held, _ = wait_counts(admin, 2)
         wait_counts(admin, 1)
     requests, connections = wait_counts(admin, 0)
@@ -335,6 +378,7 @@ def run(binary):
         old, new = [smoke.running_server(stack, http.server.ThreadingHTTPServer, Origin)
                     for _ in range(2)]
         old.tag, new.tag = "A", "B"
+        old.seen, new.seen = [], []
         ports = smoke.fixture_ports()
         check(min(*ports.values(), old.server_port, new.server_port) >= 1024, "需要临时高端口")
         sites = reports(ports["web"], new.server_port)

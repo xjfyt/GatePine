@@ -57,7 +57,7 @@ def fixture(port, target, sites):
 
 def validate(report, port, target):
     cfg = report["config"]
-    check(not report["skipped"] and len(cfg["routes"]) == 7, "站点未完整转换")
+    check(not report["skipped"] and len(cfg["routes"]) == 8, "站点未完整转换")
     listener = f"http-{port}"
     check(cfg["listeners"] == [dict(id=listener, bind=LOCAL, port=port, protocol="http")]
           and not cfg["policies"] and not cfg["certificates"], "迁移草案含额外资源")
@@ -69,15 +69,28 @@ def validate(report, port, target):
     modes = {"/api": (False, dict(mode="requestAuthority")), "/host": (False, dict(mode="requestName")),
              "/fixed": (False, dict(mode="fixed", value=FIXED)),
              "/direct": (False, None), "/v1": (False, None)}
+    redirects = {"/legacy": (308, REDIRECT, False), "/api": (301, "/api/", True)}
+    expected = {("proxy", path) for path in modes} | {("redirect", path) for path in redirects}
+    expected.add(("static", "/"))
+    check({(r["action"], r["pathPrefix"]) for r in cfg["routes"]} == expected,
+          "站点路径或动作不完整")
     for route in cfg["routes"]:
-        check(route["host"] == HOST and route["listenerId"] == listener, "站点或监听不符")
-        check((route["action"] == "static" and route["mount"] == "portal")
-              or (route["action"] == "proxy" and route["serviceId"] in services)
-              or (route["action"] == "redirect" and route["redirect"] == REDIRECT),
-              "路由目标不属于本次样本")
-        if route["action"] == "proxy":
+        path = route["pathPrefix"]
+        check(route["host"] == HOST and route["listenerId"] == listener and route["methods"] == [],
+              "站点、监听或方法不符")
+        if route["action"] == "redirect":
+            code, url, keep = redirects[path]
+            check(route.get("exactPath") is True and route.get("redirectCode") == code
+                  and route.get("redirect") == url and route.get("redirectKeepQuery", False) is keep
+                  and "serviceId" not in route, "跳转不属于本次样本")
+        elif route["action"] == "static":
+            check(route["mount"] == "portal", "挂载目录不属于本次样本")
+        else:
+            check(route.get("serviceId") in services
+                  and route.get("exactPath", False) is (path in ("/host", "/fixed", "/direct")),
+                  "代理目标或匹配方式不属于本次样本")
             service = services[route["serviceId"]]
-            check((service["preserveHost"], service.get("hostHeader")) == modes.get(route["pathPrefix"]),
+            check((service["preserveHost"], service.get("hostHeader")) == modes[path],
                   "回源 Host 规则不属于本次样本")
 
 
@@ -123,8 +136,8 @@ def probes(port, target):
         return Probe(host, path, left, right or left, reason)
 
     return [
-        case("/api", Reply(301, DEFAULT_PAGE, base + "/api/"), proxy("/v2"),
-             "缺少尾斜杠时，Nginx 先跳转，候选直接回源"),
+        case("/api", Reply(301, DEFAULT_PAGE, base + "/api/"), Reply(301, "", "/api/"),
+             "均为 301 且不回源，绝对与站内 Location、默认跳转正文不同"),
         case("/api/", proxy("/v2/")),
         case("/apix", Reply(404, DEFAULT_PAGE), Reply(404), "均未回源，默认 404 正文不同"),
         case("/api/list?limit=10", proxy("/v2/list?limit=10")),
@@ -175,14 +188,24 @@ def compare(cases, reference, candidate):
     rows = []
     for case, before, after in zip(cases, reference, candidate):
         check(bool(case.reason) == (case.nginx != case.gatepine), "差异登记不完整")
-        errors = []
+        errors, details = [], {}
         for side, reply in (("nginx", before), ("gatepine", after)):
             expected = getattr(case, side)
             errors.extend(f"{side}.{key}" for key in Reply._fields
                           if getattr(reply, key) != getattr(expected, key))
+            details[side + "Status"] = reply.status
+            details[side + "OriginCalls"] = len(reply.upstream)
+            details[side + "BodyKind"] = ("defaultHtml" if reply.body is DEFAULT_PAGE
+                                          else "content" if reply.body else "empty")
+            details[side + "LocationForm"] = (
+                "absent" if not reply.location else
+                "absolute" if reply.location.lower().startswith(("http://", "https://")) else
+                "relative" if reply.location.startswith("/") and not reply.location.startswith("//")
+                else "other")
         # Show the request and changed fields, never arbitrary response bodies.
+        differences = [key for key in Reply._fields if getattr(before, key) != getattr(after, key)]
         rows.append(dict(host=case.host, path=case.path, reason=case.reason,
-                         nginxStatus=before.status, gatepineStatus=after.status, unexpected=errors))
+                         differences=differences, unexpected=errors, **details))
     unexpected = sum(bool(r["unexpected"]) for r in rows)
     known = sum(bool(r["reason"]) and not r["unexpected"] for r in rows)
     return dict(cases=rows, knownDifferences=known, unexpectedCases=unexpected,

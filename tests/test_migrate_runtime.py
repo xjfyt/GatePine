@@ -21,6 +21,51 @@ BINARY = os.environ.get("GATEPINE_TEST_BINARY")
 
 @unittest.skipUnless(BINARY, "set GATEPINE_TEST_BINARY to verify generated configurations")
 class MigrationTraffic(unittest.TestCase):
+    def test_generated_redirect_is_local_and_keeps_the_original_query(self):
+        class RecordingOrigin(HttpOrigin):
+            def parse_request(self):
+                if not super().parse_request():
+                    return False
+                self.server.received.append((self.command, self.path))
+                return True
+
+        with contextlib.ExitStack() as stack:
+            folder = stack.enter_context(tempfile.TemporaryDirectory(prefix="gp-import-slash-"))
+            origin = running_server(stack, http.server.ThreadingHTTPServer, RecordingOrigin)
+            origin.received = []
+            ports = fixture_ports()
+            port = ports["web"]
+            guest = stack.enter_context(gateway(BINARY, folder, ports["admin"], False))
+            admin = guest.session("owner", random_password(), "admin", bootstrap=True)
+            report = nginx(f"""server {{
+                listen {port};
+                server_name {HOST};
+                location /catalog/ {{proxy_pass http://{LOCAL}:{origin.server_port}/v2/;}}
+                location = /legacy {{return 301 https://{HOST}/current;}}
+            }}""")
+            self.assertFalse(report["skipped"])
+            change = dict(config=report["config"], baseRevision=0, reason="Imported local redirect")
+            self.assertTrue(admin.call("/preview", change)["changes"])
+            admin.call("/publish", change)
+            query = "?key=1&key=&q=a+b%2Fc%2f&next=https%3A%2F%2Fexample.test"
+            for method in ("GET", "HEAD", "POST"):
+                with self.subTest(method=method):
+                    headers, body = fetch(port, "/catalog" + query, 301, method,
+                                          headers={"Host": HOST.upper() + ":80"})
+                    self.assertEqual(headers.get_all("Location"), ["/catalog/" + query])
+                    self.assertEqual(body, b"")
+            for path in ("/catalog", "/catalog?"):
+                self.assertEqual(fetch(port, path, 301)[0].get_all("Location"), ["/catalog/"])
+            for suffix, status in [("?q=%x1", 400), ("?q=" + "a" * (16385 - len("/catalog/?q=")), 414)]:
+                self.assertNotIn("Location", fetch(port, "/catalog" + suffix, status)[0])
+            fixed, _ = fetch(port, "/legacy" + query, 301)
+            self.assertEqual(fixed.get_all("Location"), [f"https://{HOST}/current"])
+            fetch(port, "/catalogx", 404)
+            fetch(port, "/catalog", 404, headers={"Host": "other.example.test"})
+            self.assertEqual(origin.received, [])
+            self.assertEqual(fetch(port, "/catalog/" + query)[1], ("origin:/v2/" + query).encode())
+            self.assertEqual(origin.received, [("GET", "/v2/" + query)])
+
     def test_host_port_does_not_change_the_selected_listener_or_site(self):
         class RecordingOrigin(HttpOrigin):
             def do_GET(self):

@@ -16,6 +16,13 @@ def route(**changes):
 
 
 class HigressActions(unittest.TestCase):
+    def test_trailing_slash_prefix_does_not_inherit_nginx_redirects(self):
+        report = higress([route(path=dict(PREFIX, matchValue="/api/"))], [DNS])
+        self.assertFalse(report["skipped"])
+        proxy, = report["config"]["routes"]
+        self.assertEqual((proxy["action"], proxy["pathPrefix"]), ("proxy", "/api"))
+        self.assertNotIn("redirectKeepQuery", proxy)
+
     def test_invalid_json_fields_are_rejected_without_echo(self):
         for data in ('{"hidden-value": 1, "hidden-value": 2}', '{"weight":NaN}'):
             with self.assertRaises(Unsupported) as caught:

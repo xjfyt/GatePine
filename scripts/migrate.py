@@ -420,7 +420,7 @@ def nginx_server(report, node, groups, sites_root, conflicts, imported):
     site_keys = {(port, name.lower()) for name in domains}
     require(imported.isdisjoint(site_keys), "同一 HTTP 入口已导入同名站点，请分别核对 server 块")
     exact_paths = {loc.args[1] for loc in locations if len(loc.args) == 2 and loc.args[0] == "="}
-    targets = []
+    targets, redirects = [], []
     for location in locations:
         exact = len(location.args) == 2 and location.args[0] == "="
         require((exact or len(location.args) == 1) and location.args[-1].startswith("/"),
@@ -432,9 +432,8 @@ def nginx_server(report, node, groups, sites_root, conflicts, imported):
         if exact:
             action["exactPath"] = True
         elif service and path != "/" and path.endswith("/") and path[:-1] not in exact_paths:
-            report.warn(f"location:{location.line}",
-                        "代理前缀缺少对应精确位置。请求省略尾斜杠时 Nginx 可能先返回 301，"
-                        "草案会尝试直接回源，请核对 Location、查询串和回源次数")
+            require(len(checked_path(path)) <= 8192, "补齐尾斜杠的重定向目标超过 8192 字节")
+            redirects.append((location.line, path))
         if action["action"] == "static":
             report.warn(where, "只迁移挂载关系，请另行复制静态文件，复核 SPA 导航、索引及缺失文件")
         if "rewritePrefix" in action:
@@ -447,12 +446,21 @@ def nginx_server(report, node, groups, sites_root, conflicts, imported):
             if "proxy_set_header" in local and "proxy_set_header" in options:
                 report.warn(where, "location 的 proxy_set_header 按整组替换站点设置，请复核实际回源头")
         targets.append((path, [], action, service))
+    # Keep source order and validate generated exact matches with the whole site.
+    for _, path in redirects:
+        action = dict(action="redirect", exactPath=True, redirectCode=301,
+                      redirect=path, redirectKeepQuery=True)
+        targets.append((path[:-1], [], action, None))
     if any(action["action"] == "static" for _, _, action, _ in targets):
         require(not any(action.get("exactPath") and path.endswith("/index.html")
                         for path, _, action, _ in targets),
                 "精确索引与静态目录共存，需复核内部跳转后的路由")
     report.add(where, port, domains, targets)
     imported.update(site_keys)
+    for line, _ in redirects:
+        report.warn(f"location:{line}",
+                    "已为缺尾斜杠的请求补齐精确 301。站内 Location 保留非空原始查询，"
+                    "不回源。请核对 Nginx 绝对地址和默认 HTML 正文差异")
     report.warn("nginx", "未知域名不会自动回退到首个 HTTP 站点，请核对显式域名路由")
 
 

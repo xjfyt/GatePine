@@ -47,7 +47,15 @@ class Comparison(unittest.TestCase):
             (("config", "services", 1, "preserveHost"), True),
             (("config", "services", 2, "hostHeader", "value"), "different.example.test"),
             (("config", "routes", 0, "host"), "other.example.test"),
-            (("config", "routes", -1, "mount"), "different-site"),
+            (("config", "routes", -2, "mount"), "different-site"),
+            (("config", "routes", -1, "exactPath"), False),
+            (("config", "routes", -1, "redirect"), f"http://{tool.HOST}/api/"),
+            (("config", "routes", -1, "redirectCode"), 308),
+            (("config", "routes", -1, "redirectKeepQuery"), False),
+            (("config", "routes", -1, "serviceId"), "svc-1"),
+            (("config", "routes", -1, "pathPrefix"), "/legacy"),
+            (("config", "routes", -1, "methods"), ["GET"]),
+            (("config", "routes", 5, "redirectKeepQuery"), True),
         ]:
             draft = copy.deepcopy(report)
             cursor = draft
@@ -68,8 +76,32 @@ class Comparison(unittest.TestCase):
                          {"/api", "/apix", "/v1x", "/legacy" + tool.QUERY,
                           "/docs" + tool.QUERY, "/"})
         self.assertEqual(len(self.cases), 21)
-        self.before[0] = self.after[0]  # A known redirect disappeared on the reference.
+        self.before[0] = tool.Reply(200)
         self.assertIn("nginx.status", self.result()["cases"][0]["unexpected"])
+
+    def test_missing_slash_keeps_location_and_body_differences_independent(self):
+        row, complete, missing = self.result()["cases"][:3]
+        self.assertEqual(row["path"], "/api")
+        self.assertEqual(row["differences"], ["body", "location"])
+        self.assertEqual((row["nginxStatus"], row["gatepineStatus"]), (301, 301))
+        self.assertEqual((row["nginxOriginCalls"], row["gatepineOriginCalls"]), (0, 0))
+        self.assertEqual((row["nginxLocationForm"], row["gatepineLocationForm"]), ("absolute", "relative"))
+        self.assertEqual((row["nginxBodyKind"], row["gatepineBodyKind"]), ("defaultHtml", "empty"))
+        self.assertEqual((complete["nginxOriginCalls"], complete["gatepineOriginCalls"]), (1, 1))
+        self.assertEqual(complete["differences"], [])
+        self.assertEqual(missing["differences"], ["body"])
+        self.assertEqual(self.before[0], tool.Reply(301, tool.DEFAULT_PAGE,
+                                                    f"http://{tool.HOST}:{PORT}/api/"))
+        self.assertEqual(self.after[0], tool.Reply(301, "", "/api/"))
+        for side, rows in (("nginx", self.before), ("gatepine", self.after)):
+            for field, value in [("body", "do-not-report"), ("location", "/do-not-report")]:
+                with self.subTest(side=side, field=field):
+                    original = rows[0]
+                    rows[0] = original._replace(**{field: value})
+                    report = self.result()
+                    self.assertEqual(report["cases"][0]["unexpected"], [side + "." + field])
+                    self.assertNotIn("do-not-report", json.dumps(report))
+                    rows[0] = original
 
     def test_normalized_literal_and_raw_authorities_are_distinct(self):
         raw = f"{tool.HOST.upper()}.:{PORT}"
@@ -99,10 +131,12 @@ class Comparison(unittest.TestCase):
     def test_identical_regression_and_extra_origin_call_are_not_matches(self):
         wrong = tool.Reply(200, "do-not-report")
         self.before[1] = self.after[1] = wrong
-        self.after[0] = self.after[0]._replace(upstream=self.after[0].upstream * 2)
+        self.after[0] = self.after[0]._replace(upstream=("GET do-not-report /api",))
         result = self.result()
         self.assertEqual(result["unexpectedCases"], 2)
         self.assertEqual(result["cases"][0]["unexpected"], ["gatepine.upstream"])
+        self.assertEqual(result["cases"][0]["gatepineOriginCalls"], 1)
+        self.assertEqual(result["cases"][1]["differences"], [])
         self.assertIn("nginx.body", result["cases"][1]["unexpected"])
         self.assertIn("gatepine.body", result["cases"][1]["unexpected"])
         self.assertNotIn("do-not-report", json.dumps(result))

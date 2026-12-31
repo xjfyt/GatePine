@@ -16,25 +16,79 @@ def stream_server(body):
 
 
 class NginxContexts(unittest.TestCase):
-    def test_proxy_slash_warning_only_without_an_exact_sibling(self):
+    def test_proxy_slash_redirect_only_without_an_exact_sibling(self):
         prefix = "location /api/ {proxy_pass http://origin/v2/;}"
         exact = "location = /api {proxy_pass http://origin/v2;}"
         report = nginx(site(prefix))
         self.assertFalse(report["skipped"])
-        rule, = report["config"]["routes"]
+        rule, redirect = report["config"]["routes"]
         self.assertEqual((rule["action"], rule["pathPrefix"], rule["rewritePrefix"]),
                          ("proxy", "/api", "/v2"))
+        self.assertNotIn("exactPath", rule)
+        self.assertEqual(redirect, dict(id="route-2", listenerId="http-8081", host="portal.example",
+                                        pathPrefix="/api", methods=[], action="redirect", exactPath=True,
+                                        redirectCode=301, redirect="/api/", redirectKeepQuery=True))
         warning, = [w for w in report["warnings"] if "301" in w["reason"]]
         self.assertTrue(warning["at"].startswith("location:"))
-        self.assertIn("直接回源", warning["reason"])
+        for text in ("站内 Location", "原始查询", "不回源", "绝对地址", "默认 HTML"):
+            self.assertIn(text, warning["reason"])
         for source in (prefix + exact, exact + prefix, "location / {proxy_pass http://origin/;}",
-                       "location /api {proxy_pass http://origin/v2;}"):
-            report = nginx(site(source))
+                       "location /api {proxy_pass http://origin/v2;}",
+                       "location /files/ {root /sites/files;}",
+                       "location /old/ {return 308 https://portal.example/new;}"):
+            report = nginx(site(source), PurePosixPath("/sites"))
             self.assertFalse(report["skipped"])
             self.assertNotIn("301", str(report["warnings"]))
+            self.assertFalse(any("redirectKeepQuery" in r for r in report["config"]["routes"]))
         # An explicit location at another path must not silence the warning.
         other = exact.replace("/api ", "/other ")
         self.assertIn("301", str(nginx(site(prefix + other))["warnings"]))
+
+    def test_explicit_redirect_wins_and_other_companions_follow_source_order(self):
+        prefix = "location /api/ {proxy_pass http://origin;}"
+        exact = "location = /api {return 307 https://portal.example/current;}"
+        for pair in (prefix + exact, exact + prefix):
+            report = nginx(site(pair + """
+              location /api/v2/ {proxy_pass https://origin/;}
+              location /Admin/ {proxy_pass http://origin;}
+              location /admin/ {proxy_pass http://origin/v3/;}
+            """))
+            self.assertFalse(report["skipped"])
+            rules = report["config"]["routes"]
+            original, = [r for r in rules if r["pathPrefix"] == "/api" and r.get("exactPath")]
+            self.assertEqual((original["redirectCode"], original["redirect"]),
+                             (307, "https://portal.example/current"))
+            self.assertNotIn("redirectKeepQuery", original)
+            self.assertEqual([r["pathPrefix"] for r in rules[2:5]], ["/api/v2", "/Admin", "/admin"])
+            self.assertEqual([r["redirect"] for r in rules[5:]], ["/api/v2/", "/Admin/", "/admin/"])
+            self.assertTrue(all(r["exactPath"] and r["redirectKeepQuery"] and r["redirectCode"] == 301
+                                for r in rules[5:]))
+
+    def test_ambiguity_and_generated_redirect_limits_skip_the_site_atomically(self):
+        prefix = "location /api/ {proxy_pass http://origin;}"
+        max_path = "/" + "x" * 8190 + "/"
+        valid = nginx(site(f"location {max_path} {{proxy_pass http://origin;}}"))
+        self.assertFalse(valid["skipped"])
+        self.assertEqual(valid["config"]["routes"][-1]["redirect"], max_path)
+        many = "".join(f"location /p{i}/ {{proxy_pass http://origin;}}" for i in range(128))
+        hosts = " ".join(f"s{i}.example" for i in range(129))
+        expanded = site(f"location {max_path} {{proxy_pass http://origin;}}").replace(
+            "portal.example", " ".join(f"s{i}.example" for i in range(350)))
+        for source, reason in [
+            (site(prefix + "location /api {proxy_pass http://other;}"), "重复路径"),
+            (site(prefix + prefix), "重复路径"),
+            (site(prefix + "location = /api {auth_basic on;}"), "指令"),
+            (site("root /sites/app; location /index.html/ {proxy_pass http://origin;}"), "内部跳转"),
+            (site("location //other/ {proxy_pass http://origin;}"), "普通路径"),
+            (site(f"location /y{max_path[1:]} {{proxy_pass http://origin;}}"), "8192"),
+            (site(many).replace("portal.example", hosts), "32768"),
+            (expanded, "8 MiB"),
+        ]:
+            with self.subTest(reason=reason):
+                report = nginx(source, PurePosixPath("/sites"))
+                self.assertIn(reason, str(report["skipped"]))
+                self.assertFalse(any(report["config"].values()))
+                self.assertNotIn("精确 301", str(report["warnings"]))
 
     def test_exact_and_prefix_can_share_the_path_and_reuse_a_service(self):
         report = nginx(site("""
@@ -248,7 +302,10 @@ class NginxContexts(unittest.TestCase):
         self.assertIn("保留显式端口", str(result["warnings"]))
         self.assertNotIn("省略默认端口", str(result["warnings"]))
         cfg = result["config"]
-        self.assertEqual([r["rewritePrefix"] for r in cfg["routes"]], ["/current", "/new"])
+        first, second, redirect = cfg["routes"]
+        self.assertEqual([first["rewritePrefix"], second["rewritePrefix"]], ["/current", "/new"])
+        self.assertEqual(redirect["redirect"], "/api/")
+        self.assertNotIn("serviceId", redirect)
         self.assertEqual(cfg["services"][0]["allowIps"], ["192.0.2.0/24"])
         for service in cfg["services"]:
             self.assertFalse(service["preserveHost"])

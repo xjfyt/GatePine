@@ -48,7 +48,14 @@ class Nginx(unittest.TestCase):
         nodes = cfg["services"][0]["endpoints"]
         self.assertEqual(nodes[0]["weight"], 2)
         self.assertTrue(nodes[1]["backup"])
-        self.assertEqual(len(cfg["routes"]), 4)
+        self.assertEqual(len(cfg["routes"]), 6)
+        redirects = cfg["routes"][2::3]
+        self.assertEqual([r["host"] for r in redirects], ["portal.example", "www.example"])
+        for redirect in redirects:
+            self.assertTrue(redirect["exactPath"] and redirect["redirectKeepQuery"])
+            self.assertEqual((redirect["action"], redirect["pathPrefix"], redirect["redirect"]),
+                             ("redirect", "/api", "/api/"))
+            self.assertNotIn("serviceId", redirect)
         api, files = cfg["routes"][:2]
         self.assertTrue(api["stripPrefix"])
         self.assertEqual(api["pathPrefix"], "/api")

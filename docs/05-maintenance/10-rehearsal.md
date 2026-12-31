@@ -7,7 +7,7 @@
 > - `tests/test_migration_rehearsal.py` — 拒绝条件、隔离检查和真实回环演练
 >
 > **维护提示** — 源模型、路由转换、证书绑定、预检、发布结果、连接统计变化时核对
-> **最后验证** — 2027-01-01，第四、五节保留旧版基线。macOS ARM64 与 Linux x86_64 回环复验 `requestAuthority` 和按站回切。真实 Nginx 同端口对照只在 Linux 执行
+> **最后验证** — 2027-01-01，第四、五节保留旧版基线。macOS ARM64 与 Linux x86_64 回环复验 `requestAuthority` 和按站回切。真实 Nginx 同端口对照只在 Linux 执行。已复测缺尾斜杠跳转和两次带流回切
 
 ## 一、先划分站点边界
 
@@ -26,9 +26,11 @@ python3 -B scripts/migration-rehearsal.py --plan-only
 | `tls.example.test` | Nginx 源站包含 SSL 入口 | 整站拒绝。需单独迁移证书与监听器，禁止自动降级 |
 | `locked.example.test` | Higress 根路由和带认证的子路由 | 报告保留可转换部分，整站拒绝，禁止把根路由单独发布 |
 
-门户的两条反代规则在 `automatic` 中均列出 `hostHeader.mode=requestAuthority` 与 `preserveHost=false`。演练原版站点沿用 `preserveHost=true`。切换门户后另查无端口、显式默认端口、大小写与末尾点的原始 Host。该组请求独立于第五节的固定样本。订单站点沿用默认节点 Host。
+门户的三条反代规则在 `automatic` 中均列出 `hostHeader.mode=requestAuthority` 与 `preserveHost=false`。演练原版站点沿用 `preserveHost=true`。切换门户后另查无端口、显式默认端口、大小写与末尾点的原始 Host。该组请求独立于第五节的固定样本。订单站点沿用默认节点 Host。
 
-Nginx 在线文档中，[带 URI 的代理](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass)与[以斜杠结尾的位置](https://nginx.org/en/docs/http/ngx_http_core_module.html#location)涉及规范化路径替换和缺斜杠时的跳转。样本给前缀自身另配精确位置，单独断言两条路径。Higress Console 主分支的[路由字段](https://github.com/higress-group/higress-console/blob/main/frontend/src/interfaces/route.ts)和[服务源字段](https://github.com/higress-group/higress-console/blob/main/frontend/src/interfaces/service-source.ts)只覆盖部分设置。按 [Higress 最新版插件说明](https://higress.cn/docs/latest/user/plugins/intro/)分别复核路由级、域名级、全局策略，尤其是认证与调用方范围。
+门户保留显式的 `location = /api`，该请求仍应回源。另设 `location /catalog/`，让转换器为 `/catalog` 补一条精确 301。`automatic` 应含 `redirect=/catalog/` 和 `redirectKeepQuery=true`。切换后分别从 HTTP 和 HTTPS 检查完整站内地址、重复查询、空值、加号、编码、裸问号和空正文，确认跳转期间两个上游均未收到请求。单独访问 `/catalog/` 应只回源一次，回切后 `/catalog` 恢复 404。
+
+Nginx 在线文档中，[带 URI 的代理](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass)与[以斜杠结尾的位置](https://nginx.org/en/docs/http/ngx_http_core_module.html#location)涉及规范化路径替换和缺斜杠时的跳转。Higress Console 主分支的[路由字段](https://github.com/higress-group/higress-console/blob/main/frontend/src/interfaces/route.ts)和[服务源字段](https://github.com/higress-group/higress-console/blob/main/frontend/src/interfaces/service-source.ts)只覆盖部分设置。按 [Higress 最新版插件说明](https://higress.cn/docs/latest/user/plugins/intro/)分别复核路由级、域名级、全局策略，尤其是认证与调用方范围。
 
 ## 二、在隔离副本上发布和回切
 
@@ -84,14 +86,16 @@ GATEPINE_TEST_BINARY="$PWD/target/release/gatepine" GATEPINE_TEST_NGINX=/usr/sbi
 
 | 请求 | 关注点 |
 |---|---|
-| `/api` 和 `/api/` | 前缀末尾有斜杠而未单列精确位置时，Nginx 可能先跳转，GatePine 可能直接替换路径回源 |
+| `/api` 和 `/api/` | 缺斜杠时两端均应返回 301 且不回源。Nginx 返回绝对地址和默认 HTML，GatePine 返回 `/api/` 和空正文。带斜杠的请求应各回源一次 |
 | `/apix` 和 `/v1x` | 区分 `location /api/`、普通字符串前缀 `location /v1` 与完整路径段的匹配边界 |
 | `/api/list`、`/api/missing` | 普通与重复查询、百分号编码、上游 404 原文和实际命中次数 |
 | `/host`、`/api/list` 和 `/api/default-port` | 对照 `$host` 与 `$http_host`。最后一项请求发送到临时高端口，Host 中写入 `:80`，要求两端保留它并各回源一次 |
 | `/fixed`、`/direct` 和未知域名 | 核对固定原文与默认上游 Host。另查单站 Nginx 的默认站点是否等同于显式域名路由 |
 | `/legacy`、`/docs`、`/docs/` 及脚本文件 | 核对固定和目录跳转、绝对与相对目标、查询参数，以及不同目录实际返回的资源 |
 
-查看 JSON 的 `knownDifferences`、`unexpectedCases` 和每项的 `reason`。退出码 0 表示两端符合逐条登记的结果。即使为 0，也应单独检查 `equivalent`，它在存在已知差异时为 `false`。加 `--require-equivalent` 后，已知差异也令命令退出 1。任一侧结果偏离登记值、出现跳过项或进程启动失败时返回 1，参数错误返回 2。合成样本未涵盖实际业务配置、登录、TLS、跨域和缓存策略。生产切换仍需按第三节逐站核对。
+查看 JSON 的 `knownDifferences`、`unexpectedCases` 和每项的 `reason`。`differences` 逐项列出两端实际不同的 `status`、`body`、`location`、`upstream`。`unexpected` 单独列出偏离各自登记值的字段，即使两端同时退化也会报错。每端的 `LocationForm`、`BodyKind` 和 `OriginCalls` 分别给出地址形式、正文类别和回源次数，字段以 `nginx` 或 `gatepine` 开头。分类只用于说明，完整地址、业务正文和每次回源仍按原规则逐条核对。
+
+退出码 0 表示两端符合逐条登记的结果。即使为 0，也应单独检查 `equivalent`，它在存在已知差异时为 `false`。加 `--require-equivalent` 后，已知差异也令命令退出 1。任一侧结果偏离登记值、出现跳过项或进程启动失败时返回 1，参数错误返回 2。合成样本未涵盖实际业务配置、登录、TLS、跨域和缓存策略。生产切换仍需按第三节逐站核对。
 
 引入服务级 Host 选择前，Linux x86_64 使用 Nginx 1.30.9 和 GatePine 发布构建（SHA-256 前缀 `207462771abb`）在断网容器的回环接口核对 16 条请求。9 条结果一致，7 条已登记差异，未出现其他差异。差异涉及 `/api` 自动跳转、`/apix` 默认错误页正文、`/host` 回源端口、`/v1x` 匹配、`/legacy` 和 `/docs` 跳转、未知域名的首页。严格等价检查按预期返回 1，不能直接据此切换同类业务。
 
@@ -102,3 +106,5 @@ GATEPINE_TEST_BINARY="$PWD/target/release/gatepine" GATEPINE_TEST_NGINX=/usr/sbi
 **显式默认端口复测。** Linux x86_64 的 Nginx 1.30.9 与 GatePine 发布构建（SHA-256 前缀 `415db514b6f7`）回放 21 条。15 条一致，6 条已登记差异，未出现其他差异，`equivalent=false`。保留原 21 条请求的域名、路径、顺序与核验项。`/api/default-port` 现在要求 GatePine 与 Nginx 的回源 Host 及业务回显完全一致。任何一端省略 `:80` 都按意外差异处理。其余已登记差异仍逐项核对。实站验收应按新旧规则逐条判断，不用匹配项比例代替回放。
 
 同批脚本在 macOS ARM64 和 Linux x86_64 各完成两次回切。门户从版本 1 到 2 再恢复为 3，订单从 3 到 4 再恢复为 5。每次保持两条 SSE，过期版本的回滚均被拒绝。这两次检查使用生成的站点、上游和临时身份，未接入现有服务。
+
+**缺尾斜杠跳转复测。** Linux x86_64 上的 Nginx 1.30.9 与 GatePine 发布构建（SHA-256 前缀 `da95d9403521`）用新草案回放同一批 21 条请求。15 条一致，6 条有已登记差异，未出现其他差异，`equivalent=false`。精确路由使 `/api` 在两端都返回 301，回源次数都为 0，差异缩小到默认正文和 `Location` 形式。Nginx 返回绝对地址，GatePine 返回站内路径。其余五项是前缀边界、固定跳转正文、目录跳转和首页行为。站点回切在 macOS ARM64 和 Linux x86_64 各完成两次，每次保持两条 SSE。实站验收时仍需逐条核对新旧规则和客户端跳转行为。

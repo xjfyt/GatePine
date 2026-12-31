@@ -9,7 +9,7 @@
 > - `tests/test_migrate_runtime.py` — 隔离实例预览、发布与请求回放
 >
 > **维护提示** — 修改匹配规则、服务源、静态挂载、命令行参数或配置字段时更新
-> **最后验证** — 2027-01-01，历史结果见[站点演练](./10-rehearsal.md)。请求主机、监听冲突和按站回切已在 macOS ARM64 和 Linux x86_64 回环复测。Linux 另对照隔离的 Nginx 1.30.9
+> **最后验证** — 2027-01-01，历史结果见[站点演练](./10-rehearsal.md)。请求主机、监听冲突和按站回切已在 macOS ARM64 和 Linux x86_64 回环复测。Linux 另对照隔离的 Nginx 1.30.9。已复测缺尾斜杠跳转和两次带流回切
 
 ## 一、先检查报告
 
@@ -69,10 +69,28 @@ python3 scripts/migrate.py nginx site.conf --sites-root /srv/sites
 | `proxy_set_header Host Origin.Example.Test:8443` | 使用 `hostHeader.mode=fixed` 和原值。转换器仅识别普通 DNS 名、IPv4 与方括号内纯十六进制和冒号组成的 IPv6，可跟 1 至 5 位有效数字端口。其他变量、混合表达式或特殊名称要手工处理 |
 | `proxy_http_version 1.1` 和其他常用 `proxy_set_header` | 支持 X-Real-IP 的 `$remote_addr`，X-Forwarded-For 的 `$remote_addr`、`$proxy_add_x_forwarded_for` 以及 X-Forwarded-Proto 的 `$scheme`。来源头按直连 IP 重建，原转发链会被清除 |
 | `location = /ready` | 仅支持明确分开的等号与规范绝对路径，转换为 `exactPath: true`。可使用固定反代、受支持的路径替换或固定跳转，允许与同名普通前缀共存 |
+| `location /api/` 配合 `proxy_pass` | 如果没有 `location = /api`，为每个域名追加一条仅匹配 `/api` 的站内 301。保留原代理前缀和原规则顺序 |
 | 独立 `return` | 支持 301、302、303、307 和 308 的固定 HTTP(S) 绝对地址。地址仅含主机、可选端口及普通路径。站点级跳转不能混用 location |
 | `root`、`index.html`、简单 `try_files` | 生成相对挂载路径，支持首页回退。复核缺失资源的 404、HTML 导航、目录首页和缓存行为 |
 
-**先看缺斜杠警告。** 上例的 `location /api/` 配合 `proxy_pass`，没有单独的 `location = /api`。Nginx 收到 `/api` 时可能先返回 301，草案则会尝试直接回源。报告按 `location` 行号提示，工具不额外生成跳转。请分别测试 `/api`、`/api/`、`/apix` 和带重复查询参数的请求，核对完整 Location 和回源次数。如果源配置已有对应精确位置，需按该位置的动作核对。
+**核对缺斜杠跳转。** 上例的新草案为 `/api` 追加下列动作。该请求在网关本地结束，不接触代理服务及其来源限制。客户端随后请求 `/api/` 才进入原代理规则。报告按原 `location` 行号提示需要复核的差异。
+
+```json
+{
+  "pathPrefix": "/api",
+  "exactPath": true,
+  "action": "redirect",
+  "redirectCode": 301,
+  "redirect": "/api/",
+  "redirectKeepQuery": true
+}
+```
+
+请求 `/api?k=1&k=&q=a+b%2Fc` 返回 `Location: /api/?k=1&k=&q=a+b%2Fc`。跳转只使用站内路径，不从 Host 拼接地址。原查询非空时保留字节顺序，裸问号不追加。查询格式不合规时返回 400，合成地址超过 16384 字节时返回 414，两者都不发 Location、不回源。
+
+Nginx 默认可能返回绝对地址和 HTML 提示页，GatePine 的跳转正文为空。请关闭自动跟随，分别核对 `/api`、`/api/`、`/apix` 的状态、完整 Location、正文和回源次数。另行复核客户端对 POST 收到 301 后的处理。
+
+仅 Nginx 的非根、带尾斜杠的普通代理前缀会触发补齐。源配置已为缺斜杠路径设置精确位置时，无论声明先后，都按原动作转换。固定跳转不自动保留查询。遇到同段前缀冲突、静态索引与精确路径冲突、补齐目标超过 8192 字节或展开后超限，整组跳过。已发布的路由不会自动改变。请重新生成独立草案，连同原代理一起预览、发布。回切时恢复切换前的整份配置，单独删除精确路由会让缺斜杠请求重新进入代理。
 
 GatePine 按完整路径段匹配。例如 Nginx 的普通前缀 `/v1` 还会匹配 `/v1x`。请对照实际路径清单，已确认的固定子路径可单独设置精确路由与改写。精确位置带非根尾斜杠、精确静态或内部跳转语义无法确认时跳过站点。精确位置也应核对大小写与路径规范化差异。正则、命名位置、变量目标、鉴权和未知指令等会令对应站点整体跳过。HTTPS 入口需重新导入证书并绑定域名。工具不运行 Nginx 配置检查，源行为参考 NGINX 在线文档的 [location](https://nginx.org/en/docs/http/ngx_http_core_module.html#location)、[proxy_pass](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass) 和 [return](https://nginx.org/en/docs/http/ngx_http_rewrite_module.html#return)。
 
