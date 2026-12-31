@@ -100,7 +100,11 @@ const n = (value:number) => value.toLocaleString('zh-CN')
       <p>使用路由策略的调用密钥，通过 Bearer 或 X-API-Key 认证，二选一。模型名填写当前调用方获准使用的别名。</p>
       <p v-if="paths.some(path => path.endsWith('/embeddings'))">调用向量接口前，请确认上游模型支持向量化。</p>
       <template v-if="target.task==='responses'">
-        <p>Responses 使用无状态输入。请在 input 中直接提供内容，按上方的模型能力选择格式。</p>
+        <p>Responses 使用无状态输入。请在 input 中直接提供内容，按上方的声明选择能力。</p>
+        <p v-if="target.capabilities?.includes('tools')">
+          每轮最多一次函数调用。应用须等到 completed 终态，再校验参数、检查授权并去重后执行。回传时重新提供函数定义，用 call_id 配对调用和结果。
+        </p>
+        <p v-else>当前部署未声明函数调用能力。</p>
         <p v-if="target.capabilities?.some(k => k === 'jsonObject' || k === 'jsonSchema')">
           通过 text.format 指定已声明的 JSON 格式。实际支持情况请用该模型和账号验证。
         </p>

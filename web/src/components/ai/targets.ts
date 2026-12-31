@@ -150,15 +150,19 @@ export const taskLabels = {chat:'对话', embeddings:'向量', responses:'Respon
 export type Task = keyof typeof taskLabels
 export const operations = {chat:'chat/completions', embeddings:'embeddings', responses:'responses'} as const
 
-export const capabilityLabels: Record<string,string> = {
+const capabilityLabels: Record<string,string> = {
   stream:'流式输出', streamUsage:'流式用量', tools:'工具调用',
   vision:'图片输入', jsonObject:'JSON 对象', jsonSchema:'JSON Schema',
 }
 const allCapabilities = Object.keys(capabilityLabels)
+export function capabilityName(task:AiTarget['task'], key:string) {
+  return task === 'responses' && key === 'tools' ? '函数调用' : capabilityLabels[key]
+}
+
 export function capabilityOptions(target:Pick<AiTarget,'task'|'provider'>) {
   if (target.task === 'embeddings') return []
   if (target.task === 'responses') return target.provider === 'openai'
-    ? ['stream','jsonObject','jsonSchema'] : []
+    ? ['stream','tools','jsonObject','jsonSchema'] : []
   return allCapabilities.filter(k => !(k === 'jsonObject' && target.provider === 'anthropic'))
 }
 
@@ -174,7 +178,7 @@ export function pruneCapabilities(target:AiTarget) {
 export function capabilityLabel(target:AiTarget) {
   if (target.capabilities == null) return target.task === 'responses'
     ? '文本 · 流式输出（默认）' : '按协议默认行为'
-  return target.capabilities.map(k => capabilityLabels[k]).join(' · ') || '仅基础非流式请求'
+  return target.capabilities.map(k => capabilityName(target.task,k)).join(' · ') || '仅基础非流式请求'
 }
 
 // A deployment can support several formats. A request chooses one format,
@@ -193,10 +197,21 @@ export function togglePreview(selected:readonly string[], key:string) {
 function satisfies(t:AiTarget, task:Task, requested:readonly string[]) {
   if (!requested.length) return true
   const supported = capabilityOptions({provider:t.provider,task})
-  // Older Responses deployments did not opt into structured output.
+  // Older Responses deployments did not opt into functions or structured output.
   // Chat's undeclared policy continues to follow its adapter's defaults.
   const enabled = t.capabilities ?? (task === 'responses' ? ['stream'] : supported)
   return requested.every(key => supported.includes(key) && enabled.includes(key))
+}
+
+// Show what a different *preview* would match. Keep the same alias and task,
+// never union capabilities across deployments or relax the actual request.
+export function responseAlternatives(members:AiTarget[], selected:readonly string[]) {
+  const responses = members.filter(t => t.task === 'responses')
+  return selected.flatMap(key => {
+    const remaining = togglePreview(selected,key)
+    const count = responses.filter(t => satisfies(t,'responses',remaining)).length
+    return count ? [{key,count}] : []
+  })
 }
 
 // The legacy OpenAI protocol supports embeddings as well as chat. Responses

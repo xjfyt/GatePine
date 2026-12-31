@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { ChevronRight, GitBranch, Timer } from 'lucide-vue-next'
 import type { AiTarget, AiTargetMetrics } from '../../types'
-import { capabilityLabels, capabilityOptions, scheduledAliases, schedule, taskLabels, togglePreview, quotaStatus, type Task } from './targets'
+import { capabilityName, capabilityOptions, responseAlternatives, scheduledAliases, schedule, taskLabels, togglePreview, quotaStatus, type Task } from './targets'
 
 const props = defineProps<{
   targets:AiTarget[]
@@ -24,7 +24,9 @@ const tiers = computed(() => !alias.value ? [] : schedule(alias.value.members,op
   entries:tier.entries.map(entry => ({...entry,info:feedback(entry.target)})),
 })))
 const eligible = computed(() => tiers.value.reduce((total, tier) => total + tier.entries.length, 0))
-const criteria = computed(() => selected.value.map(key => capabilityLabels[key]).join(' + '))
+const criteria = computed(() => selected.value.map(key => capabilityName(operation.value,key)).join(' + '))
+const alternatives = computed(() => operation.value === 'responses' && alias.value && !eligible.value
+  ? responseAlternatives(alias.value.members,selected.value) : [])
 function feedback(t:AiTarget) {
   const m = props.stats.get(t.id)
   const status = quotaStatus(props.published.get(t.id) ?? t,m)
@@ -52,7 +54,7 @@ function shareLabel(percent:number) {
     <div v-if="options.length" class="preview" role="group" aria-label="预览模型能力">
       <button :aria-pressed="!selected.length" @click="selected=[]">基础请求</button>
       <button v-for="key in options" :key="key" :aria-pressed="selected.includes(key)" @click="selected=togglePreview(selected,key)">
-        {{ capabilityLabels[key] }}
+        {{ capabilityName(operation,key) }}
       </button>
       <span class="matches" aria-live="polite">可多选 · <b>{{ eligible }}</b> 个候选</span>
     </div>
@@ -73,8 +75,17 @@ function shareLabel(percent:number) {
         </div>
       </div>
     </div>
-    <div v-else class="empty" role="status">当前别名没有允许「{{ criteria }}」的部署。请确认同一部署支持全部所选能力，或切回基础请求。</div>
-    <p v-if="operation==='responses'">默认支持文本和文本流。JSON 格式需单独声明，流式返回还需启用流式输出。</p>
+    <div v-else class="empty">
+      <div role="status">当前别名没有允许「{{ criteria }}」的部署。请确认同一部署支持全部所选能力，或切回基础请求。</div>
+      <div v-if="alternatives.length" class="alternatives" role="group" aria-label="调整预演条件">
+        <span>仅调整预演</span>
+        <button v-for="{key,count} in alternatives" :key="key" @click="selected=togglePreview(selected,key)">
+          移除 {{ capabilityName(operation,key) }} · {{ count }} 个候选
+        </button>
+      </div>
+    </div>
+    <p v-if="operation==='responses' && selected.includes('tools')">每轮最多一次函数调用，由应用执行。回传结果仍需函数调用能力。</p>
+    <p v-else-if="operation==='responses'">默认支持文本和文本流。函数调用和 JSON 格式需单独声明，流式返回还需启用流式输出。</p>
     <p>按同级权重预览。实际分流还取决于请求参数、来源规则、配额和冷却状态。</p>
   </section>
 </template>
@@ -95,7 +106,10 @@ select { min-width:0;max-width:300px;height:32px;font-size:13px;margin-left:auto
 .preview button { border:1px solid var(--line);color:#51617c;font-size:12px;border-radius:7px;padding:4px 9px }
 .preview button:hover { background:var(--hover) }
 .preview button[aria-pressed=true] { border-color:#cedfff;color:#194fb7;background:var(--soft) }
-.empty { padding:15px;margin:12px 0;color:#88511b;background:#fffaee;border-radius:9px;font-size:13px }
+.empty { padding:15px;margin:12px 0;color:#88511b;background:#fffaee;border-radius:9px;font-size:13px;line-height:1.65 }
+.alternatives { display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin-top:9px;font-size:12px }
+.alternatives button { min-height:32px;padding:4px 9px;background:white;border:1px solid #efddbc;border-radius:7px;color:inherit;font-size:inherit }
+.alternatives button:hover { border-color:#d2ae74 }
 .timeline { margin:12px 0 9px;max-height:242px;overflow:auto;overscroll-behavior:contain }
 .tier { display:grid;align-items:start;grid-template-columns:148px minmax(0,1fr);position:relative;--ink:#2665d7;--bar:#387cff }
 .reserve { --ink:#1e7285;--bar:#22acb2 }

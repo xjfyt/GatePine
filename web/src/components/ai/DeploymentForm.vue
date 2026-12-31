@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { ArrowRight, ChevronRight, ExternalLink, LockKeyhole, Settings2 } from 'lucide-vue-next'
 import type { AiTarget, Config } from '../../types'
 import { aiApiPath, checkId } from '../net/resources'
-import { basePaths, capabilityLabels, capabilityOptions, deploymentIssue, operations, tasks, isLocal, keyName, protocols, providerOrigin, pruneCapabilities, routeOrigin, saveDeployment, serviceIssue } from './targets'
+import { basePaths, capabilityName, capabilityOptions, deploymentIssue, operations, tasks, isLocal, keyName, protocols, providerOrigin, pruneCapabilities, routeOrigin, saveDeployment, serviceIssue } from './targets'
 import { presets, serviceFromPreset } from './presets'
 
 const props = defineProps<{config:Config;initial?:AiTarget;routeId?:string;alias?:string;initialTask?:AiTarget['task']}>()
@@ -156,7 +156,7 @@ function save() {
           </select>
         </label>
       </div>
-      <small v-if="t.task==='responses'">无状态调用，网关会关闭响应存储。请先确认上游模型支持所选格式。</small>
+      <small v-if="t.task==='responses'">网关会关闭响应存储。请用目标模型和账号验证所选能力。</small>
       <small v-else-if="t.task==='embeddings' || (!t.task && t.provider==='openai')">请确认上游模型支持向量接口。只用于对话时，建议选择「仅对话」。</small>
       <div v-if="capabilities.length || t.capabilities" class="capabilities">
         <label><input type="checkbox" :checked="t.capabilities != null" @change="toggleCapabilities">限定模型能力</label>
@@ -165,13 +165,18 @@ function save() {
             <label v-for="cap in capabilities" :key="cap">
               <input v-model="t.capabilities" type="checkbox" :value="cap"
                 :disabled="cap === 'streamUsage' && !t.capabilities?.includes('stream')">
-              {{ capabilityLabels[cap] }}
+              {{ capabilityName(t.task,cap) }}
             </label>
           </div>
-          <p v-if="t.task==='responses' && t.capabilities.length">一次请求只用一种格式。若要逐段返回 JSON，请同时勾选流式输出。</p>
+          <template v-if="t.task==='responses' && t.capabilities.length">
+            <p v-if="t.capabilities.includes('tools')" class="function-note">每轮最多一次函数调用。应用收到完整终态后负责校验、授权和执行。</p>
+            <p v-if="t.capabilities.some(k => k === 'jsonObject' || k === 'jsonSchema')">一次请求只用一种 JSON 格式。</p>
+            <p v-if="!t.capabilities.includes('stream')">当前只接收非流式请求。需要逐段返回时，请同时勾选流式输出。</p>
+            <p v-else-if="t.capabilities.length === 1">当前支持普通文本和文本流。</p>
+          </template>
           <p v-else>未勾选时仅接收基础非流式请求。切换任务或协议会移除不兼容的能力。</p>
         </template>
-        <p v-else-if="t.task==='responses'">默认支持文本和文本流。需要结构化输出时，请启用限定并勾选相应格式。</p>
+        <p v-else-if="t.task==='responses'">默认支持文本和文本流。函数调用和 JSON 格式需启用限定并单独勾选。</p>
         <p v-else>沿用协议默认行为。启用后，只有符合声明的请求才会选中这个部署。</p>
       </div>
       <div class="pair">
@@ -229,10 +234,11 @@ p,small { color:var(--muted);font-size:12px;line-height:1.65;overflow-wrap:anywh
 .pair-hint a { text-decoration:none;gap:4px }
 .pair-hint a:hover { text-decoration:underline }
 .ai-warn { color:#915211 }
-.capabilities { display:grid;gap:6px;padding:12px 14px;border:1px solid var(--line);border-radius:10px }
+.capabilities { display:grid;gap:6px;min-width:0;padding:12px 14px;border:1px solid var(--line);border-radius:10px }
 .capabilities label { display:flex;align-items:center;gap:7px;cursor:pointer }
 .capabilities input { width:15px;height:15px;margin:0;flex:none }
-.choices { display:grid;grid-template-columns:repeat(auto-fit,minmax(126px,1fr));gap:8px;margin:6px 0 }
+.choices { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,126px),1fr));gap:8px;margin:6px 0 }
+.function-note { background:var(--soft);color:var(--navy);padding:8px 10px;border-radius:7px }
 .choices label { font-weight:450;min-height:28px }
 .choices label:has(:disabled) { color:var(--muted);cursor:default }
 @media(max-width:560px) { .pair { grid-template-columns:1fr } }
