@@ -1,15 +1,18 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { FileKey2, Upload, Trash2, RefreshCw, FileCheck2, ShieldCheck, CalendarClock, Link2, CircleAlert, ArrowRight, ArrowUpRight } from 'lucide-vue-next'
+import { FileKey2, Upload, Trash2, RefreshCw, FileCheck2, ShieldCheck, CalendarClock, Link2, CircleAlert, ArrowRight, ArrowUpRight, ChevronRight } from 'lucide-vue-next'
 import Pager from './Pager.vue'
 import type { Certificate, Context, Listener, Revision } from '../../types'
 import Dialog from './Dialog.vue'
 import RenewalDialog from './RenewalDialog.vue'
+import RenewalStatus from './RenewalStatus.vue'
+import { renewalView, type RenewalReport } from './RenewalStatus'
 import Search from './Search.vue'
 import FilterTabs from './FilterTabs.vue'
 import { usePage, dateTime, matches, message, useList } from './shared'
 
 type Info = {
+  revision:number; renewal?:RenewalReport
   id: string; subject: string; names: string[]; daysLeft: number; expiresAt: string
   status: 'valid'|'pending'|'expired'|'expiring'|'unavailable'
 }
@@ -17,20 +20,25 @@ const labels = { valid: '有效', pending: '尚未生效', expired: '已过期',
 const { ctx } = defineProps<{ ctx: Context }>()
 const { list, loading, failed, refresh } = useList<Info>(ctx, '/certificates')
 const renewal = ref(false)
+const recordId = ref('')
+const readAt = ref(Date.now())
+watch(list, () => { readAt.value=Date.now() }, {flush:'sync'})
+const mismatch = computed(() => list.value.some(row => row.revision!==ctx.revision))
 const query = ref('')
 const status = ref('')
 const admin = computed(() => ctx.role === 'admin')
 // A rotated certificate keeps its logical ID. Compare file versions so a
 // different draft never inherits an earlier chain's valid badge.
-const activeFiles = ref<Map<string, string>>()
+const activeFiles = ref<Map<string, Certificate>>()
 const basisError = ref('')
 watch(() => ctx.revision, async revision => {
   activeFiles.value = undefined
+  recordId.value = ''
   basisError.value = ''
   try {
     const active = !ctx.dirty ? ctx.config.certificates : !revision ? [] :
       (await ctx.api<Revision>('/revisions/'+revision)).config.certificates
-    if (ctx.revision === revision) activeFiles.value = new Map(active.map(c => [c.id, c.certFile]))
+    if (ctx.revision === revision) activeFiles.value = new Map(active.map(c => [c.id, {...c}]))
   } catch (err) {
     if (ctx.revision === revision) basisError.value = message(err)
   }
@@ -45,18 +53,21 @@ const rows = computed(() => {
     }
   }
   return ctx.config.certificates.map(cert => {
-    const pending = activeFiles.value && activeFiles.value.get(cert.id) !== cert.certFile
+    const active = activeFiles.value?.get(cert.id)
+    const pending = !!activeFiles.value && (active?.certFile!==cert.certFile || active?.keyFile!==cert.keyFile)
+    const info = !pending && active && !failed.value && !mismatch.value ? summary.get(cert.id) : undefined
     return {
-      cert, pending, listeners: bindings.get(cert.id) ?? [],
-      info: !pending && activeFiles.value ? summary.get(cert.id) : undefined,
+      cert, pending, info, listeners: bindings.get(cert.id) ?? [],
+      check: info?.renewal && renewalView(cert.id, info.revision, info.renewal, readAt.value),
     }
   })
 })
+const record = computed(() => recordId.value ? rows.value.find(row => row.cert.id===recordId.value)?.check : undefined)
 const controls = [
   {id:'',label:'全部证书',icon:ShieldCheck,match:()=>true},
   {id:'linked',label:'已关联监听器',icon:Link2,match:(r:typeof rows.value[number])=>!!r.listeners.length},
   {id:'pending',label:'待发布',icon:Upload,match:(r:typeof rows.value[number])=>!!r.pending},
-  {id:'attention',label:'需关注',icon:CircleAlert,attention:true,match:(r:typeof rows.value[number])=>!!r.info && r.info.status!=='valid'},
+  {id:'attention',label:'需关注',icon:CircleAlert,attention:true,match:(r:typeof rows.value[number])=>!!r.info && (r.info.status!=='valid' || !!r.check?.attention)},
 ]
 const filters = computed(()=>controls.map(c=>({...c,count:rows.value.filter(c.match).length})))
 const filtered = computed(() => {
@@ -151,17 +162,23 @@ const { page, visible } = usePage(query,status)
       <button v-if="admin" class="op-btn primary" @click="open('import')"><Upload :size="15"/>导入证书</button>
     </Search>
     <p v-if="failed || basisError" role="alert" class="ops-failure">{{ failed || basisError }}</p>
+    <p v-else-if="mismatch" role="alert" class="ops-failure">证书清单和页面基线版本不一致。请先导出草案，核对发布历史并重新加载配置。</p>
     <div v-if="filtered.length" class="ops-scroll op-mobile-list">
       <table>
         <thead><tr><th>证书 / 域名</th><th>有效状态</th><th>到期时间</th><th>关联监听器</th><th v-if="admin">管理</th></tr></thead>
         <tbody>
-          <tr v-for="{cert,info,listeners,pending} in visible(filtered)" :key="cert.id">
+          <tr v-for="{cert,info,listeners,pending,check} in visible(filtered)" :key="cert.id">
             <td>
               <strong class="op-title"><FileCheck2 :size="15"/>{{ cert.id }}</strong>
               <div v-if="info" class="ops-tip op-wrap" :title="info.subject">{{ info.names?.join('、') || info.subject }}</div>
             </td>
             <td><span v-if="info" class="op-tag" :class="info.status==='valid'?'good':'warn'">{{ labels[info.status] }}</span>
-              <span v-else class="op-tag">{{ loading ? '查询中' : pending ? '待发布' : '未获取' }}</span></td>
+              <span v-else class="op-tag">{{ loading ? '查询中' : pending ? '待发布' : '未获取' }}</span>
+              <button v-if="check" type="button" class="report-link" :class="{attention:check.attention}"
+                :aria-label="cert.id+' 续期记录，'+check.title" @click="recordId=cert.id">
+                <CalendarClock :size="13"/>{{ check.title }}<ChevronRight :size="12"/>
+              </button>
+            </td>
             <td class="op-mono">{{ dateTime(info?.expiresAt, true) }}
               <div v-if="info?.expiresAt && ['valid','expiring'].includes(info.status)" class="ops-tip">剩余 {{ info.daysLeft }} 天</div>
             </td>
@@ -190,6 +207,7 @@ const { page, visible } = usePage(query,status)
     <Pager v-model="page" :count="filtered.length" />
   </div>
   <p class="ops-tip">关联关系按当前草案展示。证书状态来自已发布版本，替换后请重新发布并验证客户端握手。</p>
+  <RenewalStatus v-if="record" :id="recordId" :state="record" :revision="ctx.revision" @close="recordId=''"/>
   <RenewalDialog v-if="admin && renewal" :ctx="ctx" @close="renewal = false" />
   <Dialog v-if="mode === 'remove'" title="移除证书引用" submit="移除引用" danger :error="error" @close="open(null)" @submit="save">
     <p>确认从草案中移除 <strong>{{ selected }}</strong>？服务器中的文件会保留，供历史版本恢复使用。</p>
@@ -211,6 +229,9 @@ const { page, visible } = usePage(query,status)
   </Dialog>
 </template>
 <style scoped>
+.report-link {display:flex;align-items:center;gap:4px;padding:3px 0;margin-top:4px;color:var(--blue);font-size:12px;line-height:1.45}
+.report-link.attention {color:#92530b}
+.report-link:hover {text-decoration:underline;text-underline-offset:3px}
 .pem-section .op-actions {justify-content:space-between;margin-bottom:6px}
 .pem-section .op-btn {position:relative;overflow:hidden}
 .pem-section input[type=file] {position:absolute;inset:0;opacity:0;cursor:pointer}

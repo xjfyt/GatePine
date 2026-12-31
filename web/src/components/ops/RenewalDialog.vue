@@ -27,8 +27,8 @@ async function load() {
   failure.value = ''
   try {
     const current = await ctx.api<Revision>('/config')
-    const info = await ctx.api<{id:string;names:string[]}[]>('/certificates')
-    if (current.revision !== (await ctx.api<Revision>('/config')).revision)
+    const info = await ctx.api<{id:string;names:string[];revision:number}[]>('/certificates')
+    if (info.some(c => c.revision!==current.revision) || current.revision !== (await ctx.api<Revision>('/config')).revision)
       throw new Error('读取期间版本已变更，请重新加载。')
     active.value = current
     materials.value = info
@@ -54,6 +54,7 @@ const dnsFile = ref('/run/secrets/dns.ini')
 const agree = ref(false)
 const email = ref('')
 const tokenFile = ref('/run/secrets/gatepine-token')
+const statusDir = ref('')
 const caFile = ref('')
 const available = computed(()=>{
   const bound=new Set(active.value?.config.listeners.filter(l=>l.protocol==='https').flatMap(l=>l.certificateIds))
@@ -83,6 +84,7 @@ const plan = computed(()=>renewalCommand({
   source:source.value, sni:sni.value, connect:connect.value, port:port.value,
   days:days.value, hours:hours.value, adminPort:adminPort.value,
   directory:source.value==='webroot'?webroot.value:directory.value, tokenFile:tokenFile.value,
+  statusDir:statusDir.value,
   caFile:caFile.value, agree:agree.value, email:email.value, dnsPlugin:plugin.value, dnsFile:dnsFile.value,
 }))
 function go(page:string) {
@@ -123,6 +125,7 @@ watch(plan,()=>{if(!loading.value && active.value) failure.value=''})
           :value="plan.command" @focus="code?.select()"/>
       </label>
       <p class="ops-tip">需要 Python 3.9 及以上版本。请先核对路径、授权与端口，再由进程管理器持续运行。避免重复调度同一证书。监控外部进程日志，并在访问密钥到期前及时更换文件。</p>
+      <p v-if="statusDir" class="ops-tip">运行前请确认报告目录已存在，网关已通过 GATEPINE_RENEWAL_DIR 读取同一目录。任务启动后回到域名证书页面，刷新查看续期记录。</p>
       <button type="button" class="op-btn edit" @click="preview=false;failure=''"><ArrowLeft :size="14"/>返回修改</button>
     </template>
     <template v-else>
@@ -174,6 +177,9 @@ watch(plan,()=>{if(!loading.value && active.value) failure.value=''})
         </div>
       </details>
       <label>访问密钥文件路径<input v-model.trim="tokenFile" required spellcheck="false"/></label>
+      <label>续期状态目录<input v-model.trim="statusDir" spellcheck="false" maxlength="512" placeholder="可选，例如 /var/lib/gatepine-renew/status"/>
+        <span class="ops-tip">单独创建一个目录供续期用户写入。网关通过 GATEPINE_RENEWAL_DIR 只读访问同一目录，显示检查、发布和握手记录。留空不写报告。</span>
+      </label>
       <div class="hint"><ShieldCheck :size="17"/><span>仅填文件路径。请为续期任务创建独立的管理员
         <button type="button" @click="go('keys')">访问密钥<ArrowUpRight :size="12"/></button>，授权读取配置、发布与回滚、导入证书。密钥文件仅限属主读取。</span>
       </div>

@@ -45,3 +45,16 @@ test('invalid metadata and out-of-range parameters never produce partial command
     assert.equal(result.command,'')
   }
 })
+
+test('renewal reports are opt-in and require a separate absolute directory',()=>{
+  assert.doesNotMatch(renewalCommand(plan).command,/--status-dir/)
+  assert.doesNotMatch(renewalCommand({...plan,statusDir:''}).command,/--status-dir/)
+  const withStatus=renewalCommand({...plan,statusDir:'/var/lib/renew job/status'})
+  assert.match(withStatus.command,/--status-dir='\/var\/lib\/renew job\/status'/)
+  assert.match(withStatus.command,/--watch --apply$/)
+  for(const statusDir of ['../renew','/','//','/a/../b','/a/./b',"/folder'","/status\n"]) {
+    const result=renewalCommand({...plan,statusDir})
+    assert.ok(result.error)
+    assert.equal(result.command,'')
+  }
+})

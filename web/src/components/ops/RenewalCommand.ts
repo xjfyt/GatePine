@@ -2,7 +2,7 @@ export interface RenewalPlan {
   id:string; listener:string; names:string[]; sni:string; port:number; connect:string
   source:'pem'|'dns'|'webroot'; directory:string; email:string; agree:boolean
   dnsPlugin:string; dnsFile:string; tokenFile:string; adminPort:number; caFile:string
-  days:number; hours:number
+  days:number; hours:number; statusDir?:string
 }
 
 function ip(host:string) {
@@ -77,6 +77,11 @@ export function renewalCommand(p:RenewalPlan):{error:string; command:string} {
   if (p.caFile) add('ca-file',p.caFile)
   add('admin','http://127.0.0.1:'+p.adminPort)
   add('token-file',p.tokenFile)
+  if (p.statusDir) {
+    if (!path(p.statusDir) || !p.statusDir.replaceAll('/','').trim())
+      return fail('续期状态目录须为专用的绝对路径。')
+    add('status-dir',p.statusDir)
+  }
   add('renew-before-days',p.days)
   add('interval-hours',p.hours)
   lines.push('--watch --apply')
