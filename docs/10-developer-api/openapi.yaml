@@ -360,7 +360,7 @@ paths:
       security: *sessionOrKey
       x-access-key-scope: config:read
       summary: 试算候选配置的路由、来源与策略分支
-      description: 只做离线判断，省略 peerIp 时不使用管理客户端地址。试算不执行插件、不扣业务额度、不访问上游。
+      description: 只做离线判断，省略 peerIp 时不使用管理客户端地址。试算不执行插件、不扣业务额度、不访问上游，也不核对聚合源与本机管理端口的冲突。
       requestBody:
         required: true
         content:
@@ -375,7 +375,7 @@ paths:
               peerIp: 127.0.0.1
       responses:
         '200':
-          description: 路由试算结果。重定向返回实际状态码，灰度保留两个分支。试算不随机抽样，按来源 IP 稳定灰度时可额外给出候选服务
+          description: 路由试算结果。重定向返回实际状态码，灰度保留两个分支，按来源 IP 稳定灰度时可额外给出候选服务。聚合只有一个父分支，各并行源另见 aggregate.sources
           headers: *headers
           content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}
         '422': {$ref: '#/components/responses/Error'}
@@ -605,6 +605,7 @@ paths:
         顶层和分钟流量按传输进度累计。请求、错误、各对象流量及访问日志在事件完成后入账，WebSocket 隧道关闭时另补流量。
         原生 gRPC 仅在记录状态为 200 且 grpcStatus 为字符串 0 时成功。业务错误可以同时计入 2xx 和 errors。
         启用小时历史时另有 hourly 状态对象，跨重启的小时序列由独立接口按需读取。
+        配置了聚合路由或本进程已有聚合记录时另有 aggregate。部分成功为 200，按 aggregate.partial 统计。
       responses:
         '200':
           description: 内存统计快照
@@ -1070,6 +1071,28 @@ components:
       then:
         properties: {sticky: {const: true}}
         not: {required: [candidateServiceId]}
+    SimulationAggregate:
+      type: object
+      additionalProperties: false
+      required: [timeoutMs, sources]
+      description: 仅命中聚合路由时返回。按配置顺序列出所有并行源，含默认值和各服务的来源检查结果
+      properties:
+        timeoutMs: {$ref: '#/components/schemas/Aggregate/properties/timeoutMs'}
+        sources:
+          type: array
+          minItems: 2
+          maxItems: 4
+          contains: {properties: {required: {const: true}}}
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, serviceId, path, required, access]
+            properties:
+              name: {$ref: '#/components/schemas/AggregateSource/properties/name'}
+              serviceId: {$ref: '#/components/schemas/Id'}
+              path: {$ref: '#/components/schemas/AggregatePath'}
+              required: {type: boolean}
+              access: {type: string, enum: [allow, deny, unknown], description: 仅表示此源的服务 ACL。无限制时为 allow，有限制但来源未确定时为 unknown。任一源拒绝会阻止整个请求}
     Match:
       type: object
       required: [routeId, action, target, path, reasons, peerSource, policyIds, branches]
@@ -1078,11 +1101,12 @@ components:
         policyIds: {type: array, maxItems: 16, items: {$ref: '#/components/schemas/Id'}, description: 按配置顺序列出绑定的策略，部分步骤可能提前结束}
         branches: {type: array, minItems: 1, maxItems: 2, items: {$ref: '#/components/schemas/SimulationBranch'}, description: 有灰度时依次列主服务与灰度服务}
         routeId: {type: string, description: 未命中时为空字符串}
-        action: {type: string, enum: [proxy, static, redirect, ai, noMatch]}
-        target: {type: string, description: 主服务 ID、挂载目录或去掉查询与片段的重定向地址。AI 动作返回路由 ID，试算不选择模型部署}
+        action: {type: string, enum: [proxy, static, redirect, ai, aggregate, noMatch]}
+        target: {type: string, description: 主服务 ID、挂载目录或去掉查询与片段的重定向地址。AI 动作返回路由 ID，试算不选择模型部署。聚合时为空字符串}
         canaryServiceId: {$ref: '#/components/schemas/Id', description: 仅命中灰度代理时返回灰度服务 ID}
         canaryPercent: {type: integer, minimum: 1, maximum: 100, description: 仅命中灰度代理时返回灰度比例}
         affinity: {$ref: '#/components/schemas/SimulationAffinity'}
+        aggregate: {$ref: '#/components/schemas/SimulationAggregate'}
         path: {type: string, description: 改写后的路径，四层路由或未命中时为空}
         reasons: {$ref: '#/components/schemas/Strings'}
         redirectCode: {type: integer, enum: [301, 302, 303, 307, 308], description: 仅命中重定向时返回实际生效的状态码}
@@ -1093,6 +1117,16 @@ components:
         canaryServiceId: [canaryPercent]
         canaryPercent: [canaryServiceId]
       allOf:
+        - if: {properties: {action: {const: aggregate}}}
+          then:
+            required: [aggregate]
+            properties:
+              target: {const: ''}
+              policyIds: {minItems: 1}
+              branches:
+                maxItems: 1
+                items: {properties: {serviceId: {const: ''}, percent: {const: 100}}}
+          else: {not: {required: [aggregate]}}
         - if: {anyOf: [{required: [canaryServiceId]}, {required: [affinity]}]}
           then: {properties: {action: {const: proxy}}}
         - if: {required: [affinity], properties: {affinity: {required: [candidateServiceId]}}}
@@ -1129,12 +1163,23 @@ components:
         properties:
           services: {minItems: 1}
           policies:
-            contains:
+            contains: &businessAuth
               anyOf:
                 - {required: [apiKeyEnv], properties: {apiKeyEnv: {minLength: 1}}}
                 - {required: [consumers], properties: {consumers: {minItems: 1}}}
           aiTargets: {minItems: 1}
       else: {properties: {aiTargets: {maxItems: 0}}}
+      allOf:
+        - if:
+            required: [routes]
+            properties:
+              routes: {contains: {properties: {action: {const: aggregate}}}}
+          then:
+            required: [listeners, services, policies]
+            properties:
+              listeners: {contains: {properties: {protocol: {enum: [http, https]}}}}
+              services: {contains: {required: [aggregatePaths], properties: {aggregatePaths: {minItems: 1}}}}
+              policies: {contains: *businessAuth}
     AiModelName:
       type: string
       pattern: '^[A-Za-z0-9._:-]+(?:/[A-Za-z0-9._:-]+)*$'
@@ -1237,6 +1282,63 @@ components:
       default: []
       items: {type: string, minLength: 1}
       description: IPv4、IPv6 或 CIDR，拒绝优先。HTTP(S) 来源由监听器可信代理配置决定，四层按连接对端判断
+    AggregatePath:
+      type: string
+      maxLength: 256
+      pattern: '^/(?:[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*)?$'
+      not: {pattern: '/\.{1,2}(?:/|$)'}
+      description: 入口和源共用的精确 ASCII 路径。允许根路径，禁止空段、点段、编码、查询串和片段
+    AggregateSource:
+      type: object
+      additionalProperties: false
+      required: [name, serviceId, path]
+      properties:
+        name: {type: string, pattern: '^[a-z][a-z0-9_]{0,31}$', description: 在 data 和 errors 中使用的名称}
+        serviceId: {$ref: '#/components/schemas/Id'}
+        path: {$ref: '#/components/schemas/AggregatePath', description: 必须列在该服务的 aggregatePaths 中}
+        required: {type: boolean, default: true, description: 设为 false 可在此源读取失败时返回部分数据。服务来源限制仍然生效}
+    Aggregate:
+      type: object
+      additionalProperties: false
+      required: [sources]
+      description: 仅限 aggregate 动作，禁止 null。各源共享一次业务鉴权和总时限。业务 GET 的合成响应见 AggregateResult，管理接口只处理配置与试算
+      x-business-result: {$ref: '#/components/schemas/AggregateResult'}
+      properties:
+        timeoutMs: {type: integer, minimum: 50, maximum: 5000, default: 1000, description: 从父请求开始计算，包含插件授权、取数、校验与组装。预留最后 5 毫秒组装}
+        sources:
+          type: array
+          minItems: 2
+          maxItems: 4
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/AggregateSource'}
+          contains: {properties: {required: {const: true}}}
+          description: 至少一个必需源。服务端还会分别检查名称和 serviceId 与 path 的组合不重复
+    AggregateResult:
+      type: object
+      additionalProperties: false
+      required: [complete, data, errors]
+      description: 业务入口的合成 JSON。完整与部分成功均为 200。必需源失败或网关整体失败清空 data，返回 502、503 或 504。预检和前置拒绝沿用原响应
+      properties:
+        complete: {type: boolean}
+        data:
+          type: object
+          maxProperties: 4
+          propertyNames: {$ref: '#/components/schemas/AggregateSource/properties/name'}
+          additionalProperties: {type: [object, array]}
+        errors:
+          type: object
+          maxProperties: 4
+          propertyNames:
+            anyOf: [{$ref: '#/components/schemas/AggregateSource/properties/name'}, {const: _gateway}]
+          properties:
+            _gateway: {type: string, enum: [busy, timeout, upstream, unavailable]}
+          additionalProperties: {type: string, enum: [timeout, busy, unavailable, upstream, invalid_json, too_large]}
+      if: {properties: {complete: {const: true}}}
+      then: {properties: {data: {minProperties: 2}, errors: {maxProperties: 0}}}
+      else:
+        properties: {data: {maxProperties: 3}, errors: {minProperties: 1}}
+        if: {properties: {errors: {required: [_gateway]}}}
+        then: {properties: {data: {maxProperties: 0}, errors: {maxProperties: 1}}}
     Service:
       type: object
       additionalProperties: false
@@ -1246,6 +1348,13 @@ components:
         note: {$ref: '#/components/schemas/Note'}
         allowIps: {$ref: '#/components/schemas/IpList', description: 空列表允许所有未被拒绝的对端}
         denyIps: {$ref: '#/components/schemas/IpList'}
+        aggregatePaths:
+          type: array
+          default: []
+          maxItems: 16
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/AggregatePath'}
+          description: 允许聚合读取的精确路径，空列表在输出中省略。非空时所有节点必须是固定单播 IP，端口不得与网关管理或任一业务 TCP 监听端口相同
         llm: {type: boolean, default: false, description: 对指定 HTTP 类上游启用推理流量统计}
         protocol: {type: string, enum: [http, https, h2c, tcp, udp]}
         endpoints: {type: array, minItems: 1, maxItems: 256, items: {$ref: '#/components/schemas/Endpoint'}}
@@ -1261,6 +1370,25 @@ components:
       if: {properties: {protocol: {enum: [tcp, udp]}}}
       then: {properties: {llm: {const: false}, maxInFlight: {const: 0}, responseIdleMs: {const: 0}, healthHost: {const: ''}}}
       allOf:
+        - if: {required: [aggregatePaths], properties: {aggregatePaths: {minItems: 1}}}
+          then:
+            properties:
+              protocol: {enum: [http, https]}
+              llm: {const: false}
+              retries: {const: 0}
+              preserveHost: {const: false}
+              endpoints:
+                items:
+                  properties:
+                    host:
+                      anyOf:
+                        - format: ipv4
+                          pattern: '^(?:[1-9][0-9]?|1[0-9]{2}|2[01][0-9]|22[0-3])(?:\.[0-9]{1,3}){3}$'
+                        - format: ipv6
+                          pattern: '^[0-9a-fA-F]*:[0-9a-fA-F]*:[0-9a-fA-F:.]*$'
+                          not: {pattern: '^(?:[fF]{2}[0-9a-fA-F]{2}:|::$)'}
+            if: {properties: {protocol: {const: https}}}
+            then: {required: [serverName], properties: {serverName: {minLength: 1}}}
         - if: {required: [healthHost], properties: {healthHost: {minLength: 1}}}
           then: {required: [healthPath], properties: {healthPath: {minLength: 1}}}
         - if: {properties: {timeoutMs: {const: 0}}}
@@ -1298,13 +1426,14 @@ components:
         listenerId: {$ref: '#/components/schemas/Id'}
         host: {type: string}
         pathPrefix: {type: string}
-        requestId: {type: boolean, default: false, description: 仅 HTTP(S) 监听可开启。命中后生成 UUID v4，写入回源请求和业务响应的 X-Request-ID 及近期日志}
-        exactPath: {type: boolean, default: false, description: 仅 HTTP(S) 代理、静态和重定向可开启。按规范化路径精确匹配 pathPrefix，不包含查询串}
+        requestId: {type: boolean, default: false, description: 仅 HTTP(S) 监听可开启。命中后生成 UUID v4，写入业务响应和近期日志。普通回源携带此标识，聚合子请求不携带}
+        exactPath: {type: boolean, default: false, description: HTTP(S) 代理、静态和重定向可开启，聚合必须开启。按规范化路径精确匹配 pathPrefix，不包含查询串}
         methods: {type: array, maxItems: 32, uniqueItems: true, items: {type: string, maxLength: 32}}
         headers: {$ref: '#/components/schemas/Fields', maxProperties: 32}
         query: {$ref: '#/components/schemas/Fields', maxProperties: 32}
         priority: {type: integer, format: int32, default: 0}
-        action: {type: string, enum: [proxy, static, redirect, ai]}
+        action: {type: string, enum: [proxy, static, redirect, ai, aggregate]}
+        aggregate: {$ref: '#/components/schemas/Aggregate'}
         serviceId: {type: string}
         canaryServiceId:
           type: string
@@ -1331,6 +1460,8 @@ components:
       if: {required: [rewritePrefix], properties: {rewritePrefix: {minLength: 1}}}
       then: {properties: {action: {const: proxy}, stripPrefix: {const: false}}}
       allOf:
+        - if: {required: [aggregate]}
+          then: {properties: {action: {const: aggregate}}}
         - if: {required: [canaryServiceId], properties: {canaryServiceId: {minLength: 1}}}
           then:
             required: [canaryPercent]
@@ -1358,6 +1489,31 @@ components:
           properties: {action: {const: static}, redirectCode: {const: 0}, mount: {minLength: 1}, serviceId: {const: ''}, redirect: {const: ''}}
         - required: [redirect]
           properties: {action: {const: redirect}, redirect: {minLength: 1}, serviceId: {const: ''}, mount: {const: ''}, spa: {const: false}, stripPrefix: {const: false}}
+        - required: [host, pathPrefix, exactPath, methods, policyIds, aggregate]
+          description: |
+            HTTP(S) 只读 JSON 聚合。入口为无端口的精确 ASCII 域名或 IP，需绑定非空 apiKeyEnv 或 consumers。
+            禁用请求头改写，保护合成响应的类型、长度、编码、传输和缓存头。插件有效时限须小于总时限。
+          properties:
+            action: {const: aggregate}
+            host:
+              maxLength: 253
+              anyOf:
+                - {pattern: '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$'}
+                - {format: ipv6, pattern: '^[0-9a-fA-F]*:[0-9a-fA-F]*:[0-9a-fA-F:.]*$'}
+                - {pattern: '^\[[0-9a-fA-F]*:[0-9a-fA-F]*:[0-9a-fA-F:.]*\]$'}
+            pathPrefix: {$ref: '#/components/schemas/AggregatePath'}
+            methods: {const: [GET]}
+            exactPath: {const: true}
+            policyIds: {minItems: 1}
+            headers: {maxProperties: 0}
+            query: {maxProperties: 0}
+            serviceId: {const: ''}
+            mount: {const: ''}
+            spa: {const: false}
+            redirect: {const: ''}
+            redirectCode: {const: 0}
+            stripPrefix: {const: false}
+            idleSeconds: {const: 0}
         - required: [host, pathPrefix, policyIds]
           description: AI 路由要求 HTTP(S) 监听和业务鉴权策略，通过非空 apiKeyEnv 或 consumers 授权。入口前缀后接 /v1，部署通过 aiTargets 绑定
           properties:
@@ -1877,6 +2033,32 @@ components:
           if: {properties: {updatedAt: {type: 'null'}}}
           then: {properties: {series: {maxItems: 0}}}
           else: {properties: {series: {minItems: 1}}}
+    AggregateMetrics:
+      type: object
+      additionalProperties: false
+      required: [limit, inUse, complete, partial, failed, cancelled, rejected, sources]
+      description: 进程内所有路由和版本共享的聚合占用和累计终态。从授权后尝试取得名额开始计数，交给 HTTP 层后的断开不改写本次终态
+      properties:
+        limit: {type: integer, const: 16}
+        inUse: {type: integer, minimum: 0, maximum: 16, description: 正在取数、组装或仍持有合成响应数据的名额}
+        complete: {$ref: '#/components/schemas/UInt', description: 全部源成功}
+        partial: {$ref: '#/components/schemas/UInt', description: 仅可选源失败，已返回部分结果}
+        failed: {$ref: '#/components/schemas/UInt', description: 必需源或网关整体失败，含 rejected}
+        cancelled: {$ref: '#/components/schemas/UInt', description: 合成响应交给 HTTP 层前取消}
+        rejected: {$ref: '#/components/schemas/UInt', description: 实例聚合名额已满，属于 failed 的子集}
+        sources:
+          type: object
+          additionalProperties: false
+          required: [ok, timeout, busy, unavailable, upstream, invalid_json, too_large]
+          description: 只统计已完成或超时的子请求。父请求取消时未完成的源不计入
+          properties:
+            ok: {$ref: '#/components/schemas/UInt'}
+            timeout: {$ref: '#/components/schemas/UInt'}
+            busy: {$ref: '#/components/schemas/UInt'}
+            unavailable: {$ref: '#/components/schemas/UInt'}
+            upstream: {$ref: '#/components/schemas/UInt'}
+            invalid_json: {$ref: '#/components/schemas/UInt'}
+            too_large: {$ref: '#/components/schemas/UInt'}
     Metrics:
       allOf:
         - {$ref: '#/components/schemas/Traffic'}
@@ -1888,6 +2070,7 @@ components:
             ready: {type: boolean}
             revision: {$ref: '#/components/schemas/UInt', description: 读取当前资源时的配置版本，累计计数和日志可以跨版本}
             plugins: {$ref: '#/components/schemas/PluginMetrics'}
+            aggregate: {$ref: '#/components/schemas/AggregateMetrics'}
             hourly:
               description: 仅启用小时历史时出现，历史序列通过 GET /metrics/hourly 读取
               allOf:
@@ -2020,7 +2203,7 @@ components:
                 properties:
                   time: {$ref: '#/components/schemas/Time'}
                   route: {type: string}
-                  service: {type: string, description: 实际选择的服务 ID。来源受限时记录拒绝请求的服务，无服务时为空}
+                  service: {type: string, description: 实际选择的服务 ID。普通代理来源受限时记录拒绝请求的服务，无服务或聚合时为空}
                   revision: {$ref: '#/components/schemas/UInt', description: 请求或会话选路时的配置版本，未知时为 0}
                   requestId: {type: string, format: uuid, description: 仅命中启用 requestId 的 HTTP 路由时出现}
                   canary: {type: boolean, description: 记录启用灰度时的选路结果。true 为灰度服务，false 为主服务}
@@ -2029,6 +2212,7 @@ components:
                     description: HTTP 处理结果或 UDP 丢弃原因。upstream 表示收到上游响应，service_busy 表示本地服务并发已满，no_healthy 表示无可用节点
                     enum: [upstream, idle_timeout, service_busy, no_healthy, upstream_timeout, upstream_error, shutdown, plugin_denied, plugin_unavailable,
                       invalid_request, body_limit, forbidden, unmatched, policy, preflight, static, redirect, ai, cancelled,
+                      aggregate, aggregate_partial, aggregate_failed, aggregate_busy, aggregate_timeout,
                       internal, invalid_source, stream_error, udp_queue_full, udp_session_limit, udp_receive_error,
                       udp_reply_budget, udp_reply_timeout]
                   grpcStatus: {$ref: '#/components/schemas/GrpcStatus', description: 仅原生 gRPC 调用出现，与 status 和 reason 同时判读}

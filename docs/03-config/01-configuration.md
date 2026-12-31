@@ -22,7 +22,7 @@
 |---|---|---|
 | `listeners` | 入口地址、端口、协议、连接上限与可信代理 | HTTPS 的 `certificateIds` 指向证书 |
 | `services` | 上游协议、节点、访问名单、超时、探活与可选推理统计 | 每个 `endpoints` 节点提供 `host` 与 `port` |
-| `routes` | 选择入口、匹配请求，执行代理、静态文件、重定向或 AI 动作 | `listenerId` 指向入口，代理的 `serviceId` 指向服务，`policyIds` 绑定策略 |
+| `routes` | 选择入口、匹配请求，执行代理、静态文件、重定向、聚合或 AI 动作 | `listenerId` 指向入口，代理的 `serviceId` 指向服务，`policyIds` 绑定策略 |
 | `certificates` | 已导入的证书及私钥文件引用 | `certFile` 和 `keyFile` 相对数据目录的 `certs/` 解析 |
 | `policies` | 内置访问控制、配额、请求与响应处理 | 多条 HTTP 路由可以复用一个策略 ID |
 | `aiTargets` | 可选模型部署，空数组在输出中省略。上限 512 条 | `routeId` 绑定 AI 路由，`serviceId` 绑定 HTTP(S) 服务 |
@@ -37,7 +37,7 @@
 
 | `listeners[].protocol` | 可用动作与上游 | 配置重点 |
 |---|---|---|
-| `http`、`https` | `proxy` 到 `http`、`https`、`h2c`，或 `static`、`redirect`、`ai` | `https` 在网关终止 TLS，需要 `certificateIds`，其他协议不得绑定入口证书。明文 HTTP/2 上游选 `h2c` |
+| `http`、`https` | `proxy` 到 `http`、`https`、`h2c`，或 `static`、`redirect`、`aggregate`、`ai` | `https` 在网关终止 TLS，需要 `certificateIds`，其他协议不得绑定入口证书。明文 HTTP/2 上游选 `h2c` |
 | `tcp` | `proxy` 到 `tcp` | 按监听入口选定目标，不填域名、HTTP 路径或方法 |
 | `tls` | `proxy` 到 `tcp` | 透传 TLS，必须填写 `host`，按可见 SNI 匹配或使用 `*`。实际握手和证书由上游负责 |
 | `udp` | `proxy` 到 `udp` | 按来源保留回包映射。同一地址的 TCP 和 UDP 可用相同数字端口 |
@@ -125,8 +125,9 @@ SSH、数据库和缓存使用 `tcp` 服务。为每个独立入口建立监听�
 | `static` | `mount` 是数据目录中 `sites/` 下的相对目录。Unix 上只读访问，禁止隐藏目录和符号链接，仅接受 GET 与 HEAD |
 | `redirect` | `redirect` 指定站内绝对路径或 HTTP(S) 网址，`redirectCode` 指定状态码。缺省或 0 使用 307 |
 | `ai` | 挂载[模型接口](./03-ai-gateway.md)，自动移除入口前缀。需绑定业务密钥策略和至少一个部署，在部署里选择服务。禁用其他动作、查询条件和路径改写 |
+| `aggregate` | [并行读取 JSON](./07-aggregate.md)，须用精确域名或 IP、精确路径、单一 GET 及业务认证。2 至 4 个固定源分别在服务的 `aggregatePaths` 中授权。空许可列表禁止聚合读取，不影响普通代理 |
 
-HTTP 代理、静态站点和重定向的 `exactPath` 默认为 `false`。设置为 `true` 时，仅匹配规范化后与 `pathPrefix` 完全相同的路径。例如 `/api?view=list` 可以命中精确的 `/api`，`/api/orders` 仍走下层或前缀规则。查询条件如有配置则另外检查。AI 和四层路由不接受精确路径开关。
+聚合路由要求 `exactPath` 为 `true`，只接收无查询参数的固定路径。HTTP 代理、静态站点和重定向的 `exactPath` 默认为 `false`。设置为 `true` 时，仅匹配规范化后与 `pathPrefix` 完全相同的路径。例如 `/api?view=list` 可以命中精确的 `/api`，`/api/orders` 仍走下层或前缀规则。查询条件如有配置则另外检查。AI 和四层路由不接受精确路径开关。
 
 下例是 `routes` 中的一条 HTTP 代理规则。每次匹配订单查询接口的请求有 10% 概率交给新服务，子路径不参与本条灰度。使用前须定义两个服务和一个 HTTP(S) 监听器。
 
@@ -143,7 +144,7 @@ HTTP 代理、静态站点和重定向的 `exactPath` 默认为 `false`。设置
 
 默认每次请求独立抽样。给上例增加 `"affinity":{"source":"clientIp"}` 可让同一路由下的相同来源 IP 稳定访问同一版本。若还希望优先使用同一节点，增加 `"sticky":true`。不分灰度时也能单独保持节点。对于共用出口的客户端，可以按内置业务策略验证的调用方保持节点，此时只允许关闭灰度或 100% 切换。字段约束、试算样例和撤回步骤见[稳定灰度与节点保持](./06-affinity.md)。
 
-HTTP(S) 路由的 `requestId` 默认关闭。开启后，每个命中该路由的请求生成一个 UUID v4。网关用同一值写入回源请求、客户端响应的 `X-Request-ID` 和近期访问记录的 `requestId`。客户端、策略或上游提供的同名头不能替换生成值。AI 供应商请求也会收到这个标识。仅在需要排查的路由开启，避免把请求 ID 用作身份凭据。
+HTTP(S) 路由的 `requestId` 默认关闭。开启后，每个命中该路由的请求生成一个 UUID v4。网关用同一值写入回源请求、客户端响应的 `X-Request-ID` 和近期访问记录的 `requestId`。客户端、策略或上游提供的同名头不能替换生成值。AI 供应商请求也会收到这个标识。聚合仅在父请求的日志和响应使用该标识，内部 GET 不携带调用方的请求头、身份或请求 ID。仅在需要排查的路由开启，避免把请求 ID 用作身份凭据。
 
 开启 `spa` 后，文件缺失、末段不含点号且 `Accept` 显式接受 `text/html` 时可返回挂载根目录的 `index.html`。给资源目录单独配置更长前缀并关闭 `spa`，可以让浏览器正确收到资源缺失错误。
 

@@ -6,6 +6,7 @@
 > - `src/auth/keys.rs`、`src/auth/usage.rs` — 访问密钥、授权范围和使用统计
 > - `src/oidc.rs`、`src/oidc/provider.rs`、`src/oidc/state.rs`、`src/auth/federation.rs` — OIDC 回调、短期凭据与本地账号绑定
 > - `src/model.rs`、`src/affinity.rs`、`src/routing/simulation.rs` — 配置模型、稳定分组与路由试算
+> - `src/routing/validation/aggregate.rs`、`src/aggregate/stats.rs`、`scripts/check-aggregate.py` — 聚合许可、计数与契约回归
 > - `src/acl.rs`、`src/policy/validate.rs`、`src/policy/compiled.rs`、`src/policy/cors.rs`、`src/web.rs` — 服务访问限制、请求头与响应头、CORS 和灰度选路
 > - `src/acl/trusted.rs`、`src/policy/consumer.rs` — 来源解析、调用方身份与共享额度
 > - `src/pool/limits.rs`、`src/proxy/guarded.rs` — 服务回源并发和响应正文空闲限制
@@ -22,7 +23,7 @@
 > - `src/main.rs`、`src/stream/udp.rs` — 业务并发参数和 UDP 会话限制
 >
 > **维护提示** — 调整路径、权限、字段、默认值或错误处理时，连同同目录的 OpenAPI 定义和控制台调用方一起核对
-> **最后验证** — 2027-01-01，macOS arm64 通过既有 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误、四层会话、WebSocket、gRPC 及 Prometheus 文本与 JSON 指标。新增 `affinity` 与按 ID 查询插件状态按代码和契约静态核对。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
+> **最后验证** — 2027-01-01，macOS arm64 通过既有 OpenAPI 与示例校验。回环核对试算、发布、证书回执、插件错误、四层会话、WebSocket、gRPC 及 Prometheus 文本与 JSON 指标。新增 `affinity`、按 ID 查询插件状态与只读 JSON 聚合按代码和契约静态核对。其余环境与未覆盖范围见[工程进度](../../PROGRESS.md)
 
 ## 一、确认管理入口
 
@@ -175,7 +176,7 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 
 无效组合返回 `422`。命中启用此项的路由时，单次试算和批量对照两侧的匹配结果均按各自配置给出 `affinity`。只有确定来源的 IP 灰度样例通过主服务来源检查后，才附加 `affinity.candidateServiceId`。此字段仅出现在试算结果中，不得回填到配置。示例及回退见[稳定灰度与节点保持](../03-config/06-affinity.md)。
 
-`routes[].requestId` 默认关闭，仅适用于 HTTP(S) 监听。启用后，请求命中路由时生成 UUID v4，并在回源请求、业务响应的 `X-Request-ID` 与近期日志中使用同一值。既有同名头会被覆盖。命中后在本地拒绝的请求也会返回该标识。未命中路由时不生成。管理 API 使用独立的请求标识。
+`routes[].requestId` 默认关闭，仅适用于 HTTP(S) 监听。启用后，请求命中路由时生成 UUID v4，并在业务响应的 `X-Request-ID` 与近期日志中使用同一值。代理和 AI 回源也会携带该标识，聚合子请求不携带。既有同名头会被覆盖。命中后在本地拒绝的请求也会返回该标识。未命中路由时不生成。管理 API 使用独立的请求标识。
 
 ### 4、绑定调用方与请求额度
 
@@ -256,6 +257,21 @@ HTTP(S) 代理、静态站点和重定向路由可用 `exactPath=true` 让 `path
 | `report` | 默认 `false`。开启时授权前先预留名额，准入后在 HTTP 终态报告一次。名额不足时拒绝新请求 |
 
 授权只发生在内置策略放行之后、执行路由动作之前。插件拒绝、通信失败或容量不足时不回源。完成通知可能重复或丢失，不构成可靠的扣费凭据。部署、升级、停用和恢复要求见[本机插件运维](../04-modules/04-extensions.md)。
+
+### 8、随配置发布只读 JSON 聚合
+
+在同一份 `config` 中配置服务许可、业务鉴权和 `action=aggregate` 路由。读取、预览与试算使用 `config:read`，发布和回滚使用 `config:write`。聚合路径许可不改变管理权限。实际 GET 访问业务监听器，使用该路由要求的业务凭据。
+
+| 快照字段 | 写入和读取约定 |
+|---|---|
+| `services[].aggregatePaths` | 最多 16 条不同的精确路径，默认空数组，空时响应省略。启用后须使用固定单播 IP 的 HTTP(S) 服务，禁止重试、保留入站主机名及 LLM 统计 |
+| `routes[].aggregate` | 仅聚合动作必填，禁止显式 `null`。路由要求精确主机和路径、`methods=["GET"]`、非空业务认证策略。路由级 `serviceId` 留空 |
+| `aggregate.timeoutMs` | 50 至 5000 毫秒，省略取 1000。可选插件有效超时须更短 |
+| `aggregate.sources[]` | 2 至 4 个源，按顺序给出 `name`、`serviceId`、`path`，可选 `required` 默认为 `true`，至少一项必需。预览和读取结果会补全 `timeoutMs` 与 `required` |
+
+预览和发布时会检查每个源的服务许可、协议、节点、监听冲突和策略组合。即使地址不同，源端口也不得与管理或任一 TCP 类业务监听端口相同。无效配置返回 422。试算不核对本机管理端口。更改共享服务时，通过 `POST /simulate/compare` 核对各父路由，撤销仍在使用的路径需在同一草案解除引用。
+
+命中聚合路由时，试算的 `aggregate.sources[]` 多出只读字段 `access`，不可写回配置。业务合成结果的结构见[接口定义](./openapi.yaml)中的 `AggregateResult`。准入拒绝、完整与部分结果、必需源失败和回退步骤见[只读 JSON 接口聚合](../03-config/07-aggregate.md)。
 
 ## 四、查询历史和恢复配置
 
@@ -356,9 +372,11 @@ HTTP 记录可读取 `logs[].reason`。四层事件可以省略该字段。排�
 | `upstream_timeout`、`upstream_error` | 等待响应头超时、回源交换失败 |
 | `idle_timeout`、`stream_error`、`cancelled` | 等待正文空闲超时、流处理出错或取消。客户端可能已收到响应头，结束记录可分别为 `504`、`502`、`499`。AI 非流式响应在完成 JSON 解析前空闲超时可记录 `502 idle_timeout` |
 | `invalid_request`、`invalid_source`、`unmatched` | 请求不符合要求、可信代理来源链无效、没有匹配路由 |
-| `forbidden`、`policy`、`body_limit`、`preflight` | 普通代理服务的来源拒绝、策略返回、请求体超限、跨域预检响应 |
+| `forbidden`、`policy`、`body_limit`、`preflight` | 服务来源拒绝、策略返回、请求体超限、跨域预检响应 |
 | `plugin_denied`、`plugin_unavailable` | 插件拒绝或授权参数无效、插件故障或容量已满。结合 `plugins` 计数判断原因 |
 | `static`、`redirect`、`ai` | 静态资源、重定向或 AI 路由处理。结合状态码判断是否成功 |
+| `aggregate`、`aggregate_partial` | 聚合完整或部分成功，两者都返回 200 |
+| `aggregate_failed`、`aggregate_busy`、`aggregate_timeout` | 聚合失败、实例名额已满或聚合超时。结合父响应的 `errors` 判断具体来源和分类 |
 | `internal`、`shutdown` | 内部处理失败、服务停机 |
 | `udp_queue_full`、`udp_session_limit`、`udp_receive_error` | UDP 入站队列或载荷预算已满、会话名额不足、接收失败 |
 | `udp_reply_budget`、`udp_reply_timeout` | UDP 回包等待时载荷预算不足或超时，详见 [UDP 会话](../04-modules/07-udp.md) |
@@ -367,7 +385,7 @@ HTTP 记录可读取 `logs[].reason`。四层事件可以省略该字段。排�
 
 `GET /metrics` 始终返回 `serviceLimits` 和 `consumers` 数组，未启用相关配置时为空。两者均只反映当前进程，跨版本客户端应兼容旧版省略字段。
 
-- `serviceLimits[]` 仅列出启用以下任一项的 HTTP、HTTPS 或 h2c 服务，按 `service` 对应服务 ID。相同 ID 的普通转发与 AI 回源共享限制。健康探测不占用名额，单次回源内部重试不另占名额。
+- `serviceLimits[]` 仅列出启用以下任一项的 HTTP、HTTPS 或 h2c 服务，按 `service` 对应服务 ID。相同 ID 的普通转发、AI 回源与聚合子请求共享限制。健康探测不占用名额，单次回源内部重试不另占名额。
 - `services[].maxInFlight` 为 0 至 1,000,000，默认 0 关闭。达到上限时立即拒绝新回源并返回 `503`，不等待队列，也不把节点标为故障。名额持续至上游正文结束、取消或升级后的 WebSocket 连接结束。原生 gRPC 的本地并发拒绝在客户端表现为 `UNAVAILABLE`，日志仍保留 503 和 `service_busy`。
 - `services[].responseIdleMs` 为 0 至 86,400,000 毫秒，默认 0 关闭。收到响应头后，仅在等待下一段上游正文时计时，收到数据后重新计时。下游背压和升级后的 WebSocket 不使用该定时器。超时不重放请求，不改写已发出的响应头，不作为健康检查失败。
 - 每行带有上述两个阈值、当前占用 `inFlight`、累计并发拒绝数 `rejected` 和累计正文超时数 `idleTimeouts`。同 ID 调额或变更地址保留状态。两项均关闭时不追溯这段时间内新接入的流。移除服务后再添加会重新计数。
@@ -537,6 +555,20 @@ HTTP 和全部事件的最高有限桶为 120 秒。会话直方图另有 180、
 | `summary` | 缺口为 `null`。其余小时即使没有业务流量也返回合计对象 |
 
 合计的 `requests`、`errors`、`bytesIn`、`bytesOut` 沿用实时统计的事件与传输口径，在观察到的分钟内累加。`httpSamples` 是已结束 HTTP 请求数。`httpAvgMs`、`httpP95Ms` 和 `httpP99Ms` 分别为 HTTP 平均耗时与合并直方图后的分位估计，单位毫秒。没有 HTTP 样本时三项均为 `null`，适用于只有四层流量的小时。实时统计另有独立的空值约定。
+
+### 11、判断聚合请求是否完整
+
+`GET /metrics` 沿用 `metrics:read` 权限。当前配置有聚合路由，或本进程曾实际尝试聚合时，顶层返回 `aggregate`。以下字段均为非负整数，跨路由、工作线程和配置版本共享，进程重启后重新累计。
+
+| 字段 | 含义 |
+|---|---|
+| `limit`、`inUse` | 实例聚合上限 16 和当前占用。结果交给 HTTP 层后，仍持有响应数据时名额可能尚未释放 |
+| `complete`、`partial` | 全部成功和仅可选源失败的次数。判断有无缺项需要单独查看 `partial` |
+| `failed`、`rejected` | 必需源或网关整体失败次数。实例名额已满时两项都增加，`rejected` 已包含在 `failed` 内 |
+| `cancelled` | 聚合开始后，交给 HTTP 层前取消的次数 |
+| `sources` | 已完成及超时子请求的分类计数，字段固定为 `ok`、`timeout`、`busy`、`unavailable`、`upstream`、`invalid_json` 和 `too_large`。父请求取消时，未完成的源不补记错误 |
+
+从通过前置检查和授权、尝试领取聚合名额开始，每次父请求只记一个终态。预检和前置拒绝不增加这些计数。聚合只写一条父请求日志，`service` 与 `upstream` 为空，出口流量只计实际发送的父响应字节。交给 HTTP 层后客户端断开，访问日志可记录 499，已记录的聚合终态保持不变。
 
 ## 七、处理错误与验证契约
 

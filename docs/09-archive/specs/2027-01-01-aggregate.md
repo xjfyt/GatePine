@@ -1,6 +1,6 @@
 # XR-05 只读 JSON 接口聚合设计
 
-> **状态** — DRAFT，供评审。以下字段、状态码和限额均为提议，当前版本不接受此配置
+> **状态** — CURRENT。首版已支持固定路径的只读聚合，配置与边界见[使用说明](../../03-config/07-aggregate.md)
 > **对应代码**
 > - `src/model.rs`、`src/routing/validation.rs`、`src/routing/simulation.rs` — 配置、发布检查和离线试算
 > - `src/index.rs`、`src/web.rs`、`src/policy.rs`、`src/plugins.rs` — 来源识别、访问控制、调用方额度与单次授权
@@ -8,7 +8,7 @@
 > - `src/runtime.rs`、`src/history.rs`、`src/metrics.rs` — 配置快照、历史版本与计量
 >
 > **维护提示** — 改动路由动作、服务授权、插件协议、取消语义或观测字段时复核
-> **最后验证** — 2027-01-01，静态核对 GatePine `b7de0c4` 及下列官方资料。未实现、运行参考产品或测量开销
+> **最后验证** — 2027-01-01，依据 GatePine `b7de0c4` 和下列官方资料设计，已在 macOS 和 Linux 对实现进行回环验证。容量与限制见[实测记录](../../05-maintenance/18-aggregate.md)
 
 ## 一、要解决的问题
 
