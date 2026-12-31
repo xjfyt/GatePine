@@ -1,8 +1,11 @@
 //! Datagram and byte-stream forwarding. A session keeps its destination across
 //! publishes but never pins a complete configuration while relaying traffic.
+//! Count payload on each successful write, including partial TCP writes and the
+//! TLS prefix. Only the per-route and per-service totals wait for session end.
 
 use crate::{
     index::Index,
+    metrics::{Metrics, Trace},
     model::{Config, Listener, Route, Service},
     pool::{AttemptBudget, NodeFlight},
     routing,
@@ -21,6 +24,7 @@ pub use udp::udp;
 
 #[derive(Default)]
 struct Session {
+    revision: u64,
     route: String,
     service: String,
     upstream: String,
@@ -30,8 +34,28 @@ struct Session {
 }
 
 impl Session {
-    fn record(self, rt: &Runtime, protocol: &str, status: u16, start: Instant) {
-        rt.metrics.record_target(
+    // Disjoint borrows let both directions advance independently without extra
+    // allocations or per-connection atomics. Do not count reads or queued data.
+    fn counters(&mut self, metrics: &Metrics) -> (impl FnMut(u64), impl FnMut(u64)) {
+        let Self {
+            bytes_in,
+            bytes_out,
+            ..
+        } = self;
+        (
+            move |n| {
+                *bytes_in = bytes_in.saturating_add(n);
+                metrics.stream_bytes(n, 0);
+            },
+            move |n| {
+                *bytes_out = bytes_out.saturating_add(n);
+                metrics.stream_bytes(0, n);
+            },
+        )
+    }
+
+    fn record(self, metrics: &Metrics, protocol: &str, status: u16, start: Instant) {
+        metrics.record_target_at(
             &self.route,
             protocol,
             status,
@@ -40,6 +64,12 @@ impl Session {
             self.bytes_in,
             self.bytes_out,
             &self.service,
+            Trace {
+                revision: self.revision,
+                streamed_in: true,
+                streamed_out: true,
+                ..Trace::default()
+            },
         );
     }
 
@@ -78,6 +108,7 @@ impl Session {
         dial: impl Fn(Vec<SocketAddr>) -> F,
     ) -> Result<(T, Duration), u16> {
         let snapshot = rt.snapshot();
+        self.revision = snapshot.revision;
         let config = &snapshot.config;
         let (route, service) = self.target(config, &snapshot.index, listener, host, peer)?;
         let idle = match route.idle_seconds {

@@ -1,7 +1,7 @@
 //! One connected upstream socket per client and listener. UDP permits multiple
 //! responses, so the mapping lasts until idle or listener cancellation.
 use super::*;
-use crate::metrics::{Metrics, Trace};
+use crate::metrics::SessionKind;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -149,6 +149,7 @@ pub async fn udp(
         tasks.spawn(async move {
             let _permit = permit;
             let _active = rt.metrics.enter();
+            let _session = rt.metrics.session(SessionKind::Udp);
             let start = Instant::now();
             let mut session = Session::default();
             let run = async {
@@ -167,7 +168,7 @@ pub async fn udp(
                 _ = stop.cancelled() => 499,
                 result = run => result.map_or_else(|status| status, |()| 200),
             };
-            session.record(&rt, "UDP", status, start);
+            session.record(&rt.metrics, "UDP", status, start);
             peer
         });
     }
@@ -266,6 +267,7 @@ async fn exchange(
     idle: Duration,
     session: &mut Session,
 ) -> io::Result<()> {
+    let (mut input, mut output) = session.counters(downstream.metrics);
     let timer = sleep(idle);
     tokio::pin!(timer);
     loop {
@@ -274,7 +276,7 @@ async fn exchange(
             request = requests.recv() => {
                 let Some(packet) = request else { return Ok(()) };
                 let sent = timeout(idle, upstream.send(&packet.data)).await??;
-                session.bytes_in += sent as u64;
+                input(sent as u64);
             },
             available = upstream.readable() => {
                 available?;
@@ -294,7 +296,7 @@ async fn exchange(
                     downstream.socket.send_to(&data, downstream.peer).await
                 }).await?;
                 let Some(n) = sent else { continue };
-                session.bytes_out += n as u64;
+                output(n as u64);
             }
         }
         if let Some(deadline) = Instant::now().checked_add(idle) {
@@ -384,6 +386,14 @@ mod tests {
         let view = metrics.snapshot();
         assert_eq!(view["requests"], 2);
         assert_eq!(view["bytesOut"], 0);
+        assert_eq!(view["http"]["samples"], 0);
+        assert!(
+            view["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["completed"] == 0)
+        );
         assert_eq!(view["logs"][0]["reason"], "udp_reply_timeout");
         assert_eq!(view["logs"][0]["status"], 504);
     }
@@ -432,6 +442,7 @@ mod tests {
         let mut session = Session::default();
         let budget = Arc::new(Semaphore::new(8));
         let metrics = Metrics::new();
+        let start = Instant::now();
         let exchange = exchange(
             Downstream {
                 socket: &downstream,
@@ -448,11 +459,17 @@ mod tests {
             let mut buf = [0u8; 16];
             let (n, sender) = server.recv_from(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"query");
+            let mut received = 0;
             for payload in [b"one".as_slice(), b"", b"two"] {
                 server.send_to(payload, sender).await.unwrap();
                 let (n, from) = client.recv_from(&mut buf).await.unwrap();
                 assert_eq!(from, downstream.local_addr().unwrap());
                 assert_eq!(&buf[..n], payload);
+                received += n;
+                let live = metrics.snapshot();
+                assert_eq!(live["requests"], 0);
+                assert_eq!(live["bytesIn"], 5);
+                assert_eq!(live["bytesOut"], received);
             }
         };
         timeout(Duration::from_secs(2), async {
@@ -465,5 +482,10 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!((session.bytes_in, session.bytes_out), (5, 6));
+        session.record(&metrics, "UDP", 200, start);
+        let complete = metrics.snapshot();
+        assert_eq!(complete["requests"], 1);
+        assert_eq!(complete["bytesIn"], 5);
+        assert_eq!(complete["bytesOut"], 6);
     }
 }

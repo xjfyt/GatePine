@@ -1,4 +1,5 @@
 use super::*;
+use crate::metrics::{MeasuredWriter, SessionKind};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -10,14 +11,19 @@ pub async fn tcp(rt: Arc<Runtime>, listener: Listener, mut socket: TcpStream, pe
     let _guard = rt.metrics.enter();
     let start = Instant::now();
     let mut session = Session::default();
-    let passthrough = listener.protocol == "tls";
+    let (protocol, kind) = if listener.protocol == "tls" {
+        ("TLS", SessionKind::Tls)
+    } else {
+        ("TCP", SessionKind::Tcp)
+    };
+    let _session = rt.metrics.session(kind);
     let status = tokio::select! {
         _ = rt.cancel.cancelled() => 499,
         result = forward(&rt, &listener, &mut socket, peer, &mut session) => {
             result.map_or_else(|status| status, |()| 200)
         }
     };
-    session.record(&rt, if passthrough { "TLS" } else { "TCP" }, status, start);
+    session.record(&rt.metrics, protocol, status, start);
 }
 
 async fn forward(
@@ -42,23 +48,25 @@ async fn forward(
         })
         .await?;
     let _ = upstream.set_nodelay(true);
+    let (upstream_read, upstream_write) = upstream.split();
+    let (input, output) = session.counters(&rt.metrics);
+    let mut upstream_write = MeasuredWriter::new(upstream_write, input);
     if !wire.is_empty() {
-        timeout(idle, upstream.write_all(&wire))
+        // Reuse the same writer for the pre-read prefix and subsequent bytes.
+        // A timeout after a short write must retain the bytes already accepted.
+        timeout(idle, upstream_write.write_all(&wire))
             .await
             .map_err(|_| 408u16)?
             .map_err(|_| 502u16)?;
-        session.bytes_in += wire.len() as u64;
     }
     drop(wire);
     let (client_read, client_write) = socket.split();
-    let (upstream_read, upstream_write) = upstream.split();
     relay(
         client_read,
         upstream_write,
         upstream_read,
-        client_write,
+        MeasuredWriter::new(client_write, output),
         idle,
-        session,
     )
     .await
     .map_err(|e| {
@@ -78,23 +86,12 @@ async fn relay(
     upstream_read: impl AsyncRead + Unpin,
     client_write: impl AsyncWrite + Unpin,
     idle: Duration,
-    session: &mut Session,
 ) -> io::Result<()> {
     let progress = Progress::new();
     let transfers = async {
         tokio::try_join!(
-            transfer(
-                client_read,
-                upstream_write,
-                &progress,
-                &mut session.bytes_in
-            ),
-            transfer(
-                upstream_read,
-                client_write,
-                &progress,
-                &mut session.bytes_out
-            ),
+            transfer(client_read, upstream_write, &progress),
+            transfer(upstream_read, client_write, &progress),
         )?;
         Ok(())
     };
@@ -137,7 +134,6 @@ async fn transfer(
     mut read: impl AsyncRead + Unpin,
     mut write: impl AsyncWrite + Unpin,
     progress: &Progress,
-    count: &mut u64,
 ) -> io::Result<()> {
     let mut buf = vec![0; 8192];
     loop {
@@ -154,7 +150,6 @@ async fn transfer(
                 return Err(io::ErrorKind::WriteZero.into());
             }
             progress.advance();
-            *count += written as u64;
             sent += written;
         }
     }
@@ -169,10 +164,18 @@ mod tests {
         let (mut client, down) = duplex(4);
         let (up, mut server) = duplex(4);
         let mut stats = Session::default();
+        let metrics = Metrics::new();
+        let (input, output) = stats.counters(&metrics);
         let (cr, cw) = split(down);
         let (ur, uw) = split(up);
         let (done, (), ()) = tokio::join!(
-            relay(cr, uw, ur, cw, Duration::from_secs(1), &mut stats),
+            relay(
+                cr,
+                MeasuredWriter::new(uw, input),
+                ur,
+                MeasuredWriter::new(cw, output),
+                Duration::from_secs(1)
+            ),
             async {
                 client.write_all(b"request").await.unwrap();
                 client.shutdown().await.unwrap();
@@ -190,6 +193,10 @@ mod tests {
         );
         done.unwrap();
         assert_eq!((stats.bytes_in, stats.bytes_out), (7, 8));
+        let live = metrics.snapshot();
+        assert_eq!(live["bytesIn"], 7);
+        assert_eq!(live["bytesOut"], 8);
+        assert_eq!(live["requests"], 0);
     }
 
     #[tokio::test]
@@ -198,16 +205,68 @@ mod tests {
         let (up, _server) = duplex(4);
         let (cr, cw) = split(down);
         let (ur, uw) = split(up);
-        let err = relay(
-            cr,
-            uw,
-            ur,
-            cw,
-            Duration::from_millis(10),
-            &mut Session::default(),
-        )
-        .await
-        .unwrap_err();
+        let err = relay(cr, uw, ur, cw, Duration::from_millis(10))
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn timed_out_prefix_retains_only_the_successful_short_write() {
+        let (upstream, _stalled) = duplex(3);
+        let metrics = Metrics::new();
+        let mut session = Session {
+            route: "sni".into(),
+            service: "origin".into(),
+            revision: 29,
+            ..Session::default()
+        };
+        let start = Instant::now();
+        {
+            let (input, _output) = session.counters(&metrics);
+            let mut writer = MeasuredWriter::new(upstream, input);
+            let result = timeout(Duration::from_millis(10), writer.write_all(b"prefix")).await;
+            assert!(result.is_err());
+        }
+        assert_eq!(metrics.snapshot()["bytesIn"], 3);
+        session.record(&metrics, "TLS", 408, start);
+        let view = metrics.snapshot();
+        assert_eq!(view["requests"], 1);
+        assert_eq!(view["bytesIn"], 3);
+        assert_eq!(view["bytesOut"], 0);
+        assert_eq!(view["services"][0]["bytesIn"], 3);
+        assert_eq!(view["routes"][0]["bytesIn"], 3);
+        assert_eq!(view["logs"][0]["revision"], 29);
+    }
+
+    #[tokio::test]
+    async fn cancelled_relay_counts_written_bytes_not_buffered_reads() {
+        let (mut client, down) = duplex(2);
+        let (up, mut server) = duplex(3);
+        // Fill both read buffers. Each copy can write at most the opposite
+        // buffer size. The unread byte in flight must never be reported.
+        client.write_all(b"hi").await.unwrap();
+        server.write_all(b"abc").await.unwrap();
+        let (cr, cw) = split(down);
+        let (ur, uw) = split(up);
+        let mut session = Session::default();
+        let metrics = Metrics::new();
+        {
+            let (input, output) = session.counters(&metrics);
+            let forward = relay(
+                cr,
+                MeasuredWriter::new(uw, input),
+                ur,
+                MeasuredWriter::new(cw, output),
+                Duration::from_secs(1),
+            );
+            tokio::pin!(forward);
+            assert!(futures_util::poll!(&mut forward).is_pending());
+            let live = metrics.snapshot();
+            assert_eq!(live["bytesIn"], 2);
+            assert_eq!(live["bytesOut"], 2);
+            assert_eq!(live["requests"], 0);
+        }
+        assert_eq!((session.bytes_in, session.bytes_out), (2, 2));
     }
 }
