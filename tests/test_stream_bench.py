@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -18,17 +19,46 @@ from scripts import stream_bench as bench  # noqa: E402
 class Limits(unittest.TestCase):
     def test_defaults_and_bounds(self):
         args = bench.parse([])
-        self.assertEqual((args.streams, args.duration), (32, 180))
+        self.assertEqual((args.streams, args.duration, args.cycles), (32, 180, 1))
         args = bench.parse(["--quick", "--streams", "128"])
         self.assertEqual((args.streams, args.duration), (128, 2))
         self.assertEqual(bench.parse(["--mode", "responses", "--head-kib", "255"]).head_kib, 255)
+        self.assertEqual(bench.parse(["--cycles", "20"]).cycles, 20)
         for invalid in (["--streams", "0"], ["--streams", "129"], ["--duration", "1"],
                         ["--duration", "3601"], ["--quick", "--duration", "2"],
+                        ["--cycles", "0"], ["--cycles", "21"], ["--stop-open-fds", "0"],
                         ["--stop-rss-mib", "0"], ["--head-kib", "64"],
                         ["--mode", "chat", "--head-kib", "256"], ["--idle", "-1"]):
             with self.subTest(invalid=invalid), contextlib.redirect_stderr(io.StringIO()), \
                     self.assertRaises(SystemExit):
                 bench.parse(invalid)
+
+    def test_descriptor_threshold_requires_linux(self):
+        options = ["--stop-open-fds", "300"]
+        with patch.object(sys, "platform", "linux"):
+            self.assertEqual(bench.parse(options).stop_open_fds, 300)
+        with patch.object(sys, "platform", "darwin"), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit):
+            bench.parse(options)
+
+    def test_long_campaign_refreshes_session_between_rounds(self):
+        with patch.object(bench.subprocess, "Popen") as start, patch.object(bench, "Admin") as factory, \
+                patch.object(bench.time, "monotonic", return_value=50) as clock:
+            start.return_value.poll.side_effect = [None, 0]
+            admin = factory.return_value
+            admin.call.return_value = {"initialized": False, "version": "test"}
+            admin.session.side_effect = ["first", "second"]
+            with bench.gateway("gatepine", ".", 8080, 8, "fixture", Mock()) as child:
+                _, current, _ = child
+                self.assertEqual(current(), "first")
+                clock.return_value += 8 * 3600
+                self.assertEqual(current(), "second")
+                self.assertEqual(current(), "second")
+            self.assertEqual(admin.session.call_count, 2)
+            first, second = admin.session.call_args_list
+            self.assertEqual(first.args, second.args)
+            self.assertTrue(first.kwargs["bootstrap"])
+            self.assertNotIn("bootstrap", second.kwargs)
 
     def test_every_origin_is_loopback_and_only_translated_routes_enable_ai(self):
         for mode in bench.MODES:
@@ -52,7 +82,10 @@ class Framing(unittest.IsolatedAsyncioTestCase):
             reader.feed_data(bench.chunk(piece))
         reader.feed_data(b"0\r\n\r\n")
         reader.feed_eof()
-        return [frame async for frame in bench.events(reader, b"\r\n\r\n")]
+        traffic = {"bytesOut": 0}
+        got = [frame async for frame in bench.events(reader, b"\r\n\r\n", traffic)]
+        self.assertEqual(traffic["bytesOut"], sum(map(len, parts)))
+        return got
 
     async def test_split_utf8_and_usage_with_multiple_events_per_http_chunk(self):
         first = bench.delta("chat", "松" + "x" * (248 * 1024))
@@ -104,6 +137,52 @@ class Totals(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "active"):
             bench.accounting(self.metrics, "chat", 8, 1, True)
 
+    def test_cumulative_bytes_and_peak_concurrency_are_independent(self):
+        traffic = {"bytesIn": 1800, "bytesOut": 78500}
+        for row in (self.metrics, self.metrics["llm"], self.metrics["ai"]["targets"][0]):
+            for key, value in row.items():
+                if isinstance(value, int):
+                    row[key] = value * 2
+        self.metrics["llm"].update(traffic, peakStreams=8, activeStreams=0, completedStreams=14,
+                                   cancelledStreams=2, firstContentSamples=16)
+        self.metrics.update(bytesIn=1800, bytesOut=78504)
+
+        def check():
+            return bench.accounting(self.metrics, "chat", 8, 1, True, 2, traffic, 4)
+
+        self.assertEqual(check()["inputTokens"], 154)
+        self.metrics["llm"]["peakStreams"] = 16
+        with self.assertRaisesRegex(AssertionError, "peakStreams"):
+            check()
+        self.metrics["llm"]["peakStreams"] = 8
+        self.metrics["llm"]["bytesIn"] -= 1
+        with self.assertRaisesRegex(AssertionError, "LLM bytesIn"):
+            check()
+        self.metrics["llm"]["bytesIn"] += 1
+        self.metrics["bytesOut"] -= 4
+        with self.assertRaisesRegex(AssertionError, "gateway bytesOut"):
+            check()
+
+    def test_skip_warmup_and_require_disjoint_median_windows(self):
+        rows = [{"mode": "chat", "phases": {"idle": {"rssMiB": rss, "openFds": fds}},
+                 "peakSampledRssMiB": 111 + i, "peakOpenFds": 34 + i}
+                for i, (rss, fds) in enumerate(zip([90, 32, 57, 34, 43, 46, 38],
+                                                   [12, 13, 14, 13, 15, 16, 16]))]
+        self.assertIsNone(bench.summary(rows[:-1])["postWarmup"])
+        summary = bench.summary(rows)
+        self.assertEqual(summary["idleOpenFds"], [12, 13, 14, 13, 15, 16, 16])
+        self.assertEqual(summary["peakOpenFds"], 40)
+        self.assertEqual(summary["postWarmup"]["openFds"]["delta"], 3)
+        self.assertEqual(summary["postWarmup"]["rssMiB"],
+                         {"earlyMedian": 34, "lateMedian": 43, "delta": 9})
+        for row in rows:
+            row["phases"]["idle"].pop("openFds")
+            row["peakOpenFds"] = None
+        summary = bench.summary(rows)
+        self.assertIsNone(summary["idleOpenFds"])
+        self.assertIsNone(summary["peakOpenFds"])
+        self.assertIsNone(summary["postWarmup"]["openFds"])
+
 
 @unittest.skipUnless(os.environ.get("GATEPINE_TEST_BINARY"), "set GATEPINE_TEST_BINARY for gateway tests")
 class LocalGateway(unittest.TestCase):
@@ -145,6 +224,34 @@ class LocalGateway(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("stop threshold", result["error"])
         self.assertEqual(samples[-1]["phase"], "baseline")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux /proc")
+    def test_descriptor_ceiling_stops_before_load(self):
+        rc, result, samples = self.run_fixture("--mode", "chat", "--stop-open-fds", "1")
+        self.assertEqual(rc, 1)
+        self.assertIn("open FDs", result["error"])
+        self.assertEqual((result["cycle"], samples[-1]["phase"]), (1, "baseline"))
+
+    def test_cycles_keep_one_revision_history_and_accounting_context(self):
+        for mode, extra in (("responses", []), ("passthrough", ["--steady"])):
+            with self.subTest(mode=mode):
+                rc, result, samples = self.run_fixture("--mode", mode, "--cycles", "2", *extra)
+                self.assertEqual(rc, 0, result.get("error"))
+                first, last = result["runs"]
+                self.assertEqual([first["cycle"], last["cycle"]], [1, 2])
+                self.assertEqual(last["phases"]["baseline"]["revision"], first["revision"])
+                self.assertEqual(last["revision"], 1 if extra else 3)
+                self.assertEqual(last["llm"]["requests"], 16)
+                self.assertEqual(last["llm"]["usageSamples"], 16 if extra else 14)
+                self.assertEqual(last["samples"], sum(s["cycle"] == 2 for s in samples))
+                for key in ("bytesIn", "bytesOut"):
+                    self.assertGreater(last["traffic"][key], 0)
+                    self.assertEqual(last["llm"][key], first["traffic"][key] + last["traffic"][key])
+                    self.assertEqual(last["phases"]["baseline"][key], first["phases"]["idle"][key])
+                summary, = result["summaries"]
+                self.assertEqual(summary["cycles"], 2)
+                self.assertEqual(summary["idleRssMiB"],
+                                 [row["phases"]["idle"]["rssMiB"] for row in (first, last)])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import signal
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -42,21 +43,26 @@ def parse(argv=None):
     timing.add_argument("--quick", action="store_true", help="2 s, default 8 streams")
     timing.add_argument("--duration", type=int, help="short-delta phase in seconds (default 180)")
     parser.add_argument("--streams", type=int, help="concurrent streams per mode (default 32)")
+    parser.add_argument("--cycles", type=int, default=1, help="successive rounds per process (1..20)")
     parser.add_argument("--head-kib", type=int, help="first delta in KiB (default AI 248, raw 60)")
     parser.add_argument("--steady", action="store_true", help="no slow readers, swap or cancellations")
     parser.add_argument("--idle", type=int, default=2, help="seconds after drain")
     parser.add_argument("--stop-rss-mib", type=int, default=256)
+    parser.add_argument("--stop-open-fds", type=int, help="optional Linux descriptor ceiling")
     args = parser.parse_args(argv)
     if args.duration is None:
         args.duration = 2 if args.quick else 180
     if args.streams is None:
         args.streams = 8 if args.quick else 32
     for name, low, high in (("streams", 1, 128), ("duration", 2, 3600), ("idle", 0, 120),
-                            ("stop_rss_mib", 1, 1_048_576),
+                            ("cycles", 1, 20), ("stop_rss_mib", 1, 1_048_576),
+                            ("stop_open_fds", 1, 1_048_576),
                             ("head_kib", 1, 63 if args.mode in ("all", RAW) else 255)):
         value = getattr(args, name)
         if value is not None and not low <= value <= high:
             parser.error(f"--{name.replace('_', '-')} must be {low}..{high}")
+    if args.stop_open_fds is not None and not sys.platform.startswith("linux"):
+        parser.error("--stop-open-fds requires Linux /proc")
     return args
 
 
@@ -113,7 +119,7 @@ async def headers(reader):
     return first, {k.lower(): v.strip() for k, v in (line.split(b":", 1) for line in lines)}
 
 
-async def events(reader, separator):
+async def events(reader, separator, traffic=None):
     """Read only our known HTTP/1.1 chunked fixture, retaining at most one event plus 16 KiB."""
     buf = bytearray()
     while True:
@@ -133,6 +139,8 @@ async def events(reader, separator):
                 check(end <= MAX_EVENT, "oversized downstream SSE event")
                 frame = bytes(buf[:end])
                 del buf[:end]
+                if traffic is not None:
+                    traffic["bytesOut"] += end
                 yield frame
                 del frame
                 search = 0
@@ -166,9 +174,13 @@ def translated(frame, mode, seq, terminal=False):
     return event["usage"]["prompt_tokens"], event["usage"]["completion_tokens"]
 
 
-def accounting(metrics, mode, count, cancelled, swapped):
+def accounting(metrics, mode, count, cancelled, swapped, cycle=1, traffic=None, probe_bytes=0):
+    # Monotonic counters carry across rounds. The peak is simultaneous, not additive.
+    concurrency = count
+    count *= cycle
+    cancelled *= cycle
     done = count - cancelled
-    check(metrics["requests"] == count + int(swapped) and metrics["errors"] == cancelled,
+    check(metrics["requests"] == count + int(swapped) * cycle and metrics["errors"] == cancelled,
           "unexpected gateway request/error totals")
     check(metrics["active"] == metrics["connections"]["active"] == 0, "incomplete drain")
     llm = metrics["llm"]
@@ -182,14 +194,42 @@ def accounting(metrics, mode, count, cancelled, swapped):
         for key, expected in (("requests", count), ("errors", cancelled), ("usageSamples", done),
                               ("inputTokens", done * INPUT), ("outputTokens", done * OUTPUT)):
             check(row[key] == expected, f"{key}: expected {expected}, got {row[key]}")
-    for key, expected in (("activeStreams", 0), ("peakStreams", count), ("completedStreams", done),
+    if traffic is not None:
+        for key in ("bytesIn", "bytesOut"):
+            expected = traffic[key]
+            check(llm[key] == expected, f"LLM {key}: expected {expected}, got {llm[key]}")
+            if key == "bytesOut":
+                expected += probe_bytes
+            check(metrics[key] == expected, f"gateway {key}: expected {expected}, got {metrics[key]}")
+    for key, expected in (("activeStreams", 0), ("peakStreams", concurrency), ("completedStreams", done),
                           ("cancelledStreams", cancelled), ("failedStreams", 0),
                           ("usageUnknown", cancelled), ("firstContentSamples", 0 if mode == RAW else count)):
         if key in llm:  # Earlier binaries do not report the split stream metrics.
             check(llm[key] == expected, f"{key}: expected {expected}, got {llm[key]}")
     keys = ("requests", "errors", "usageSamples", "inputTokens", "outputTokens", "usageUnknown",
-            "completedStreams", "cancelledStreams", "failedStreams", "peakStreams", "firstContentSamples")
+            "completedStreams", "cancelledStreams", "failedStreams", "peakStreams", "firstContentSamples",
+            "bytesIn", "bytesOut")
     return {k: llm[k] for k in keys if k in llm}
+
+
+def summary(rows):
+    def window(values):
+        if values is None:
+            return None
+        early = statistics.median(values[1:4])
+        late = statistics.median(values[-3:])
+        return {"earlyMedian": early, "lateMedian": late, "delta": round(late - early, 3)}
+
+    rss = [row["phases"]["idle"]["rssMiB"] for row in rows]
+    fds = [row["phases"]["idle"].get("openFds") for row in rows]
+    if None in fds:
+        fds = None
+    # Skip startup, compare disjoint windows, and never infer a leak from RSS alone.
+    trend = {"rssMiB": window(rss), "openFds": window(fds)} if len(rows) >= 7 else None
+    return {"mode": rows[0]["mode"], "cycles": len(rows), "idleRssMiB": rss, "idleOpenFds": fds,
+            "peakSampledRssMiB": max(row["peakSampledRssMiB"] for row in rows),
+            "peakOpenFds": max(row["peakOpenFds"] for row in rows) if fds else None,
+            "postWarmup": trend}
 
 
 @contextlib.contextmanager
@@ -215,8 +255,20 @@ def gateway(binary, folder, port, streams, key, monitor):
                     raise TimeoutError("gateway startup timeout")
                 time.sleep(.05)
         check(not initial["initialized"], "expected a fresh temporary gateway")
-        admin = guest.session("streambench", random_password(), "admin", bootstrap=True)
-        yield proc, admin, initial["version"]
+        password = random_password()
+        admin = guest.session("streambench", password, "admin", bootstrap=True)
+        login = time.monotonic()
+
+        def session():
+            nonlocal admin, login
+            # A 20-cycle mode can outlast the 12-hour session. Renew between
+            # rounds, never while measuring a live stream.
+            if time.monotonic() - login >= 8 * 3600:
+                admin = guest.session("streambench", password, "admin")
+                login = time.monotonic()
+            return admin
+
+        yield proc, session, initial["version"]
     finally:
         if proc.poll() is None:
             proc.send_signal(signal.SIGINT)
@@ -229,9 +281,9 @@ def gateway(binary, folder, port, streams, key, monitor):
 
 
 class Round:
-    def __init__(self, args, mode, key, proc, admin, monitor):
+    def __init__(self, args, mode, key, proc, session, monitor):
         self.args, self.mode, self.key = args, mode, key
-        self.proc, self.admin, self.monitor = proc, admin, monitor
+        self.proc, self.session, self.monitor = proc, session, monitor
         self.path = "/v1/responses" if mode == "responses" else "/v1/chat/completions"
         self.n, self.ticks = args.streams, args.duration * HZ
         self.head_kib = args.head_kib or (60 if mode == RAW else 248)
@@ -240,13 +292,26 @@ class Round:
         self.cancel_tick = self.ticks * 2 // 3
         self.cancel = set() if args.steady else set(range(7, self.n, 8))
         self.slow = set() if args.steady else set(range(3, self.n, 8))
+        self.revision = self.probe_bytes = 0
+        self.cumulative = {"bytesIn": 0, "bytesOut": 0}
+        self.mode_start = time.monotonic()
+
+    def begin(self, cycle):
+        self.cycle = self.monitor.cycle = cycle
+        self.offset = (cycle - 1) * self.n
+        self.traffic = {"bytesIn": 0, "bytesOut": 0}
         self.tasks, self.peers, self.writers = [], {}, set()
         self.seen = [-1] * self.n
-        self.revision = self.samples = self.peak_rss = 0
+        self.samples = self.peak_rss = 0
         self.peak_fds = None
         self.phases = {}
         self.start = time.monotonic()
         self.sample_at = self.start
+
+    def label(self, i):
+        # Disjoint IDs catch late retries from a previous cycle. Equal width
+        # keeps both the request size and every short delta comparable.
+        return f"{self.offset + i:04d}" if self.args.cycles > 1 else str(i)
 
     async def origin(self, reader, writer):
         line, fields = await headers(reader)
@@ -257,8 +322,10 @@ class Round:
         body = json.loads(await reader.readexactly(length))
         model = ALIAS if self.mode == RAW else "local-model"
         check(body["model"] == model and body["stream"] is True, "unexpected upstream body")
-        i = int(body["input"] if self.mode == "responses" else body["messages"][0]["content"])
-        check(0 <= i < self.n and i not in self.peers, "unknown or retried stream")
+        label = body["input"] if self.mode == "responses" else body["messages"][0]["content"]
+        i = int(label) - self.offset
+        check(0 <= i < self.n and label == self.label(i) and i not in self.peers,
+              "unknown or retried stream")
         self.peers[i] = (reader, writer)
         # All writers remain owned by this round. The coordinator controls
         # completion so a fast origin can never remove a stream before a sample.
@@ -272,15 +339,18 @@ class Round:
 
     async def client(self, i):
         reader, writer = await asyncio.open_connection(LOCAL, self.port, limit=16384)
+        frames = None
         try:
             if i in self.slow:
                 writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
             payload = {"model": ALIAS, "stream": True}
+            label = self.label(i)
             if self.mode == "responses":
-                payload["input"] = str(i)
+                payload["input"] = label
             else:
-                payload["messages"] = [{"role": "user", "content": str(i)}]
+                payload["messages"] = [{"role": "user", "content": label}]
             body = encoded(payload)
+            self.traffic["bytesIn"] += len(body)
             auth = "" if self.mode == RAW else f"X-API-Key: {self.key}\r\n"
             writer.write((f"POST {self.path} HTTP/1.1\r\nHost: {HOST}\r\n{auth}"
                           f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body)
@@ -292,11 +362,11 @@ class Round:
             if i in self.slow:
                 await asyncio.sleep(.4)
             raw = self.mode == RAW
-            frames = events(reader, b"\r\n\r\n" if raw else b"\n\n")
+            frames = events(reader, b"\r\n\r\n" if raw else b"\n\n", self.traffic)
             for tick in range(self.ticks + 1):
                 if raw and tick and tick % HZ == 0:
                     check(await frames.__anext__() == HEARTBEAT, "modified heartbeat")
-                expected = f"{i}/{tick}" if tick else self.text
+                expected = f"{label}/{tick}" if tick else self.text
                 frame = await frames.__anext__()
                 if raw:
                     check(frame == (delta(RAW, expected) if tick else self.head), "changed proxy bytes")
@@ -322,6 +392,8 @@ class Round:
             raise AssertionError(f"early EOF for stream {i} at tick {self.seen[i]}") from exc
         finally:
             writer.close()
+            if frames is not None:
+                await frames.aclose()
 
     def check(self):
         self.monitor.check()
@@ -340,15 +412,20 @@ class Round:
             await asyncio.sleep(.02)
 
     async def publish(self):
+        cfg = config(self.port, self.upstream, self.mode, self.n, self.revision != 0)
+        location = "/after" if self.cycle % 2 else "/other"
+        if self.revision:
+            cfg["routes"][1]["redirect"] = location
         result = await asyncio.to_thread(self.admin.call, "/publish", {
             "baseRevision": self.revision, "reason": "Local SSE lifetime fixture",
-            "config": config(self.port, self.upstream, self.mode, self.n, self.revision != 0),
+            "config": cfg,
         })
         self.revision += 1
         check(result["revision"] == self.revision, "publication mismatch")
-        if self.revision == 2:
-            fields, _ = await asyncio.to_thread(fetch, self.port, "/cutover", 307)
-            check(fields["Location"] == "/after", "new route not effective")
+        if self.revision > 1:
+            fields, data = await asyncio.to_thread(fetch, self.port, "/cutover", 307)
+            check(fields["Location"] == location, "new route not effective")
+            self.probe_bytes += len(data)
 
     async def sample(self, phase, active):
         self.check()
@@ -366,9 +443,11 @@ class Round:
             await asyncio.sleep(.04)
         rss = bench.memory(self.proc.pid)
         self.peak_rss = max(self.peak_rss, rss)
-        point = {"mode": self.mode, "phase": phase, "revision": self.revision,
+        point = {"mode": self.mode, "phase": phase, "revision": self.revision, "cycle": self.cycle,
                  "elapsedSeconds": round(time.monotonic() - self.start, 3),
-                 "rssMiB": rss, "active": stats["active"]}
+                 "modeElapsedSeconds": round(time.monotonic() - self.mode_start, 3),
+                 "rssMiB": rss, "active": stats["active"],
+                 "bytesIn": stats["bytesIn"], "bytesOut": stats["bytesOut"]}
         if streams is not None:
             point["activeStreams"] = streams
         if sys.platform.startswith("linux"):
@@ -380,6 +459,9 @@ class Round:
         self.samples += 1
         self.sample_at = time.monotonic() + (0.25 if self.args.quick else 2)
         check(rss <= self.args.stop_rss_mib, f"RSS {rss} MiB exceeds stop threshold")
+        if self.args.stop_open_fds is not None:
+            check(point["openFds"] <= self.args.stop_open_fds,
+                  f"open FDs {point['openFds']} exceed stop threshold")
         return stats
 
     async def send(self, packet, indexes):
@@ -390,7 +472,9 @@ class Round:
         self.check()
 
     async def run(self):
-        await self.publish()
+        self.admin = await asyncio.to_thread(self.session)
+        if not self.revision:
+            await self.publish()
         await self.sample("baseline", 0)
         all_ids = set(range(self.n))
         clients = [asyncio.create_task(self.client(i)) for i in range(self.n)]
@@ -417,7 +501,7 @@ class Round:
             for i in live:
                 check(tick - self.seen[i] <= 10 * HZ, f"stream {i} stalled at {self.seen[i]}")
                 packet = chunk(HEARTBEAT) if tick % HZ == 0 else b""
-                packet += chunk(delta(self.mode, f"{i}/{tick}"))
+                packet += chunk(delta(self.mode, f"{self.label(i)}/{tick}"))
                 self.peers[i][1].write(packet)
             if tick in (self.ticks // 2, self.cancel_tick - 1, self.cancel_tick, self.ticks):
                 await self.wait(lambda: all(self.seen[i] == tick for i in live), f"delta {tick}")
@@ -454,26 +538,36 @@ class Round:
         final = await self.sample("idle", 0)
         check((await asyncio.to_thread(self.admin.call, "/config"))["revision"] == self.revision,
               "final revision mismatch")
-        totals = accounting(final, self.mode, self.n, len(self.cancel), not self.args.steady)
-        return {"mode": self.mode, "headKiB": self.head_kib, "streams": self.n,
+        for key, value in self.traffic.items():
+            self.cumulative[key] += value
+        totals = accounting(final, self.mode, self.n, len(self.cancel), not self.args.steady,
+                            self.cycle, self.cumulative, self.probe_bytes)
+        return {"mode": self.mode, "cycle": self.cycle, "traffic": self.traffic,
+                "headKiB": self.head_kib, "streams": self.n,
                 "slowReaders": len(self.slow), "cancelled": len(self.cancel), "completed": len(live),
                 "shortDeltasPerCompletedStream": self.ticks, "shortDeltaSeconds": round(elapsed, 3),
                 "samples": self.samples, "peakSampledRssMiB": self.peak_rss, "peakOpenFds": self.peak_fds,
                 "phases": self.phases, "llm": totals, "revision": self.revision}
 
-    async def serve(self):
+    async def serve(self, rows, version):
+        timeout = self.args.duration * 2 + self.args.idle + 90
         async with await asyncio.start_server(self.accept, LOCAL, 0, backlog=256) as server:
             self.upstream = server.sockets[0].getsockname()[1]
             self.port = unused_port()
-            try:
-                return await self.run()
-            finally:
-                server.close()
-                for task in self.tasks:
-                    task.cancel()
-                for writer in self.writers:
-                    writer.close()
-                await asyncio.gather(*self.tasks, return_exceptions=True)
+            for cycle in range(1, self.args.cycles + 1):
+                self.begin(cycle)
+                try:
+                    row = await asyncio.wait_for(self.run(), timeout)
+                    rows.append(dict(row, version=version))
+                finally:
+                    for task in self.tasks:
+                        task.cancel()
+                    for writer in self.writers:
+                        writer.close()
+                    await asyncio.gather(*self.tasks, return_exceptions=True)
+                    self.tasks.clear()
+                    self.peers.clear()
+                    self.writers.clear()
 
 
 def unused_port():
@@ -497,25 +591,26 @@ def cli():
         signal.signal(sig, monitor.interrupt)
     result = {"ok": False, "platform": platform.system(), "arch": platform.machine(),
               "workers": os.environ.get("TOKIO_WORKER_THREADS"), "python": platform.python_version(),
-              "parameters": {k: v for k, v in vars(args).items() if k != "binary"}, "runs": []}
+              "parameters": {k: v for k, v in vars(args).items() if k != "binary"},
+              "runs": [], "summaries": []}
     mode = args.mode
     try:
         binary = args.binary.resolve(strict=True)
         result["binarySha256"] = digest(binary)
         for mode in (MODES if args.mode == "all" else (args.mode,)):
             monitor.check()
+            monitor.cycle = 0
             key = random_password()
             with tempfile.TemporaryDirectory(prefix="gatepine-stream-") as folder:
                 with gateway(binary, folder, unused_port(), args.streams, key, monitor) as child:
-                    proc, admin, version = child
-                    work = Round(args, mode, key, proc, admin, monitor)
-                    timeout = args.duration * 2 + args.idle + 90
-                    row = asyncio.run(asyncio.wait_for(work.serve(), timeout))
-                    result["runs"].append(dict(row, version=version))
+                    proc, session, version = child
+                    work = Round(args, mode, key, proc, session, monitor)
+                    asyncio.run(work.serve(result["runs"], version))
+                    result["summaries"].append(summary(result["runs"][-args.cycles:]))
         monitor.check()
         result["ok"] = True
     except Exception as exc:
-        result.update(mode=mode, error=f"{type(exc).__name__}: {exc}")
+        result.update(mode=mode, cycle=monitor.cycle, error=f"{type(exc).__name__}: {exc}")
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if monitor.signal:
         return 128 + monitor.signal
