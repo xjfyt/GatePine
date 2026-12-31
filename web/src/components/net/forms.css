@@ -71,12 +71,13 @@
   align-items:center;
   justify-content:space-between;
   gap:16px;
-  background:white;
+  background:#fffffff5;
+  backdrop-filter:blur(12px);
   border-bottom:1px solid var(--net-stroke);
   padding:16px 22px;
   position:sticky;
   top:0;
-  z-index:1;
+  z-index:2;
 }
 .net-dialog-head h2 { display:flex;align-items:center;gap:10px;font-size:18px;overflow-wrap:anywhere;line-height:1.4;font-weight:640 }
 .net-dialog-head .net-icon { flex:none }
@@ -88,7 +89,9 @@
   height:32px;
   border-radius:9px;
   color:var(--net-accent);
-  background:var(--net-tone);
+  border:1px solid #dce8fc;
+  background:linear-gradient(150deg,#fff,var(--net-tone));
+  box-shadow:0 2px 4px #1646a409;
 }
 .net-dialog-head .net-heading-icon.alert { color:var(--danger);background:#fff0f2 }
 .net-form {
@@ -134,7 +137,8 @@
   position:sticky;
   bottom:0;
   z-index:1;
-  background:#fafbfe;
+  background:#fbfcfff7;
+  backdrop-filter:blur(12px);
 }
 .net-snapshot,.net-refs { display:grid;gap:10px }
 .net-snapshot {
@@ -173,3 +177,63 @@
 @media(max-height:500px) {
   .net-foot,.net-dialog-head { position:static }
 }
+
+/* Keep the draft summary visible while configuring a long route or service. */
+.net-dialog.net-wide { width:min(952px,calc(100vw - 40px)) }
+.net-form.net-compose {
+  display:grid;
+  padding:0;
+  gap:0;
+  grid-template-columns:minmax(0,1fr) 282px;
+  background:linear-gradient(to left,#f7faff 281px,var(--subline) 281px 282px,white 282px);
+}
+.net-main { display:flex;min-width:0;flex-direction:column;gap:14px;padding:22px }
+.net-rail {
+  align-self:start;
+  display:flex;
+  flex-direction:column;
+  gap:16px;
+  padding:22px 20px;
+  min-width:0;
+  font-size:13px;
+  color:var(--text);
+}
+.net-rail h3,.net-form .net-subtitle {
+  display:flex;
+  align-items:center;
+  font-size:14px;
+  gap:8px;
+  font-weight:630;
+  letter-spacing:.005em;
+}
+.net-rail h3 svg,.net-form .net-subtitle svg { color:var(--net-accent) }
+.net-rail .net-note { color:var(--net-muted);font-size:12px }
+.net-form .net-subtitle:not(:first-child) { border-top:1px solid var(--subline);margin-top:4px;padding-top:18px }
+.net-compose > .net-foot { grid-column:1/-1;margin:0;z-index:2 }
+.net-area :is(input,textarea)[aria-invalid=true] { border-color:#dc7381;box-shadow:0 0 0 3px #c03c4710 }
+.net-area .net-tools select,.net-area .net-form select {
+  appearance:none;
+  cursor:pointer;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' fill='none' viewBox='0 0 16 16'%3E%3Cpath d='m4 6 4 4 4-4' stroke='%2361718c' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;
+  background-position:right 10px center;
+  padding-right:30px;
+  text-overflow:ellipsis;
+}
+.net-area :is(input:not([type=checkbox]),select,textarea):not(:disabled,:focus,[readonly],[aria-invalid=true]):hover { border-color:#b1c5e5 }
+.net-area button,.net-area summary { touch-action:manipulation }
+.net-form summary:focus-visible { outline:2px solid var(--net-accent);outline-offset:4px;border-radius:5px }
+@media(min-width:921px) and (min-height:780px) {
+  .net-rail { position:sticky;top:65px;max-height:calc(100dvh - 187px);overflow:auto;scrollbar-width:thin }
+}
+@media(max-width:920px) {
+  .net-dialog.net-wide { width:min(668px,calc(100vw - 32px)) }
+  .net-form.net-compose { display:flex;background:white }
+  .net-rail { align-self:stretch;border-top:1px solid var(--subline);background:#f7faff }
+}
+@media(max-width:560px) {
+  .net-dialog.net-wide { width:calc(100vw - 20px) }
+  .net-main,.net-rail { padding:16px }
+  .net-area :is(input,select,textarea,button) { scroll-margin-block:74px }
+}
+@media(forced-colors:active) { .net-area :is(.net-form,.net-tools) select { appearance:auto;background-image:none } }

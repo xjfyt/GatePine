@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ArrowRight, ArrowRightLeft, CircleCheck, Files, Layers3 } from 'lucide-vue-next'
+import { ArrowRightLeft, CircleCheck, Files, Globe2, Layers3, Network, Route as RouteIcon, Server } from 'lucide-vue-next'
 import type { Config, Listener, Route, Service } from '../../types'
 import { address, checkListener, checkNote, checkService, validSite } from './resources'
 import { checkPrefix, exampleRewrite } from './pairs'
@@ -150,97 +150,122 @@ function save() {
 </script>
 
 <template>
-  <form class="net-form" @submit.prevent="save">
-    <div class="site-kinds" role="group" aria-label="网站类型">
-      <button v-for="k in kinds" :key="k.id" type="button" :aria-pressed="kind === k.id"
-              @click="kind = k.id">
-        <component :is="k.icon" :size="18" aria-hidden="true"/>
-        <span>{{ k.title }}<small>{{ k.detail }}</small></span>
-        <CircleCheck v-if="kind === k.id" class="site-selected" :size="15" aria-hidden="true"/>
-      </button>
-    </div>
-    <div class="net-grid">
-      <label>网站域名
-        <input v-model.trim="domain" required placeholder="app.example.com" spellcheck="false" maxlength="254" />
-      </label>
-      <label>入口监听
-        <select v-model="listenerId">
-          <option v-for="l in listeners" :key="l.id" :value="l.id">{{ l.id }} · {{ l.protocol.toUpperCase() }} {{ address(l.bind, l.port) }}</option>
-          <option value="">＋ 新建监听</option>
-        </select>
-      </label>
-    </div>
-    <div v-if="host === '*'" class="net-note">此站点将接收该监听下所有未匹配其他域名的请求。</div>
-    <div v-if="!listenerId" class="site-socket">
-      <label>协议
-        <select v-model="protocol" @change="changeProtocol">
-          <option value="http">HTTP</option><option value="https">HTTPS</option>
-        </select>
-      </label>
-      <label>绑定地址<input v-model.trim="bind" required placeholder="127.0.0.1" /></label>
-      <label>端口<input v-model.number="port" required type="number" min="1" max="65535" /></label>
-    </div>
-    <div v-if="listenerId && listeners.find(l => l.id === listenerId)?.protocol === 'https'" class="net-note">
-      复用 HTTPS 监听时将沿用原证书。请核对证书覆盖范围，必要时先为该监听绑定域名证书。
-    </div>
-    <div v-if="!listenerId && protocol === 'https'">
-      <label v-if="config.certificates.length">入口证书
-        <select v-model="certificateId" required>
-          <option v-for="cert in config.certificates" :key="cert.id" :value="cert.id">{{ cert.id }}</option>
-        </select>
-      </label>
-      <div v-else class="net-error">请先在证书管理中导入域名证书，再配置 HTTPS。</div>
-    </div>
-    <div v-if="!listenerId" class="net-note">
-      {{ bind === '127.0.0.1' || bind === '::1' ? '仅本机可访问。容器内如需映射到宿主机，请改用 0.0.0.0 并核对端口映射。' : '请确认地址与端口的开放范围。监听生效后仍需单独核对容器映射和网络策略。' }}
-    </div>
-    <template v-if="files">
-      <div class="net-grid">
-        <label>静态目录（相对 sites）<input v-model.trim="mount" required placeholder="portal/dist" /></label>
-        <label class="net-check"><input v-model="spa" type="checkbox" />SPA 页面导航回退首页</label>
+  <form class="net-form net-compose" @submit.prevent="save">
+    <div class="net-main">
+      <div class="site-kinds" role="group" aria-label="网站类型">
+        <button v-for="k in kinds" :key="k.id" type="button" :aria-pressed="kind === k.id"
+                @click="kind = k.id">
+          <component :is="k.icon" :size="18" aria-hidden="true"/>
+          <span>{{ k.title }}<small>{{ k.detail }}</small></span>
+          <CircleCheck v-if="kind === k.id" class="site-selected" :size="15" aria-hidden="true"/>
+        </button>
       </div>
-      <div class="net-note">请预先挂载该目录。/assets 下的文件缺失时返回 404。</div>
-    </template>
-    <template v-if="proxy">
-      <div v-if="files" class="net-grid">
-        <label>API 路径前缀<input v-model.trim="prefix" required placeholder="/api" /></label>
-        <label class="net-check"><input v-model="strip" type="checkbox" />转发时去掉前缀</label>
-      </div>
-      <label v-if="files && !strip">改写前缀（可选）
-        <input v-model.trim="replacement" placeholder="例如 /v1，留空保留原路径" spellcheck="false" />
-      </label>
+      <h3 class="net-subtitle"><Network :size="16"/>域名与入口</h3>
       <div class="net-grid">
-        <label>回源服务
-          <select v-model="serviceId">
-            <option value="">＋ 用上游地址新建</option>
-            <option v-for="s in services" :key="s.id" :value="s.id">{{ s.id }} · {{ s.protocol.toUpperCase() }}{{ s.note ? ' · ' + s.note : '' }}</option>
+        <label>网站域名
+          <input v-model.trim="domain" required placeholder="app.example.com" spellcheck="false" maxlength="254" />
+        </label>
+        <label>入口监听
+          <select v-model="listenerId">
+            <option v-for="l in listeners" :key="l.id" :value="l.id">{{ l.id }} · {{ l.protocol.toUpperCase() }} {{ address(l.bind, l.port) }}</option>
+            <option value="">＋ 新建监听</option>
           </select>
         </label>
-        <label v-if="!serviceId">上游地址<input v-model.trim="origin" type="url" required spellcheck="false" placeholder="http://orders:8080" /></label>
-        <div v-if="selectedService" class="net-note site-note">{{ selectedService.note || '暂无服务备注' }}</div>
       </div>
-      <label v-if="!serviceId" class="net-check"><input v-model="llm" type="checkbox" />为新服务启用 LLM 推理统计</label>
-    </template>
-    <label>备注（可选，最多 512 字符）
-      <input v-model="note" :placeholder="proxy && !serviceId ? '用于新增路由和新服务' : '仅用于新增路由'" />
-    </label>
-    <div v-if="plan.config" class="site-summary" aria-live="polite">
-      <b>{{ listenerId ? '复用监听' : '新增监听' }}{{ proxy ? (serviceId ? ' · 复用服务' : ' · 新增服务') : '' }} · 新增 {{ additions.length }} 条路由</b>
-      <div v-if="entrance">
-        <code>{{ entrance.id }}</code>
-        <ArrowRight :size="13" aria-hidden="true"/>
-        <span>{{ entrance.protocol }}://{{ host }}:{{ entrance.port }}</span>
+      <div v-if="host === '*'" class="net-note">此站点将接收该监听下所有未匹配其他域名的请求。</div>
+      <div v-if="!listenerId" class="site-socket">
+        <label>协议
+          <select v-model="protocol" @change="changeProtocol">
+            <option value="http">HTTP</option><option value="https">HTTPS</option>
+          </select>
+        </label>
+        <label>绑定地址<input v-model.trim="bind" required placeholder="127.0.0.1" /></label>
+        <label>端口<input v-model.number="port" required type="number" min="1" max="65535" /></label>
       </div>
-      <div v-for="r in additions" :key="r.id">
-        <code>{{ r.pathPrefix }}</code>
-        <ArrowRight :size="13" aria-hidden="true"/>
-        <span>{{ r.action === 'static' ? 'sites/' + r.mount : r.serviceId }}{{ r.stripPrefix ? ' · 去前缀' : r.rewritePrefix ? ' · 改写至 ' + r.rewritePrefix : '' }}{{ r.spa ? ' · SPA' : '' }}</span>
+      <div v-if="listenerId && listeners.find(l => l.id === listenerId)?.protocol === 'https'" class="net-note">
+        复用 HTTPS 监听时将沿用原证书。请核对证书覆盖范围，必要时先为该监听绑定域名证书。
       </div>
-      <p v-if="kind === 'mixed'" class="site-example">{{ exampleRewrite(prefix, strip ? 'strip' : replacement ? 'replace' : 'keep', replacement) }}</p>
+      <div v-if="!listenerId && protocol === 'https'">
+        <label v-if="config.certificates.length">入口证书
+          <select v-model="certificateId" required>
+            <option v-for="cert in config.certificates" :key="cert.id" :value="cert.id">{{ cert.id }}</option>
+          </select>
+        </label>
+        <div v-else class="net-error">请先在证书管理中导入域名证书，再配置 HTTPS。</div>
+      </div>
+      <template v-if="files">
+        <h3 class="net-subtitle"><Files :size="16"/>静态资源</h3>
+        <div class="net-grid">
+          <label>静态目录（相对 sites）<input v-model.trim="mount" required placeholder="portal/dist" /></label>
+          <label class="net-check"><input v-model="spa" type="checkbox" />SPA 页面导航回退首页</label>
+        </div>
+      </template>
+      <template v-if="proxy">
+        <h3 class="net-subtitle"><Server :size="16"/>上游服务</h3>
+        <div v-if="files" class="net-grid">
+          <label>API 路径前缀<input v-model.trim="prefix" required placeholder="/api" /></label>
+          <label class="net-check"><input v-model="strip" type="checkbox" />转发时去掉前缀</label>
+        </div>
+        <label v-if="files && !strip">改写前缀（可选）
+          <input v-model.trim="replacement" placeholder="例如 /v1，留空保留原路径" spellcheck="false" />
+        </label>
+        <div class="net-grid">
+          <label>回源服务
+            <select v-model="serviceId">
+              <option value="">＋ 用上游地址新建</option>
+              <option v-for="s in services" :key="s.id" :value="s.id">{{ s.id }} · {{ s.protocol.toUpperCase() }}{{ s.note ? ' · ' + s.note : '' }}</option>
+            </select>
+          </label>
+          <label v-if="!serviceId">上游地址<input v-model.trim="origin" type="url" required spellcheck="false" placeholder="http://orders:8080" /></label>
+          <div v-if="selectedService" class="net-note site-note">{{ selectedService.note || '暂无服务备注' }}</div>
+        </div>
+        <label v-if="!serviceId" class="net-check"><input v-model="llm" type="checkbox" />为新服务启用 LLM 推理统计</label>
+      </template>
+      <label>
+        <span class="site-label">备注 <small>{{ [...note].length }} / 512</small></span>
+        <input v-model="note" :placeholder="proxy && !serviceId ? '用于新增路由和新服务' : '仅用于新增路由'" :aria-invalid="!!checkNote(note)" />
+      </label>
     </div>
-    <div v-else-if="submitted" class="net-error" role="alert">{{ plan.error }}</div>
-    <div v-else class="net-note">填好后可预览将新增的路由。保存草案后仍需发布才能生效。</div>
+    <aside class="net-rail">
+      <h3><RouteIcon :size="16"/>站点预览</h3>
+      <div class="site-plan" aria-live="polite">
+        <div class="site-entrance">
+          <Globe2 :size="18" aria-hidden="true"/>
+          <div>
+            <b>{{ host || '待填写域名' }}</b>
+            <code v-if="entrance">{{ entrance.protocol.toUpperCase() }} · {{ address(entrance.bind, entrance.port) }}</code>
+            <small v-else>{{ listenerId || protocol.toUpperCase() + ' · 新建监听' }}</small>
+          </div>
+        </div>
+        <ol v-if="plan.config">
+          <li v-for="r in additions" :key="r.id">
+            <div>
+              <b><component :is="r.action === 'static' ? Files : ArrowRightLeft" :size="14"/>{{ r.pathPrefix }}</b>
+              <code>{{ r.action === 'static' ? 'sites/' + r.mount : r.serviceId }}</code>
+              <small v-if="r.stripPrefix">去掉路径前缀</small>
+              <small v-else-if="r.rewritePrefix">改写前缀为 {{ r.rewritePrefix }}</small>
+              <small v-else-if="r.spa">SPA 首页回退</small>
+            </div>
+          </li>
+        </ol>
+        <ol v-else>
+          <li v-if="files"><div><b><Files :size="14"/>静态资源</b><code>{{ mount ? 'sites/'+mount : '待填写目录' }}</code></div></li>
+          <li v-if="proxy"><div><b><ArrowRightLeft :size="14"/>反向代理</b><code>{{ serviceId || (origin ? '新建服务' : '待选择服务') }}</code></div></li>
+        </ol>
+      </div>
+      <div v-if="plan.config" class="site-summary">
+        <b><CircleCheck :size="15"/>新增 {{ additions.length }} 条路由</b>
+        <span>{{ listenerId ? '复用监听' : '新增监听' }}{{ proxy ? (serviceId ? ' · 复用服务' : ' · 新增服务') : '' }}</span>
+        <code v-if="kind === 'mixed'">{{ exampleRewrite(prefix, strip ? 'strip' : replacement ? 'replace' : 'keep', replacement) }}</code>
+      </div>
+      <p v-if="!listenerId" class="net-note">
+        {{ bind === '127.0.0.1' || bind === '::1' ? '仅本机可访问。容器内如需映射到宿主机，请改用 0.0.0.0 并核对端口映射。' : '请确认地址与端口的开放范围。监听生效后仍需单独核对容器映射和网络策略。' }}
+      </p>
+      <p v-if="files" class="net-note">请预先挂载静态目录。/assets 下的文件缺失时返回 404。</p>
+      <p class="net-note">{{ plan.config ? '保存后可在路由规则中调整匹配条件与访问策略。预览发布后生效。' : '填写站点信息后可预览具体路由。保存草案后仍需发布才能生效。' }}</p>
+    </aside>
     <div class="net-foot">
+      <div v-if="submitted && plan.error" class="net-error" role="alert">{{ plan.error }}</div>
       <button type="button" class="btn" @click="emit('cancel')">取消</button>
       <button type="submit" class="btn primary">保存到草案</button>
     </div>
@@ -248,8 +273,11 @@ function save() {
 </template>
 
 <style scoped>
+.net-main { gap:12px }
+.net-main .net-subtitle:not(:first-child) { padding-top:12px;margin-top:0 }
+.net-rail { gap:12px }
 .site-note { align-self: end; max-height: 58px; overflow: auto; overflow-wrap: anywhere; }
-.site-example { margin: 9px 0 0; font-size: 12px; overflow-wrap: anywhere; color: var(--net-muted); }
+
 .site-kinds, .site-socket {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -281,23 +309,27 @@ function save() {
 .site-selected { position:absolute;top:10px;right:10px }
 .site-kinds small { display: block; font-size: 12px; font-weight: 450; opacity: .8; margin-top: 2px; }
 .site-socket { grid-template-columns: 1fr 1.8fr 1fr; }
-.site-summary {
-  background: var(--hover, #f6f9ff);
-  padding: 13px 15px;
-  border:1px solid #dce7fd;
-  border-radius: 10px;
-  color: var(--navy, #153a84);
-  font-size: 13px;
-}
-.site-summary div { display:grid; grid-template-columns:minmax(0,1fr) 14px minmax(0,1.65fr);align-items:center;gap:8px;padding-top:8px;overflow-wrap:anywhere }
-.site-summary b { color:var(--net-accent) }
-.site-summary svg { color:#829cca }
-.site-summary code { font-size:12px }
+.site-label,.site-entrance,.site-plan b,.site-summary b { display:flex;align-items:center;gap:7px }
+.site-label { justify-content:space-between }
+.site-label small,.site-plan small,.site-plan code,.site-summary code { font-size:12px;color:var(--net-muted);font-weight:450 }
+.site-entrance { padding:12px;gap:10px;background:linear-gradient(125deg,#edf4ff,#e4efff);border:1px solid #d7e7ff;color:var(--navy);border-radius:10px }
+.site-entrance div,.site-plan li div,.site-summary { display:grid;gap:4px;min-width:0 }
+.site-plan ol { margin:0;padding:0;list-style:none }
+.site-plan li { padding:12px 0 0 22px;position:relative }
+.site-plan li::before,.site-plan li::after { position:absolute;left:10px;content:"";width:12px }
+.site-plan li::before { top:0;height:100%;border-left:1px solid #bdd0ea }
+.site-plan li:last-child::before { height:32px }
+.site-plan li::after { top:32px;border-bottom:1px solid #bdd0ea }
+.site-plan li div { padding:10px 12px;border-radius:9px;border:1px solid var(--net-stroke);background:white;box-shadow:var(--shadow) }
+.site-plan svg,.site-summary b { color:var(--net-accent) }
+.site-summary { border-top:1px solid #dfe9f7;padding-top:14px;gap:7px }
+.site-summary code { background:#eef3fc;padding:8px;border-radius:7px }
+.net-foot .net-error { flex:1 1 230px;margin-right:auto }
 @media(max-width:620px) {
   .site-kinds button { flex-direction:column;justify-content:center;gap:5px;text-align:center;padding:10px 4px }
   .site-selected { display:none }
 }
-.site-summary span { text-align: right; }
+
 @media (max-width: 480px) {
   .site-kinds button { font-size: 13px; padding: 9px 3px; text-align: center; }
   .site-kinds small { display: none; }

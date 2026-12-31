@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import type { Context, Route } from '../../types'
-import { address } from './resources'
+import { address, aiApiPath } from './resources'
 import { readPairs, writePairs } from './pairs'
 
 interface Simulation {
@@ -20,8 +20,8 @@ const initial = props.initial || config.value.routes[0]
 const input = reactive({
   listenerId: initial?.listenerId || config.value.listeners[0]?.id || '',
   host: initial?.host.replace(/^\*\./, 'demo.').replace(/^\*$/, 'demo.example.com') || '',
-  method: initial?.methods[0] || 'GET',
-  path: initial?.pathPrefix || '/',
+  method: initial?.action === 'ai' ? (initial.methods.includes('POST') ? 'POST' : 'GET') : initial?.methods[0] || 'GET',
+  path: initial?.action === 'ai' ? aiApiPath(initial.pathPrefix, initial.methods.includes('POST') ? 'chat/completions' : 'models') : initial?.pathPrefix || '/',
   headers: writePairs(initial?.headers || {}),
   query: Object.entries(initial?.query || {}).map(([key, value]) => key + '=' + value).join('\n')
 })
@@ -31,7 +31,7 @@ const tls = computed(() => protocol.value === 'tls')
 const result = ref<Simulation>()
 const rule = computed(() => config.value.routes.find(r => r.id === result.value?.routeId))
 const service = computed(() => config.value.services.find(s => s.id === rule.value?.serviceId))
-const actionName: Record<string,string> = {proxy:'反向代理', static:'静态文件', redirect:'重定向'}
+const actionName: Record<string,string> = {proxy:'反向代理', static:'静态文件', redirect:'重定向', ai:'AI 网关'}
 const error = ref('')
 const busy = ref(false)
 

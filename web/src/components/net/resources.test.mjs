@@ -1,7 +1,7 @@
 // Run with Node 24 using node --test src/components/net/resources.test.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { address, collectSites, checkListener, checkService, validAddress, validSite, checkNote, parseIpList, routeBehavior } from './resources.ts'
+import { resourceLinks, aiApiPath, describeTarget, prepareRoutePolicy, address, collectSites, checkListener, checkService, validAddress, validSite, checkNote, parseIpList, routeBehavior } from './resources.ts'
 
 const listener = { id: 'web', protocol:'http', bind:'0.0.0.0', port:8000, maxConnections:0, certificateIds:[] }
 const config = { listeners:[listener], services:[], routes:[], certificates:[], policies:[] }
@@ -84,4 +84,39 @@ test('routing summaries identify rewrites, default redirects and explicit codes'
   assert.equal(routeBehavior({action:'static',spa:true}),'静态目录 · SPA')
   assert.equal(routeBehavior({action:'redirect'}),'重定向 307')
   assert.equal(routeBehavior({action:'redirect',redirectCode:301}),'重定向 301')
+})
+
+test('AI routes keep their bindings and require one consumer credential, separate from provider secrets', () => {
+  const ai = { id:'inference', action:'ai', policyIds:[], methods:[], query:{}, listenerId:'web' }
+  const key = { id:'client', apiKeyEnv:'GATEPINE_KEY_CHAT' }
+  assert.equal(aiApiPath('/'), '/v1/chat/completions')
+  assert.equal(aiApiPath('/ai', 'models'), '/ai/v1/models')
+  assert.equal(describeTarget(ai), 'AI 网关')
+  assert.equal(routeBehavior(ai), '按模型别名分配')
+  assert.throws(() => prepareRoutePolicy(config, ai), /API Key/)
+  assert.throws(() => prepareRoutePolicy(config, ai, {...key, apiKeyEnv:'GATEPINE_AI_CHAT'}), /GATEPINE_KEY_/)
+  const created = prepareRoutePolicy(config, ai, key)
+  assert.equal(created.apiKeyEnv, key.apiKeyEnv)
+  assert.deepEqual(ai.policyIds, [])
+  const cfg = {...config, policies:[created, {id:'other',apiKeyEnv:'GATEPINE_KEY_SECOND'}], routes:[ai], aiTargets:[{routeId:ai.id}]}
+  assert.equal(prepareRoutePolicy(cfg, {...ai, policyIds:['client']}), undefined)
+  assert.throws(() => prepareRoutePolicy(cfg, ai, key), /占用/)
+  assert.throws(() => prepareRoutePolicy(cfg, {...ai,policyIds:['client','other']}), /一种/)
+  assert.throws(() => prepareRoutePolicy(cfg, {...ai,action:'proxy'}), /部署/)
+  assert.throws(() => prepareRoutePolicy(cfg, {...ai,methods:['PATCH']}), /POST/)
+  assert.throws(() => prepareRoutePolicy(cfg, {...ai,query:{x:'1'}}), /查询/)
+  assert.match(checkListener({...listener,protocol:'tcp'},cfg,'web'), /AI 路由/)
+})
+
+test('service usage deduplicates routed deployments while keeping each deletion dependency', () => {
+  const proxy = {id:'proxy', serviceId:'a', listenerId:'web'}
+  const ai = {id:'ai', listenerId:'web'}
+  const targets = ['a','b','a'].map((serviceId,i) => ({id:'t'+i,routeId:'ai',serviceId}))
+  const refs = resourceLinks({...config,routes:[proxy, ai],aiTargets:targets})
+  assert.deepEqual([...refs.perService.get('a')], [proxy, ai])
+  assert.deepEqual([...refs.perService.get('b')], [ai])
+  assert.deepEqual(refs.perListener.get('web'), [proxy,ai])
+  assert.deepEqual(refs.byRoute.get('ai'), targets)
+  assert.deepEqual(refs.byService.get('a'), [targets[0], targets[2]])
+  assert.equal(resourceLinks(config).byRoute.size, 0)
 })

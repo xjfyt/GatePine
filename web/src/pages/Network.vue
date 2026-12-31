@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import {
-  ArrowRight, ChevronLeft, ChevronRight, CirclePlay, Globe2, Layers3, Network, Pencil,
+  ArrowDown, ArrowRight, ArrowRightLeft, ArrowUp, ArrowUpDown, BrainCircuit, ChevronLeft, ChevronRight,
+  CirclePlay, CornerUpRight, Files, Globe2, Layers3, Network, Pencil, ShieldCheck,
   Plus, Route as RouteIcon, Search, Server, Trash2, X,
 } from 'lucide-vue-next'
-import type { Config, Context, Listener, Route, Service } from '../types'
+import type { AiTarget, Config, Context, Listener, Policy, Route, Service } from '../types'
 import ListenerForm from '../components/net/ListenerForm.vue'
 import ServiceForm from '../components/net/ServiceForm.vue'
 import RouteForm from '../components/net/RouteForm.vue'
 import SimForm from '../components/net/SimForm.vue'
 import SiteWizard from '../components/net/SiteWizard.vue'
-import { address, collectSites, describeTarget, routeBehavior } from '../components/net/resources'
+import { address, collectSites, describeTarget, resourceLinks, routeBehavior } from '../components/net/resources'
 import '../components/net/forms.css'
 
 const props = defineProps<{ctx: Context}>()
@@ -49,8 +50,10 @@ interface Row {
   end:string
   endHint:string
   routes:Route[]
+  targets:AiTarget[]
 }
-const actionName: Record<string,string> = {static:'静态目录', proxy:'代理', redirect:'重定向'}
+const actionName: Record<string,string> = {proxy:'代理', static:'静态目录', redirect:'重定向', ai:'AI 网关'}
+const actionIcon: Record<string,typeof Globe2> = {proxy:ArrowRightLeft, static:Files, redirect:CornerUpRight, ai:BrainCircuit}
 const page = computed(() => props.ctx.page as Page)
 const meta = computed(() => section[page.value])
 const config = computed(() => props.ctx.config)
@@ -58,7 +61,12 @@ const serviceLookup = computed(() => new Map(config.value.services.map(s => [s.i
 const allowed = computed(() => props.ctx.role !== 'viewer')
 const search = ref('')
 const protocol = ref('')
+const scope = ref('')
+const sort = ref(-1)
+const descending = ref(false)
+const byName = new Intl.Collator('zh-CN',{numeric:true,sensitivity:'base'})
 const group = ref(1)
+const inventory = ref<HTMLElement>()
 const size = 20
 const dialog = ref<HTMLDialogElement>()
 const panel = ref<Panel>()
@@ -100,10 +108,11 @@ function uses(routes: Route[]) {
 
 const rows = computed<Row[]>(() => {
   const { routes, listeners, services } = config.value
+  const links = resourceLinks(config.value)
   if (page.value === 'sites') {
     return collectSites(config.value).map(site => ({
       id:site.id, name:site.host, protocol:site.listener.protocol, firstHint:site.listener.id,
-      note:siteNotes(site.routes),
+      note:siteNotes(site.routes), targets:site.routes.flatMap(r => links.byRoute.get(r.id) || []),
       secondHint:address(site.listener.bind, site.listener.port),
       label:[...new Set(site.routes.map(r => actionName[r.action]))].join(' + '),
       sublabel:site.routes.map(r => r.pathPrefix || '/').join(' · '),
@@ -115,6 +124,7 @@ const rows = computed<Row[]>(() => {
     return routes.map(r => {
       const protocol = byId.get(r.listenerId)?.protocol || ''
       const http = ['http','https'].includes(protocol)
+      const targets = links.byRoute.get(r.id) || []
       const conditions = Object.keys(r.headers).length + Object.keys(r.query).length
       return {
         id:r.id, name:r.id, note:r.note?.trim(), firstHint:http ? '优先级 ' + r.priority : '', protocol, secondHint:r.listenerId,
@@ -122,55 +132,105 @@ const rows = computed<Row[]>(() => {
         llm:serviceLookup.value.get(r.serviceId)?.llm,
         label:http ? (r.host || '*') + (r.pathPrefix || '/') : protocol === 'tls' ? 'SNI ' + (r.host || '*') : '按端口',
         sublabel:http ? (r.methods.join(' · ') || '所有方法') + (conditions ? ' · ' + conditions + ' 个条件' : '') : '',
-        end:describeTarget(r), endHint:routeBehavior(r),
-        routes:[r]
+        end:describeTarget(r), endHint:r.action !== 'ai' ? routeBehavior(r)
+          : targets.length ? new Set(targets.map(t => t.alias)).size + ' 个模型 · ' + targets.length + ' 个部署' : '待添加模型部署',
+        routes:[r], targets
       }
     })
-  }
-  const refs = new Map<string, Route[]>()
-  for (const r of routes) {
-    const id = page.value === 'services' ? r.serviceId : r.listenerId
-    if (!refs.has(id)) refs.set(id, [])
-    refs.get(id)!.push(r)
   }
   if (page.value === 'services') return services.map(s => ({
     id:s.id, name:s.id, note:s.note?.trim(), llm:s.llm, protocol:s.protocol, firstHint:s.endpoints.length + ' 个节点', secondHint:s.serverName,
     limits:[s.allowIps?.length && '白名单 ' + s.allowIps.length, s.denyIps?.length && '黑名单 ' + s.denyIps.length].filter(Boolean).join(' · '),
     label:s.endpoints.map(e => address(e.host,e.port)).join(' · '),
     sublabel:s.healthPath ? '探活 ' + s.healthPath : '',
-    ...uses(refs.get(s.id) || [])
+    targets:links.byService.get(s.id) || [],
+    ...uses([...(links.perService.get(s.id) || [])])
   }))
   return listeners.map(l => ({
     id:l.id, name:l.id, protocol:l.protocol, firstHint:l.maxConnections ? '上限 ' + l.maxConnections : '默认上限',
     secondHint:l.protocol === 'tls' ? 'SNI 透传' : '', label:address(l.bind,l.port),
-    sublabel:l.certificateIds.join(' · '), ...uses(refs.get(l.id) || [])
+    sublabel:l.certificateIds.join(' · '), targets:[], ...uses(links.perListener.get(l.id) || [])
   }))
 })
 const protoList = computed(() => [...new Set(rows.value.map(r => r.protocol))].sort())
-const filtered = computed(() => {
+const matches = computed(() => {
   const q = search.value.trim().toLowerCase()
   return rows.value.filter(r => (!protocol.value || r.protocol === protocol.value)
-    && (!q || [r.name, r.note, r.targetNote, r.llm ? '推理服务 LLM' : '', r.limits, r.firstHint, r.secondHint,
+    && (!q || [r.name, r.note, r.targetNote, r.protocol, r.llm ? '推理服务 LLM' : '', r.limits, r.firstHint, r.secondHint,
       r.label, r.sublabel, r.end, r.endHint].some(v => v?.toLowerCase().includes(q))
-      || r.routes.some(rule => [rule.id, rule.note, describeTarget(rule), serviceLookup.value.get(rule.serviceId)?.note]
+      || r.targets.some(t => [t.id,t.model,t.alias,t.provider,t.serviceId,serviceLookup.value.get(t.serviceId)?.note]
+        .some(v => v?.toLowerCase().includes(q)))
+      || r.routes.some(rule => [rule.id, rule.note, rule.host, rule.pathPrefix, ...rule.policyIds, describeTarget(rule), serviceLookup.value.get(rule.serviceId)?.note]
         .some(v => v?.toLowerCase().includes(q)))))
 })
+function inScope(row: Row, key: string) {
+  if (!key) return true
+  if (key === 'used') return !!row.routes.length
+  if (key === 'unused') return !row.routes.length
+  if (key === 'restricted') return !!row.limits
+  if (key === 'inference') return row.llm || !!row.targets.length
+  return row.routes.some(r => r.action === key)
+}
+const tabs = computed(() => {
+  const names:Record<string,string> = { '':'全部' }
+  if (page.value === 'services' || page.value === 'listeners') {
+    names.used = '已关联'
+    names.unused = '未关联'
+    if (page.value === 'services') {
+      if (rows.value.some(r=>r.limits)) names.restricted = 'IP 限制'
+      if (rows.value.some(r=>inScope(r,'inference'))) names.inference = '推理'
+    }
+  } else {
+    Object.assign(names,actionName)
+    if (!rows.value.some(r=>inScope(r,'ai'))) delete names.ai
+  }
+  return Object.entries(names).map(([key,title]) => ({key,title,count:matches.value.filter(r=>inScope(r,key)).length}))
+})
+const hasFilter = computed(() => !!(protocol.value || search.value || scope.value))
+const filtered = computed(() => {
+  const found = matches.value.filter(r => inScope(r,scope.value))
+  if (sort.value === -1) return found
+  function key(r: Row) {
+    if (sort.value === 0) return page.value === 'sites' ? r.name : r.note || r.name
+    if (sort.value === 1) return r.protocol
+    if (sort.value === 2) return r.label
+    return page.value === 'routes' ? r.targetNote || r.end : String(r.routes.length)
+  }
+  return found.sort((a,b) => (byName.compare(key(a),key(b)) || byName.compare(a.id,b.id)) * (descending.value ? -1 : 1))
+})
+function toggleSort(column:number) {
+  if (sort.value !== column) {
+    descending.value = false
+    sort.value = column
+  } else if (!descending.value) descending.value = true
+  else sort.value = -1
+  group.value = 1
+}
 const pages = computed(() => Math.max(1, Math.ceil(filtered.value.length / size)))
 const visible = computed(() => filtered.value.slice((group.value-1)*size, group.value*size))
-const blocked = computed(() => ['listeners','services'].includes(page.value) && !!selected.value?.routes.length)
+const byDeployment = computed(() => !!selected.value?.targets.length)
+const blocked = computed(() => byDeployment.value || (['listeners','services'].includes(page.value) && !!selected.value?.routes.length))
 function close() {
   dialog.value?.close()
   panel.value = undefined
   selected.value = undefined
   route.value = undefined
 }
-function clearFilters() { search.value = ''; protocol.value = ''; group.value = 1 }
-watch(page, () => {close(); clearFilters()})
-watch([search, protocol], () => group.value = 1)
+async function flip(delta:number) {
+  group.value = Math.max(1,Math.min(pages.value,group.value + delta))
+  await nextTick()
+  const list = inventory.value
+  if (list && list.getBoundingClientRect().top < 74) list.scrollIntoView({block:'start'})
+}
+function clearFilters() { search.value = ''; protocol.value = ''; scope.value = ''; group.value = 1 }
+watch(page, () => {close(); clearFilters(); sort.value = -1})
+watch([search, protocol, scope], () => group.value = 1)
+watch(tabs, items => { if (!items.some(t=>t.key===scope.value)) scope.value='' })
 watch(pages, n => group.value = Math.min(group.value,n))
 watch(protoList, list => { if (!list.includes(protocol.value)) protocol.value = '' })
 
 async function open(view: Panel, row?: Row, rule?: Route) {
+  if (view==='routes' && !config.value.listeners.length) view='listeners'
   selected.value = row
   route.value = rule || (page.value === 'routes' ? row?.routes[0] : undefined)
   panel.value = view
@@ -178,19 +238,28 @@ async function open(view: Panel, row?: Row, rule?: Route) {
   if (dialog.value && !dialog.value.open) dialog.value.showModal()
   dialog.value?.scrollTo(0,0)
 }
-function save(next: Config) {
+function save(next: Config, message='草案已更新，预览发布后生效。') {
   if (!allowed.value) return
   props.ctx.config = next
   close()
-  props.ctx.toast('草案已更新，预览发布后生效。','success')
+  props.ctx.toast(message,'success')
 }
 function upsert<T extends {id:string}>(items:T[], value:T) {
   return items.some(item => item.id===value.id)
     ? items.map(item=>item.id===value.id ? value : item) : [...items,value]
 }
 function saveService(value:Service) {save({...config.value,services:upsert(config.value.services,value)})}
-function saveListener(value:Listener) {save({...config.value,listeners:upsert(config.value.listeners,value)})}
-function saveRoute(value:Route) {save({...config.value,routes:upsert(config.value.routes,value)})}
+function saveListener(value:Listener) {
+  const first = page.value==='routes' && !config.value.listeners.length
+  save({...config.value,listeners:upsert(config.value.listeners,value)})
+  if (first) void open('routes')
+}
+function saveRoute(value:Route, policy?:Policy) {
+  const incomplete = value.action === 'ai' && !config.value.aiTargets?.some(t => t.routeId === value.id)
+  save({...config.value,routes:upsert(config.value.routes,value),
+    policies:policy ? [...config.value.policies,policy] : config.value.policies},
+    incomplete ? '已保存 AI 路由，请前往「AI 网关」添加模型部署后再发布。' : undefined)
+}
 function remove() {
   if (!selected.value || blocked.value) return
   const id = selected.value.id
@@ -205,7 +274,7 @@ function remove() {
 <template>
   <div v-if="meta" class="net-area">
     <div class="net-title">
-      <p><span class="net-total">{{ rows.length }} {{ page==='routes' ? '条' : '个' }}{{ meta.singular }}</span>{{ meta.description }}</p>
+      <p>{{ meta.description }}</p>
       <div class="net-buttons">
         <button v-if="page === 'routes' || page === 'sites'" type="button" class="btn"
           :disabled="!config.listeners.length" @click="open('simulate')">
@@ -217,13 +286,18 @@ function remove() {
       </div>
     </div>
 
-    <div class="net-panel">
+    <div ref="inventory" class="net-panel">
       <div v-if="rows.length" class="net-tools">
+        <div class="net-scopes" role="group" :aria-label="meta.singular+'分组'">
+          <button v-for="item in tabs" type="button" :key="item.key" :aria-pressed="scope===item.key"
+            :disabled="!item.count && !!item.key && scope!==item.key" @click="scope=item.key">
+            {{ item.title }}<span>{{ item.count }}</span>
+          </button>
+        </div>
         <div class="net-search">
           <Search :size="16"/>
-          <input v-model="search" type="search" placeholder="搜索备注、标识、地址或关联资源" :aria-label="'搜索'+meta.singular">
+          <input v-model="search" type="search" placeholder="搜索备注、标识或地址" title="也可搜索关联资源或模型别名" :aria-label="'搜索'+meta.singular">
         </div>
-        <span v-if="protocol || search" class="net-matches" aria-live="polite">{{ filtered.length }} 项匹配</span>
         <select v-model="protocol" aria-label="筛选协议">
           <option value="">全部协议</option>
           <option v-for="p in protoList" :key="p" :value="p">{{ p.toUpperCase() }}</option>
@@ -232,7 +306,7 @@ function remove() {
       <div v-if="!visible.length" class="net-empty">
         <div class="net-motif"><component :is="rows.length ? Search : meta.icon" :size="28" stroke-width="1.6"/></div>
         <h3>{{ rows.length ? '没有匹配的结果' : '暂无'+meta.singular }}</h3>
-        <p v-if="rows.length">换个关键词，或清除协议筛选。</p>
+        <p v-if="rows.length">试试其他关键词，或清除分组与协议筛选。</p>
         <p v-else-if="!allowed">配置发布后，对应{{ meta.singular }}将在这里显示。</p>
         <p v-else-if="page === 'sites'">从一个域名开始。向导会将你的选择转换为监听器、服务和路由。</p>
         <p v-else-if="page === 'routes' && !config.listeners.length">先创建接收流量的监听器，或使用站点向导一起配置。</p>
@@ -250,35 +324,50 @@ function remove() {
       <div v-else class="net-table">
         <table>
           <thead><tr>
-            <th scope="col" v-for="column in meta.columns" :key="column">{{ column }}</th>
+            <th scope="col" v-for="(column,i) in meta.columns" :key="column"
+              :aria-sort="sort===i ? descending ? 'descending' : 'ascending' : 'none'">
+              <button type="button" class="net-sort" @click="toggleSort(i)"
+                :title="sort!==i ? '按'+column+'升序排列' : descending ? '恢复配置顺序' : '按'+column+'降序排列'">
+                {{ column }}
+                <component :is="sort!==i ? ArrowUpDown : descending ? ArrowDown : ArrowUp" :size="13" aria-hidden="true"/>
+              </button>
+            </th>
             <th scope="col">操作</th>
           </tr></thead>
           <tbody>
             <tr v-for="row in visible" :key="row.id">
               <td>
                 <div class="net-id">
-                  <span class="net-id-symbol"><component :is="meta.icon" :size="16" aria-hidden="true"/></span>
+                  <span class="net-id-symbol" :class="page==='routes' ? 'kind-'+row.routes[0].action : ''">
+                    <component :is="page==='routes' ? actionIcon[row.routes[0].action] : meta.icon" :size="17" aria-hidden="true"/>
+                  </span>
                   <div>
                     <button class="net-link" :title="row.note || row.name" @click="open('details',row)">{{ page==='sites' ? row.name : row.note || row.name }}</button>
                     <small v-if="row.note" class="net-secondary" :title="page==='sites' ? row.note : row.name">{{ page==='sites' ? row.note : row.name }}</small>
-                    <small>{{ row.firstHint }}</small>
+                    <small v-if="page==='listeners'">{{ row.firstHint }}</small>
                   </div>
                 </div>
               </td>
               <td>
                 <span class="net-protocol" :class="'net-'+row.protocol">{{ row.protocol.toUpperCase() }}</span>
                 <span v-if="row.llm" class="net-protocol net-llm" title="推理服务单独统计">推理</span>
+                <span v-if="page==='sites'" class="net-listener" :title="row.firstHint">{{ row.firstHint }}</span>
                 <small :title="row.secondHint">{{ row.secondHint }}</small>
-                <small v-if="row.limits" :title="row.limits">{{ row.limits }}</small>
+                <small v-if="row.limits" class="net-limit" :title="row.limits"><ShieldCheck :size="12" aria-hidden="true"/> {{ row.limits }}</small>
               </td>
               <td :data-label="meta.columns[2]">
-                <span class="net-val" :title="row.label">{{ row.label }}</span>
-                <small :title="row.sublabel">{{ row.sublabel }}</small>
+                <span class="net-val" :class="{'net-address':page!=='sites'}" :title="row.label">{{ row.label }}</span>
+                <small v-if="page==='routes' || page==='services'" :title="[row.sublabel,row.firstHint].filter(Boolean).join(' · ')">{{ [row.sublabel,row.firstHint].filter(Boolean).join(' · ') }}</small>
+                <small v-else :title="row.sublabel">{{ row.sublabel }}</small>
               </td>
               <td :data-label="meta.columns[3]">
                 <span v-if="row.targetNote" class="net-val" :title="row.targetNote">{{ row.targetNote }}</span>
-                <span class="net-val" :class="{'net-secondary':row.targetNote}" :title="row.end">{{ row.end }}</span>
-                <small :title="row.endHint">{{ row.endHint }}</small>
+                <button v-if="page==='routes' && row.routes[0].action==='ai'" class="net-link net-ai-link" @click="ctx.navigate('ai')">
+                  AI 网关 <ArrowRight :size="13"/>
+                </button>
+                <span v-else-if="!row.targetNote" class="net-val" :class="{'muted':row.end==='未关联'}" :title="row.end">{{ row.end }}</span>
+                <small v-if="row.targetNote" :title="row.end+' · '+row.endHint">{{ row.end }} · {{ row.endHint }}</small>
+                <small v-else :title="row.endHint">{{ row.endHint }}</small>
               </td>
               <td><div class="net-actions">
                 <button class="net-icon" aria-label="查看详情" title="查看详情" @click="open('details',row)"><Layers3 :size="16"/></button>
@@ -294,15 +383,20 @@ function remove() {
           </tbody>
         </table>
       </div>
-      <div v-if="filtered.length > size" class="net-pages">
-        <span>共 {{ filtered.length }} 项</span>
-        <button class="net-icon" aria-label="上一页" :disabled="group <= 1" @click="group--"><ChevronLeft :size="15"/></button>
-        {{ group }} / {{ pages }}
-        <button class="net-icon" aria-label="下一页" :disabled="group >= pages" @click="group++"><ChevronRight :size="15"/></button>
+      <div v-if="filtered.length" class="net-pages">
+        <span aria-live="polite">{{ hasFilter ? '匹配' : '共' }} {{ filtered.length }} 项</span>
+        <button v-if="hasFilter" type="button" @click="clearFilters">清除筛选 <X :size="12"/></button>
+        <span class="spacer"/>
+        <template v-if="pages > 1">
+          <button class="net-icon" aria-label="上一页" :disabled="group <= 1" @click="flip(-1)"><ChevronLeft :size="15"/></button>
+          {{ group }} / {{ pages }}
+          <button class="net-icon" aria-label="下一页" :disabled="group >= pages" @click="flip(1)"><ChevronRight :size="15"/></button>
+        </template>
+        <span v-else>{{ ctx.dirty ? '草案 · 待发布' : '配置版本 v'+ctx.revision }}</span>
       </div>
     </div>
 
-    <dialog ref="dialog" class="net-dialog" aria-labelledby="net-dialog-heading" @cancel.prevent="close">
+    <dialog ref="dialog" class="net-dialog" :class="{'net-wide':panel==='sites'||panel==='services'||panel==='routes'}" aria-labelledby="net-dialog-heading" @cancel.prevent="close">
       <div class="net-dialog-head">
         <h2 id="net-dialog-heading">
           <span class="net-heading-icon" :class="{alert:panel==='remove'}">
@@ -337,6 +431,15 @@ function remove() {
             <span>{{ node.backup ? '备用' : '主节点' }} · 权重 {{ node.weight || 1 }}</span>
           </div>
         </div>
+        <div v-if="page!=='listeners' && (selected.targets.length || selected.routes.some(r=>r.action==='ai'))" class="net-refs">
+          <div class="net-models"><strong>模型部署 · {{ selected.targets.length }}</strong>
+            <button type="button" @click="ctx.navigate('ai')">前往 AI 网关 <ArrowRight :size="14"/></button>
+          </div>
+          <p v-if="!selected.targets.length" class="net-note">添加模型部署后才能发布 AI 路由。</p>
+          <div v-for="t in selected.targets" :key="t.id" class="net-ref">
+            <b>{{ t.alias }} → {{ t.model }}</b><span>{{ t.id }} · {{ t.serviceId }}</span>
+          </div>
+        </div>
         <div v-if="page==='listeners' && listener?.certificateIds.length">绑定证书　{{ listener.certificateIds.join('、') }}</div>
         <div class="net-refs">
           <strong>关联路由 · {{ selected.routes.length }}</strong>
@@ -361,7 +464,11 @@ function remove() {
         </div>
       </div>
       <div v-else-if="panel==='remove' && selected" class="net-form">
-        <div v-if="blocked">
+        <div v-if="byDeployment">
+          <b>{{ selected.name }}</b> 关联了 {{ selected.targets.length }} 个模型部署，请先在 AI 网关中解除关联。
+          <p class="net-note">{{ selected.targets.map(t=>t.id).join('、') }}</p>
+        </div>
+        <div v-else-if="blocked">
           <b>{{ selected.name }}</b> 仍被 {{ selected.routes.length }} 条路由使用，请先解除关联。
           <p class="net-note">{{ selected.routes.map(r => r.id).join('、') }}</p>
         </div>
@@ -375,7 +482,8 @@ function remove() {
         </template>
         <div class="net-foot">
           <button class="btn" @click="close">取消</button>
-          <button v-if="blocked" class="btn primary" @click="open('details',selected)">查看关联</button>
+          <button v-if="byDeployment" class="btn primary" @click="ctx.navigate('ai')">前往 AI 网关</button>
+          <button v-else-if="blocked" class="btn primary" @click="open('details',selected)">查看关联</button>
           <button v-else class="btn net-remove" @click="remove">确认移除</button>
         </div>
       </div>
@@ -392,23 +500,11 @@ function remove() {
   margin-bottom:16px;
 }
 .net-title p { font-size:13px;line-height:1.65;color:var(--net-muted);margin-top:0 }
-.net-total {
-  background:var(--net-tone);
-  border-radius:6px;
-  font-weight:560;
-  white-space:nowrap;
-  min-width:24px;
-  margin-right:10px;
-  padding:3px 7px;
-  color:var(--net-accent);
-  font-size:13px;
-  text-align:center;
-  font-variant-numeric:tabular-nums;
-}
 .net-buttons { flex-wrap:wrap }
 .net-panel {
+  scroll-margin-top:80px;
   border:1px solid var(--net-stroke);
-  border-radius:12px;
+  border-radius:14px;
   box-shadow:var(--shadow);
   overflow:hidden;
   background:white;
@@ -444,12 +540,26 @@ function remove() {
 .net-motif::after { left:66px }
 .net-empty h3 { font-weight:610;font-size:17px;margin-top:18px }
 .net-empty p { color:var(--net-muted);font-size:13px;line-height:1.75;max-width:370px;margin:6px auto 20px }
-.net-tools { padding:16px;border-bottom:1px solid var(--subline,#ebeff6) }
-.net-matches { font-size:12px;color:var(--net-muted) }
-.net-tools select { width:auto;min-width:102px }
-.net-search { position:relative;flex:1;min-width:0;max-width:350px;margin-right:auto }
+.net-tools { flex-wrap:wrap;gap:10px;padding:14px 18px;border-bottom:1px solid var(--subline) }
+.net-scopes { display:flex;align-items:center;gap:4px;max-width:100%;overflow:auto;scrollbar-width:thin }
+.net-scopes button { white-space:nowrap;height:34px;padding:0 10px;gap:7px;font-size:13px;font-weight:520;color:var(--net-muted);border-radius:8px }
+.net-scopes button:not(:disabled):hover { background:var(--hover);color:var(--text) }
+.net-scopes button:focus-visible { outline-offset:-2px }
+.net-scopes span { font-size:11px;line-height:18px;min-width:18px;padding:0 5px;color:var(--net-muted);border-radius:6px;background:#eff3fa;font-weight:600 }
+.net-scopes button[aria-pressed=true] { color:var(--net-accent);background:var(--net-tone);font-weight:610 }
+.net-scopes button[aria-pressed=true] span { background:#fff;color:var(--net-accent);box-shadow:0 1px 3px #2150b21a }
+.net-tools select { width:auto;min-width:105px }
+.net-search { position:relative;flex:1;min-width:180px;max-width:292px;margin-left:auto }
 .net-search svg { position:absolute;top:50%;transform:translateY(-50%);left:11px;color:var(--net-muted) }
-.net-search input[type=search] { padding-left:34px }
+.net-search input[type=search] { padding-left:34px;text-overflow:ellipsis }
+.net-sort { font:inherit;gap:6px }
+.net-sort svg { opacity:.58 }
+.net-sort:hover,th:not([aria-sort=none]) .net-sort { color:var(--net-accent) }
+.net-sort:hover svg,th:not([aria-sort=none]) .net-sort svg { opacity:1 }
+.net-table .net-address { font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace }
+.net-table .net-limit svg { vertical-align:-2px }
+.net-models { display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px }
+.net-models button,.net-table .net-ai-link { display:inline-flex;color:var(--blue);font-size:13px;font-weight:560 }
 .net-table { overflow-x:auto }
 .net-table table { width:100%;min-width:715px;table-layout:fixed;border-collapse:collapse }
 .net-table :is(th,td) { height:auto;padding:15px 17px;vertical-align:middle;text-align:left;line-height:1.5;font-size:13px }
@@ -473,7 +583,10 @@ function remove() {
 .net-link { color:var(--text);font-size:14px;font-weight:600;border:0;padding:0;background:none }
 .net-id { display:flex;align-items:center;gap:11px }
 .net-id > div { min-width:0 }
-.net-id-symbol { display:grid;place-items:center;width:31px;height:31px;flex:none;border-radius:9px;background:var(--net-tone);color:var(--net-accent) }
+.net-id-symbol { display:grid;place-items:center;width:34px;height:34px;flex:none;border-radius:10px;background:linear-gradient(145deg,#f8faff,var(--net-tone));border:1px solid #dfe9fd;color:var(--net-accent) }
+.kind-static { color:#23667f;border-color:#dbeef6;background:#eef8fc }
+.kind-redirect { color:#856526;border-color:#f5ead4;background:#fff9ee }
+.kind-ai { color:#604db6;border-color:#e7e1fb;background:#f6f3ff }
 .net-link:hover { color:var(--net-accent);text-decoration:underline;text-underline-offset:3px }
 .net-protocol {
   display:inline-block;
@@ -490,13 +603,14 @@ function remove() {
 .net-tcp,.net-h2c { color:#45527a;background:#edf1fa }
 .net-udp { color:#654cae;background:#f2effe }
 .net-llm { margin-left:4px;color:#6845ae;background:#f3efff }
+.net-listener { display:inline-block;vertical-align:middle;max-width:calc(100% - 62px);overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin-left:6px;font-size:12px }
 .net-table .net-secondary { font-size:12px;color:#485d80;margin-top:3px }
 .net-full-note { white-space:pre-wrap;overflow-wrap:anywhere;max-height:120px;overflow-y:auto }
 .net-ip-detail { display:grid;gap:5px;padding:12px 14px;border-radius:9px;background:var(--hover,#f6f9ff);font-size:13px }
 .net-ip-detail div { max-height:140px;overflow:auto;color:var(--net-muted) }
 .net-actions { gap:2px;justify-content:flex-end }
-.net-pages { justify-content:flex-end;padding:9px 16px;font-size:13px;border-top:1px solid var(--net-stroke) }
-.net-pages span { margin-right:auto;color:var(--net-muted) }
+.net-pages { color:var(--net-muted);padding:11px 18px;font-size:12px;border-top:1px solid var(--subline);background:#fcfdff }
+.net-pages button:not(.net-icon) { color:var(--net-accent);font-size:12px;gap:3px }
 @media(max-width:1130px) {
   .net-table :is(th,td) { padding-inline:12px }
   .net-table th:last-child { width:150px }
@@ -505,10 +619,15 @@ function remove() {
 @media(max-width:760px) {
   .net-title { gap:12px }
   .net-tools { padding:12px;flex-wrap:wrap }
-  .net-tools select { min-width:88px }
-  .net-matches { order:3;width:100% }
+  .net-tools select { min-width:96px }
+  .net-scopes { width:100%;flex-wrap:wrap }
+  .net-scopes button { padding:0 7px }
+  .net-scopes button:disabled { display:none }
+  .net-table .net-ai-link { justify-self:start }
+  .net-search { min-width:100px;max-width:none }
+  .net-pages { padding:10px 12px }
   .net-table table,.net-table tbody { display:block;min-width:0 }
-  .net-table thead { position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%) }
+  .net-table thead { display:none }
   .net-table tbody tr {
     display:grid;
     grid-template-columns:minmax(0,1fr) minmax(92px,0.6fr);
@@ -518,6 +637,7 @@ function remove() {
   }
   .net-table tr td { min-width:0;padding:0;border:0 }
   .net-table td:nth-child(2) { text-align:right }
+  .net-table .net-listener { display:block;max-width:100%;margin:4px 0 0 }
   .net-table td[data-label] { grid-column:1/-1;display:grid;grid-template-columns:70px minmax(0,1fr);column-gap:8px }
   .net-table td[data-label]::before { content:attr(data-label);grid-column:1;grid-row:1/3;align-self:start;color:var(--net-muted);font-size:12px;line-height:1.7 }
   .net-table td[data-label] > * { grid-column:2 }
@@ -528,7 +648,7 @@ function remove() {
   .net-empty { min-height:290px;padding:56px 18px }
 }
 @media(max-width:410px) {
-  .net-tools select { min-width:84px;padding-inline:6px }
+  .net-tools select { min-width:84px;padding-left:6px }
   .net-search input[type=search] { padding-right:5px }
   .net-table td:nth-child(1) .net-id-symbol { display:none }
 }
