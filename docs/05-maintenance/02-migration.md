@@ -65,10 +65,11 @@ python3 scripts/migrate.py nginx site.conf --sites-root /srv/sites
 | `proxy_pass http://backend/` | 配合 `location /api/` 去除 `/api` |
 | `proxy_pass http://backend/internal/` | 示例的 `/api/orders?n=1` 回源到 `/internal/orders?n=1`。固定替换路径与 location 必须同时有尾斜杠或同时没有 |
 | `proxy_http_version 1.1` 和常用 `proxy_set_header` | 支持 Host 的 `$host`、`$http_host`，X-Real-IP 的 `$remote_addr`，X-Forwarded-For 的 `$remote_addr`、`$proxy_add_x_forwarded_for` 以及 X-Forwarded-Proto 的 `$scheme`。Host 可能包含端口，来源头按直连 IP 重建，原转发链会被清除 |
+| `location = /ready` | 仅支持明确分开的等号与规范绝对路径，转换为 `exactPath: true`。可使用固定反代、受支持的路径替换或固定跳转，允许与同名普通前缀共存 |
 | 独立 `return` | 支持 301、302、303、307 和 308 的固定 HTTP(S) 绝对地址。地址仅含主机、可选端口及普通路径。站点级跳转不能混用 location |
 | `root`、`index.html`、简单 `try_files` | 生成相对挂载路径，支持首页回退。复核缺失资源的 404、HTML 导航、目录首页和缓存行为 |
 
-GatePine 按完整路径段匹配。请分别测试 `/api`、`/api/`、`/apix` 和带查询参数的请求，特别留意前缀本身是否会跳转、回源尾斜杠及默认站点。正则、命名或精确位置、变量目标、鉴权和未知指令等会令对应站点整体跳过。HTTPS 入口需重新导入证书并绑定域名。工具不运行 Nginx 配置检查，源行为参考 NGINX 在线文档的 [location](https://nginx.org/en/docs/http/ngx_http_core_module.html#location)、[proxy_pass](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass) 和 [return](https://nginx.org/en/docs/http/ngx_http_rewrite_module.html#return)。
+GatePine 按完整路径段匹配。请分别测试 `/api`、`/api/`、`/apix` 和带查询参数的请求，特别留意前缀本身是否会跳转、回源尾斜杠及默认站点。精确位置带非根尾斜杠、精确静态或内部跳转语义无法确认时跳过站点。精确位置也应核对大小写与路径规范化差异。正则、命名位置、变量目标、鉴权和未知指令等会令对应站点整体跳过。HTTPS 入口需重新导入证书并绑定域名。工具不运行 Nginx 配置检查，源行为参考 NGINX 在线文档的 [location](https://nginx.org/en/docs/http/ngx_http_core_module.html#location)、[proxy_pass](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass) 和 [return](https://nginx.org/en/docs/http/ngx_http_rewrite_module.html#return)。
 
 ### 2、TCP、UDP 与来源限制
 

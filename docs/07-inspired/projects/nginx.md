@@ -12,3 +12,7 @@
 2026-12-31 核对 `src/routing.rs` 与 `src/web.rs`。GatePine 明确设置 `pathPrefix` 和 `stripPrefix`。前缀 `/api` 可以匹配 `/api` 和 `/api/items`，不会匹配 `/apix`。启用去前缀后，`/api/items?p=2` 应转给上游的 `/items?p=2`。
 
 迁移检查应同时覆盖前缀自身、子路径、相似前缀和带查询串的请求。复杂正则、变量和多次重写需要逐条核对最终结果。
+
+## 三、精确位置迁移
+
+按 [NGINX 的 location 匹配规则](https://nginx.org/en/docs/http/ngx_http_core_module.html#location)复核独立的 `location = /ready`。GatePine 匹配规范化后的路径，显式设置 `exactPath`，仍沿用自身的域名、方法和查询条件。迁移工具对可能触发内部跳转的静态规则和语义不明确的尾斜杠保留人工复核，见[迁移说明](../../05-maintenance/02-migration.md)。

@@ -40,6 +40,9 @@ class MigrationTraffic(unittest.TestCase):
                     allow 127.0.0.0/8; deny all;
                     proxy_pass http://{LOCAL}:{http_port}/internal/;
                   }}
+                  location = /api {{proxy_pass http://{LOCAL}:{http_port}/;}}
+                  location = / {{proxy_pass http://{LOCAL}:{http_port}/home;}}
+                  location = /retired {{return 301 https://{HOST}/replacement;}}
                   location /legacy {{return 308 https://{HOST}/new;}}
                   location /private {{deny {LOCAL}; proxy_pass http://{LOCAL}:{http_port};}}
                 }}
@@ -54,6 +57,10 @@ class MigrationTraffic(unittest.TestCase):
             self.assertTrue(admin.call("/preview", draft)["changes"])
             live = admin.call("/publish", draft)
             self.assertEqual(fetch(web, "/api/one?page=4")[1], b"origin:/internal/one?page=4")
+            self.assertEqual(fetch(web, "/api?page=4")[1], b"origin:/?page=4")
+            self.assertEqual(fetch(web, "/")[1], b"origin:/home")
+            self.assertEqual(fetch(web, "/retired", 301)[0]["Location"], f"https://{HOST}/replacement")
+            fetch(web, "/retired/sub", 404)
             self.assertEqual(fetch(web, "/legacy", 308)[0]["Location"], f"https://{HOST}/new")
             fetch(web, "/apix", 404)
             fetch(web, "/private", 403)

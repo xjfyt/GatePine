@@ -119,7 +119,10 @@ class Draft:
         pending, service_ids, prepared = [], {}, []
         for path, methods, action, service in targets:
             prefix = checked_path(path).rstrip("/") or "/"
-            if prefix != "/":
+            if action.get("exactPath"):
+                require(path == prefix, "精确路径不支持非根路径的尾斜杠，不能将其静默移除")
+                self.warn(where, "精确匹配区分大小写，请复核路径规范化、百分号编码及上游收到的路径")
+            elif prefix != "/":
                 self.warn(where, "按完整路径段匹配，需核对尾斜杠、同名前缀及重定向行为")
             if service:
                 nodes = service["endpoints"]
@@ -142,8 +145,13 @@ class Draft:
             if host.startswith("*."):
                 self.warn(where, "通配域名只匹配单标签，请核对深层子域名")
             for prefix, methods, action in prepared:
-                key = (listener_id, host, prefix)
+                exact = action.get("exactPath", False)
+                key = (listener_id, host, prefix, exact)
                 require(key not in keys, "存在重复路径")
+                # An exact and a prefix location may share one server block.
+                # Never combine them from conflicting virtual hosts.
+                require((listener_id, host, prefix, not exact) not in self.keys,
+                        "不同站点含同名精确和前缀路由，需手工消歧")
                 previous, count = self.keys.get(key, (set(), 0))
                 require(not count or (previous and methods and previous.isdisjoint(methods)),
                         "同协议、端口、域名和路径已有重叠规则，需手工消歧")
@@ -290,7 +298,7 @@ def resolve_nodes(target, groups, default=None):
     return [endpoint(target, default)]
 
 
-def nginx_action(path, options, groups, sites_root):
+def nginx_action(path, options, groups, sites_root, *, exact=False):
     if "return" in options:
         args = options["return"]
         require(len(args) == 2 and len(options) == 1, "仅支持独立固定重定向")
@@ -303,14 +311,22 @@ def nginx_action(path, options, groups, sites_root):
         protocol, target, uri = match.groups()
         action = dict(action="proxy", stripPrefix=uri == "/" and path != "/")
         if uri:
-            require(checked_path(uri).endswith("/") == path.endswith("/"),
-                    "代理路径尾斜杠不一致，需手工改写")
+            checked_path(uri)
+            if exact:
+                # With no unmatched suffix the whole path is replaced. A
+                # trailing slash on a non-root URI cannot be represented.
+                require(uri == "/" or not uri.endswith("/"),
+                        "精确代理的非根目标含尾斜杠，需手工改写")
+            else:
+                require(uri.endswith("/") == path.endswith("/"),
+                        "代理路径尾斜杠不一致，需手工改写")
             if uri != "/":
                 action["rewritePrefix"] = uri.rstrip("/")
         nodes = resolve_nodes(target, groups, 443 if protocol == "https" else 80)
         return action, dict(protocol=protocol, endpoints=nodes,
                             preserveHost="host" in options.get("proxy_set_header", {}),
                             **access_rules(options.get("access")))
+    require(not exact, "精确 location 仅支持固定代理或重定向，静态目录和内部跳转需复核")
     require("access" not in options, "静态站点来源限制需手工配置策略")
     root = options.get("root", [])
     require(len(root) == 1 and sites_root, "静态站点需指定 --sites-root 并检查 root")
@@ -362,12 +378,15 @@ def nginx_server(report, node, groups, sites_root):
     require(domains and 0 < len(locations) * len(domains) <= 32768, "缺少站点域名或路径，或路由数量超限")
     targets = []
     for location in locations:
-        require(len(location.args) == 1 and location.args[0].startswith("/"),
-                "精确、正则和命名 location 需手工迁移")
-        path = location.args[0]
+        exact = len(location.args) == 2 and location.args[0] == "="
+        require((exact or len(location.args) == 1) and location.args[-1].startswith("/"),
+                "仅支持普通路径或 location = /path，其他修饰符、正则和命名 location 需手工迁移")
+        path = location.args[-1]
         local = group(location.children, (*allowed, "proxy_pass"))
         effective = {**options, **local}
-        action, service = nginx_action(path, effective, groups, sites_root)
+        action, service = nginx_action(path, effective, groups, sites_root, exact=exact)
+        if exact:
+            action["exactPath"] = True
         if action["action"] == "static":
             report.warn(where, "只迁移挂载关系，请另行复制静态文件，复核 SPA 导航、索引及缺失文件")
         if "rewritePrefix" in action:
@@ -375,6 +394,10 @@ def nginx_server(report, node, groups, sites_root):
         if "proxy_set_header" in effective:
             report.warn(where, "Host 透传可能含端口。来源头按直连 IP 重建，不保留原转发链")
         targets.append((path, [], action, service))
+    if any(action["action"] == "static" for _, _, action, _ in targets):
+        require(not any(action.get("exactPath") and path.endswith("/index.html")
+                        for path, _, action, _ in targets),
+                "精确索引与静态目录共存，需复核内部跳转后的路由")
     report.add(where, port, domains, targets)
 
 

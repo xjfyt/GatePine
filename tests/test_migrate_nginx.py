@@ -1,5 +1,5 @@
 """Conservative import of plain HTTP and stream blocks. Source data is synthetic."""
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sys
 import unittest
 
@@ -16,6 +16,64 @@ def stream_server(body):
 
 
 class NginxContexts(unittest.TestCase):
+    def test_exact_and_prefix_can_share_the_path_and_reuse_a_service(self):
+        report = nginx(site("""
+            location /api/ {proxy_pass http://origin/v1/;}
+            location = /api {proxy_pass http://origin/;}
+            location = / {proxy_pass http://origin/home;}
+            location = /status {proxy_pass http://origin;}
+            location = /old {return 308 https://portal.example/new;}
+        """))
+        self.assertFalse(report["skipped"])
+        self.assertIn("精确匹配", str(report["warnings"]))
+        self.assertEqual(len(report["config"]["services"]), 1)
+        prefix, api, root, status, redirect = report["config"]["routes"]
+        self.assertNotIn("exactPath", prefix)
+        self.assertEqual(prefix["pathPrefix"], api["pathPrefix"])
+        self.assertEqual(prefix["rewritePrefix"], "/v1")
+        self.assertTrue(api["stripPrefix"])
+        self.assertEqual(root["rewritePrefix"], "/home")
+        self.assertFalse(status["stripPrefix"])
+        self.assertNotIn("rewritePrefix", status)
+        self.assertEqual(redirect["redirectCode"], 308)
+        self.assertTrue(all(route["exactPath"] for route in [api, root, status, redirect]))
+
+    def test_unsupported_exact_location_never_widens_to_prefix(self):
+        for location in [
+            "location = /x/ {proxy_pass http://app;}",
+            "location = /x {proxy_pass http://app/foo/;}",
+            "location = /x {proxy_pass http://app/foo?key=hidden-value;}",
+            "location = /x {proxy_pass http://app/$uri;}",
+            "location = /x {proxy_pass http://app; location /x {proxy_pass http://other;}}",
+            "location = /x {root /sites/app;}",
+            "location = /x {proxy_pass http://app;} location = /x {proxy_pass http://other;}",
+            "location = /x?key=hidden-value {proxy_pass http://app;}",
+            "location =/x {proxy_pass http://app;}",
+            "location = /x extra {proxy_pass http://app;}",
+            "location = /%78 {proxy_pass http://app;}",
+            "location {proxy_pass http://app;}",
+            "location ^~ /x {proxy_pass http://app;}",
+        ]:
+            with self.subTest(location=location):
+                report = nginx(site("location / {proxy_pass http://fallback;}" + location),
+                               PurePosixPath("/sites"))
+                self.assertTrue(report["skipped"])
+                self.assertFalse(any(report["config"].values()))
+                self.assertNotIn("hidden-value", str(report))
+
+    def test_exact_index_cannot_shadow_internal_static_redirect(self):
+        report = nginx(site("root /sites/app; location = /index.html {proxy_pass http://app;}"),
+                       PurePosixPath("/sites"))
+        self.assertIn("内部跳转", str(report["skipped"]))
+        self.assertFalse(any(report["config"].values()))
+
+    def test_exact_rule_cannot_merge_separate_virtual_hosts(self):
+        report = nginx(site("location /x {proxy_pass http://one;}") +
+                       site("location = /x {proxy_pass http://two;}"))
+        self.assertTrue(report["skipped"])
+        self.assertEqual(len(report["config"]["services"]), 1)
+        self.assertNotIn("exactPath", report["config"]["routes"][0])
+
     def test_expansion_bounded_before_attaching_any_of_the_site(self):
         multi = " ".join(f"shop{n}.example" for n in range(600))
         path = "/" + "x" * 16000
