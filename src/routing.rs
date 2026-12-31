@@ -152,7 +152,11 @@ fn header_matches(headers: &HeaderMap, name: &str, value: &str) -> bool {
         && values.next().is_none()
 }
 
-fn path_matches(prefix: &str, path: &str) -> bool {
+pub(crate) fn path_matches(route: &Route, path: &str) -> bool {
+    let prefix = route.path_prefix.as_str();
+    if route.exact_path {
+        return prefix == path;
+    }
     prefix.is_empty()
         || prefix == "/"
         || prefix == path
@@ -220,7 +224,7 @@ pub(crate) fn choose<'a>(
             site = rank;
             best = None;
         }
-        if !path_matches(&route.path_prefix, path) {
+        if !path_matches(route, path) {
             continue;
         }
         let cors = preflight.filter(|_| {
@@ -237,6 +241,7 @@ pub(crate) fn choose<'a>(
         let score = (
             cors.is_some(),
             route.path_prefix.len(),
+            route.exact_path,
             specificity(route),
             route.priority,
         );

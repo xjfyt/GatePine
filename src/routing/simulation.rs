@@ -88,8 +88,13 @@ pub fn simulate(input: Value) -> Result<Value> {
         );
     };
     if web {
+        let mode = if route.exact_path {
+            "精确路径"
+        } else {
+            "路径前缀"
+        };
         reasons.push(format!(
-            "域名规则 {}，路径前缀 {}，优先级 {}",
+            "域名规则 {}，{mode} {}，优先级 {}",
             route.host, route.path_prefix, route.priority
         ));
         reasons.push(format!(
@@ -128,6 +133,15 @@ pub fn simulate(input: Value) -> Result<Value> {
     if route.action == "redirect" {
         reasons.push(format!("返回 HTTP {} 重定向", redirect_code(route)));
     }
+    if route.canary_percent > 0 {
+        reasons.push(format!(
+            "主服务 {} 占 {}%，灰度服务 {} 占 {}%。实际请求按比例分流，试算不抽样",
+            route.service_id,
+            100 - route.canary_percent,
+            route.canary_service_id,
+            route.canary_percent
+        ));
+    }
     let path = if web {
         rewrite(route, &path)
     } else {
@@ -136,6 +150,10 @@ pub fn simulate(input: Value) -> Result<Value> {
     let mut result = json!({"routeId":route.id,"action":route.action,"target":target,"path":path,"reasons":reasons});
     if route.action == "redirect" {
         result["redirectCode"] = redirect_code(route).into();
+    }
+    if route.canary_percent > 0 {
+        result["canaryServiceId"] = route.canary_service_id.as_str().into();
+        result["canaryPercent"] = route.canary_percent.into();
     }
     Ok(result)
 }
@@ -166,6 +184,29 @@ mod tests {
         assert!(!result.to_string().contains("hidden"));
         assert!(!result.to_string().contains("west"));
         assert!(result.get("redirectCode").is_none());
+        assert!(result.get("canaryPercent").is_none());
+        assert!(result.get("canaryServiceId").is_none());
+    }
+
+    #[test]
+    fn exact_path_simulation_normalizes_and_reports_both_services_without_sampling() {
+        let mut req = example();
+        req["config"]["services"].as_array_mut().unwrap().push(json!({
+            "id":"trial","protocol":"https","endpoints":[{"host":"trial.example.org","port":443}]
+        }));
+        let route = &mut req["config"]["routes"][0];
+        route["exactPath"] = json!(true);
+        route["canaryServiceId"] = json!("trial");
+        route["canaryPercent"] = json!(100);
+        assert_eq!(simulate(req.clone()).unwrap()["action"], "noMatch");
+        req["path"] = json!("/%61pi?key=hidden");
+        let result = simulate(req.clone()).unwrap();
+        assert_eq!(result, simulate(req).unwrap());
+        assert_eq!(result["target"], "api");
+        assert_eq!(result["canaryServiceId"], "trial");
+        assert_eq!(result["canaryPercent"], 100);
+        assert_eq!(result["path"], "/");
+        assert!(!result.to_string().contains("hidden"));
     }
 
     #[test]

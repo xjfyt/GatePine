@@ -120,12 +120,8 @@ impl Index {
         // Domain selection has already enforced listener and site precedence.
         if let [i] = paths.all.as_slice() {
             let route = &cfg.routes[*i];
-            if route.path_prefix == "/"
-                && route.headers.is_empty()
-                && route.methods.is_empty()
-                && route.query.is_empty()
-            {
-                return Some(route);
+            if route.headers.is_empty() && route.methods.is_empty() && route.query.is_empty() {
+                return routing::path_matches(route, path).then_some(route);
             }
         }
         let method = req.method().as_str();
@@ -178,6 +174,54 @@ mod tests {
         assert!(!idx.allows("missing", peer));
         assert!(!idx.allows("invalid", peer));
         assert!(idx.service(&cfg, "invalid").is_none());
+    }
+
+    #[test]
+    fn exact_paths_work_with_single_route_and_compiled_index() {
+        let request = Request::get("/?debug=1").body(Body::empty()).unwrap();
+        for prefix in ["/", "/health"] {
+            let mut cfg = Config::default();
+            cfg.routes.push(Route {
+                id: "exact".into(),
+                listener_id: "web".into(),
+                host: "*".into(),
+                path_prefix: prefix.into(),
+                exact_path: true,
+                ..Default::default()
+            });
+            for count in [1, 2, 32] {
+                while cfg.routes.len() < count {
+                    cfg.routes.push(Route {
+                        id: format!("other-{}", cfg.routes.len()),
+                        listener_id: "web".into(),
+                        host: "*".into(),
+                        path_prefix: format!("/other/{}", cfg.routes.len()),
+                        ..Default::default()
+                    });
+                }
+                let index = Index::new(&cfg);
+                for path in ["/", "/health", "/health/", "/health/live", "/other"] {
+                    let matched = index.find(&cfg, "web", "test", path, &request);
+                    assert_eq!(
+                        matched.is_some(),
+                        path == prefix,
+                        "count={count} {prefix} {path}"
+                    );
+                    assert_eq!(
+                        matched,
+                        routing::select(
+                            &cfg,
+                            "web",
+                            "test",
+                            path,
+                            "GET",
+                            request.headers(),
+                            "debug=1"
+                        )
+                    );
+                }
+            }
+        }
     }
 
     #[test]

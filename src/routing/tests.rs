@@ -78,6 +78,74 @@ fn full_segments_rank_before_priority_and_strip_only_the_match() {
 }
 
 #[test]
+fn exact_path_wins_ties_without_shadowing_children_or_unmatched_methods() {
+    let mut prefix = site("prefix", "*", "/api");
+    prefix.priority = 100;
+    prefix.methods.push("GET".into());
+    let mut exact = site("exact", "*", "/api");
+    exact.exact_path = true;
+    let mut cfg = web(vec![prefix, exact, site("child", "*", "/api/status")]);
+    validate(&cfg).unwrap();
+    for _ in 0..2 {
+        for (path, expected) in [
+            ("/api", Some("exact")),
+            ("/api/", Some("prefix")),
+            ("/api/user", Some("prefix")),
+            ("/api/status", Some("child")),
+            ("/apix", None),
+        ] {
+            assert_eq!(http(&cfg, "test", path), expected);
+        }
+        cfg.routes.reverse();
+    }
+    cfg.routes[1].methods.push("POST".into());
+    assert_eq!(http(&cfg, "test", "/api"), Some("prefix"));
+    cfg.routes[1].methods[0] = "GET".into();
+    cfg.routes[1].priority = 100;
+    validate(&cfg).unwrap();
+    cfg.routes[0].exact_path = true;
+    assert!(validate(&cfg).is_err());
+}
+
+#[test]
+fn canary_is_a_distinct_http_service_with_a_paired_percentage() {
+    let mut cfg = web(vec![site("app", "*", "/")]);
+    let mut candidate = cfg.services[0].clone();
+    candidate.id = "v2".into();
+    cfg.services.push(candidate);
+    for (service, percent, valid) in [
+        ("", 0, true),
+        ("v2", 1, true),
+        ("v2", 100, true),
+        ("", 10, false),
+        ("v2", 0, false),
+        ("v2", 101, false),
+        ("missing", 10, false),
+        ("origin", 10, false),
+    ] {
+        cfg.routes[0].canary_service_id = service.into();
+        cfg.routes[0].canary_percent = percent;
+        assert_eq!(validate(&cfg).is_ok(), valid, "{service} {percent}");
+    }
+    cfg.routes[0].canary_service_id = "v2".into();
+    for protocol in ["tcp", "udp", "h2c", "https", "http"] {
+        cfg.services[1].protocol = protocol.into();
+        assert_eq!(
+            validate(&cfg).is_ok(),
+            matches!(protocol, "http" | "https" | "h2c")
+        );
+    }
+    cfg.routes[0].service_id.clear();
+    cfg.routes[0].action = "redirect".into();
+    cfg.routes[0].redirect = "/welcome".into();
+    assert!(validate(&cfg).is_err());
+    cfg.routes[0].canary_service_id.clear();
+    cfg.routes[0].canary_percent = 0;
+    cfg.routes[0].exact_path = true;
+    validate(&cfg).unwrap();
+}
+
+#[test]
 fn prefix_replacement_keeps_segment_boundaries_and_one_slash() {
     for (prefix, replacement, path, expected) in [
         ("/api", "/v2", "/api", "/v2"),
@@ -299,6 +367,15 @@ fn tcp_and_udp_share_numeric_ports_tls_routes_by_sni() {
         ]
     })).unwrap();
     validate(&cfg).unwrap();
+    for i in 0..3 {
+        let mut broken = cfg.clone();
+        broken.routes[i].exact_path = true;
+        assert!(validate(&broken).is_err());
+        broken.routes[i].exact_path = false;
+        broken.routes[i].canary_service_id = "web".into();
+        broken.routes[i].canary_percent = 10;
+        assert!(validate(&broken).is_err());
+    }
     for (listener, host, expected) in [
         ("tcp", "", Some("t")),
         ("udp", "", Some("u")),
@@ -379,6 +456,9 @@ fn ai_mount_and_alias_selection_are_separate() {
     assert_eq!(result["target"], route.id);
     assert_eq!(result["path"], "/v1/chat/completions");
     let mut invalid = cfg;
+    invalid.routes[0].exact_path = true;
+    assert!(validate(&invalid).is_err());
+    invalid.routes[0].exact_path = false;
     invalid.routes[0].strip_prefix = true;
     assert!(validate(&invalid).is_err());
     invalid.routes[0].strip_prefix = false;

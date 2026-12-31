@@ -202,6 +202,31 @@ fn check_route(r: &Route, proto: &str, services: &HashMap<&str, &str>) -> Result
         valid_note(&r.note),
         "路由 {id} 备注须为单行且不超过 512 个字符"
     );
+    ensure!(
+        !r.exact_path || (web && r.action != "ai"),
+        "路由 {id} 的 exactPath 仅用于 HTTP 代理、静态站点或重定向"
+    );
+    if !r.canary_service_id.is_empty() || r.canary_percent != 0 {
+        ensure!(
+            web && r.action == "proxy",
+            "路由 {id} 仅 HTTP 代理支持灰度分流"
+        );
+        ensure!(
+            !r.canary_service_id.is_empty() && (1..=100).contains(&r.canary_percent),
+            "路由 {id} 需要同时指定灰度服务和 1 至 100 的灰度百分比"
+        );
+        ensure!(
+            r.canary_service_id != r.service_id,
+            "路由 {id} 的灰度服务不能与主服务相同"
+        );
+        let canary = services
+            .get(r.canary_service_id.as_str())
+            .with_context(|| format!("路由 {id} 引用的灰度服务 {} 不存在", r.canary_service_id))?;
+        ensure!(
+            matches!(*canary, "http" | "https" | "h2c"),
+            "路由 {id} 的灰度服务需要 HTTP、HTTPS 或 h2c"
+        );
+    }
     if !r.rewrite_prefix.is_empty() {
         ensure!(
             web && r.action == "proxy" && !r.strip_prefix,
@@ -404,6 +429,7 @@ pub fn validate(config: &Config) -> Result<()> {
             &r.listener_id,
             host,
             if web { r.path_prefix.as_str() } else { "/" },
+            r.exact_path,
             specificity(r),
             if web { r.priority } else { 0 },
         );

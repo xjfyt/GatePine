@@ -1,5 +1,12 @@
 //! Connection handling is separate from administration. A request sees one revision.
-use crate::{files, metrics::Active, model::Listener, policy, proxy, routing, runtime::Runtime};
+use crate::{
+    files,
+    index::Index,
+    metrics::Active,
+    model::{Config, Listener, Route, Service},
+    policy, proxy, routing,
+    runtime::Runtime,
+};
 use axum::{
     body::{Body, Bytes},
     extract::Request,
@@ -16,9 +23,10 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto::Builder,
 };
+use rand::Rng;
 use std::{
     convert::Infallible,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
         Arc, OnceLock,
@@ -291,6 +299,33 @@ fn authority(req: &Request, cache: &OnceLock<Authority>) -> Option<Authority> {
     }
     Some(a)
 }
+// Choose once, before proxy::forward handles retries within the chosen service.
+// A canary can narrow the primary's ACL but never expand it. Attribute denials
+// to the service that blocked the request, including on a full cutover.
+fn proxy_service<'a>(
+    index: &Index,
+    cfg: &'a Config,
+    route: &Route,
+    peer: IpAddr,
+    logged: &mut String,
+    draw: impl FnOnce() -> u8,
+) -> Result<&'a Service, StatusCode> {
+    let mut check = |id: &str| {
+        let (service, acl) = index.upstream(cfg, id).ok_or(StatusCode::BAD_GATEWAY)?;
+        logged.clone_from(&service.id);
+        acl.allows(peer)
+            .then_some(service)
+            .ok_or(StatusCode::FORBIDDEN)
+    };
+    let primary = check(&route.service_id)?;
+    match route.canary_percent {
+        0 => Ok(primary),
+        100 => check(&route.canary_service_id),
+        percent if draw() < percent => check(&route.canary_service_id),
+        _ => Ok(primary),
+    }
+}
+
 async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Response {
     let rt = &conn.rt;
     let l = &conn.listener;
@@ -317,14 +352,12 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
     };
     log.route = route.id.clone();
     let service = if route.action == "proxy" {
-        let Some((service, acl)) = snap.index.upstream(cfg, &route.service_id) else {
-            return StatusCode::BAD_GATEWAY.into_response();
-        };
-        log.service.clone_from(&service.id);
-        if !acl.allows(peer.ip()) {
-            return StatusCode::FORBIDDEN.into_response();
+        match proxy_service(&snap.index, cfg, route, peer.ip(), &mut log.service, || {
+            rand::thread_rng().gen_range(0..100)
+        }) {
+            Ok(service) => Some(service),
+            Err(status) => return status.into_response(),
         }
-        Some(service)
     } else {
         None
     };
@@ -432,6 +465,46 @@ async fn dispatch(conn: &Connection, mut req: Request, log: &mut Access) -> Resp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_selects_the_requested_share_and_enforces_both_service_acls() {
+        let mut cfg = Config::default();
+        for (id, denied) in [("main", "192.0.2.1"), ("trial", "192.0.2.2")] {
+            cfg.services.push(Service {
+                id: id.into(),
+                deny_ips: vec![denied.into()],
+                ..Default::default()
+            });
+        }
+        let index = Index::new(&cfg);
+        let mut route = Route {
+            service_id: "main".into(),
+            canary_service_id: "trial".into(),
+            canary_percent: 37,
+            ..Default::default()
+        };
+        let mut logged = String::new();
+        let open = "192.0.2.3".parse().unwrap();
+        for draw in 0..100 {
+            let chosen = proxy_service(&index, &cfg, &route, open, &mut logged, || draw).unwrap();
+            assert_eq!(chosen.id, if draw < 37 { "trial" } else { "main" });
+            assert_eq!(logged, chosen.id);
+        }
+        route.canary_percent = 100;
+        for (ip, denied) in [("192.0.2.1", "main"), ("192.0.2.2", "trial")] {
+            let peer = ip.parse().unwrap();
+            let status = proxy_service(&index, &cfg, &route, peer, &mut logged, || unreachable!());
+            assert_eq!(status, Err(StatusCode::FORBIDDEN));
+            assert_eq!(logged, denied);
+        }
+        for (percent, expected) in [(100, "trial"), (0, "main")] {
+            route.canary_percent = percent;
+            let selected =
+                proxy_service(&index, &cfg, &route, open, &mut logged, || unreachable!());
+            assert_eq!(selected.unwrap().id, expected);
+        }
+    }
+
     #[test]
     fn cached_host_only_matches_exact_bytes_and_never_hides_conflicts() {
         let cache = OnceLock::new();

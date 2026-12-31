@@ -71,6 +71,12 @@ pub struct Endpoint {
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Route {
+    #[serde(skip_serializing_if = "is_zero")]
+    pub exact_path: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub canary_service_id: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub canary_percent: u8,
     pub note: String,
     pub rewrite_prefix: String,
     pub redirect_code: u16,
@@ -122,4 +128,8 @@ pub struct Policy {
     pub cors_origin: String,
     pub request_headers: std::collections::BTreeMap<String, String>,
     pub response_headers: std::collections::BTreeMap<String, String>,
+}
+
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
